@@ -32,10 +32,17 @@
  * compositor is built around a single per-frame damage rect — see the
  * "Damage tracking" section below for how that works and why.
  *
+ * Popups (WM_FLAG_POPUP): chrome-less windows at an exact screen position,
+ * drawn above everything but the cursor, for Start-menu-style UI. mdw
+ * closes one itself when you press outside it (and outside its owner),
+ * and hands keyboard focus back to whatever had it. See wm_protocol.h.
+ *
  * Controls:
  *   Left click + drag on a title bar        — move window
  *   Left click on minimize / maximize / close — as labeled, on any normal window
  *   Left click anywhere on a window          — focus + raise it
+ *   Drag a window's edge or corner           — resize it (outline preview, applied on release;
+ *                                              windows with WM_FLAG_NO_MAXIMIZE stay fixed-size)
  *   Tab                                      — cycle focus (skips minimized windows)
  *   Ctrl+Alt+Q                               — quit the compositor (dev/testing)
  *
@@ -45,6 +52,18 @@
  * (WM_CMD_LIST_WINDOWS/FOCUS/MINIMIZE/MAXIMIZE/RESTORE/FULLSCREEN/RESIZE/
  * CLOSE/MOVE, all taking an arbitrary win_id) -- see wm_protocol.h and
  * taskbar.c for the reference implementation.
+ *
+ * Threading model (3 kernel threads, one process):
+ *   input   (main thread) -- reads $/dev/input/event0, routes mouse/keys
+ *   service               -- polls the SHM mailbox (client requests) and
+ *                            reaps dead clients
+ *   render                -- composes the dirty rect and presents it
+ * All WM state (g.*) is guarded by one mutex, g_lock. The slow parts --
+ * NodGL_DrawTexture / NodGL_PresentContextRect (framebuffer stores, vsync
+ * wait) and all idle waiting -- happen OUTSIDE the lock, so a slow present
+ * or a slow client CREATE no longer stops input from being read, and the
+ * kernel can run the three threads on different CPUs. File I/O (cursor /
+ * icon art) is done once at startup, never under the lock.
  *
  * Copyright © 2026 New Technologies Software — GPL v2.0
  */
@@ -128,10 +147,30 @@
 #define COL_BTN_BG_BLUR    0xFF2A2F3B /* ditto, unfocused */
 #define COL_BTN_ICON       0xFFF2F5FA
 
+/* Damage list: a few disjoint rects instead of one bounding box, so a
+ * moving cursor and a clock tick on the far side of the screen don't force
+ * a repaint of everything between them. */
+#define WM_MAX_DIRTY 8
+typedef struct { int x0, y0, x1, y1; } wm_rect_t;
+
 /* ============================================================
    Window
    ============================================================ */
-typedef enum { HIT_NONE, HIT_TITLEBAR, HIT_CLOSE, HIT_MAXIMIZE, HIT_MINIMIZE, HIT_CONTENT } wm_hit_region_t;
+typedef enum { HIT_NONE, HIT_TITLEBAR, HIT_CLOSE, HIT_MAXIMIZE, HIT_MINIMIZE, HIT_CONTENT, HIT_RESIZE } wm_hit_region_t;
+
+/* Resize grips. The grab zone straddles the window edge: GRIP_OUT pixels
+ * outside it (free to take, nothing lives there) and GRIP_IN inside, so a
+ * client loses only 3px of its own edge. Along an edge, the CORNER pixels
+ * nearest each end become the diagonal (corner) grip. */
+#define WM_EDGE_L 1
+#define WM_EDGE_R 2
+#define WM_EDGE_T 4
+#define WM_EDGE_B 8
+#define WM_GRIP_OUT    4
+#define WM_GRIP_IN     3
+#define WM_GRIP_CORNER 16
+#define WM_MIN_CONTENT_W 120
+#define WM_MIN_CONTENT_H 60
 
 typedef struct {
     int       active;
@@ -166,6 +205,20 @@ typedef struct {
 
     /* -- desktop window (chrome-less, full-screen, always at the back) ---- */
     int       is_desktop;     /* 1 if created with WM_FLAG_DESKTOP */
+
+    /* -- popup windows (chrome-less, fixed position, topmost, light-dismiss) - */
+    int       is_popup;       /* 1 if created with WM_FLAG_POPUP */
+
+    /* -- screen lock surface (fullscreen, topmost, owns all input) -------- */
+    int       is_lock;        /* 1 if created with WM_FLAG_LOCK */
+    uint32_t  lock_tok[4];    /* secret needed for WM_CMD_UNLOCK */
+
+    /* -- titlebar button flags (WM_FLAG_NO_MAXIMIZE/NO_MINIMIZE/NO_CLOSE) -- */
+    uint32_t  chrome_flags;   /* only those three bits are ever stored here */
+    int       popup_owner;    /* slot of the window that opened it, -1 = none. A mouse
+                                  press outside both the popup and its owner closes it. */
+    int       popup_prev_focus; /* slot that had keyboard focus before the popup took it;
+                                    handed back when the popup closes. -1 = none. */
 } wm_window_t;
 
 /* A "chromeless" window has no titlebar/border and its content fills its
@@ -177,7 +230,7 @@ typedef struct {
  * automatically consistent everywhere rather than needing to be special-
  * cased at each call site individually. */
 static inline int wm_chromeless(const wm_window_t *win) {
-    return win->is_dock || win->is_desktop || win->state == WM_STATE_FULLSCREEN;
+    return win->is_dock || win->is_desktop || win->is_popup || win->is_lock || win->state == WM_STATE_FULLSCREEN;
 }
 static inline int wm_outer_h(const wm_window_t *win) {
     return wm_chromeless(win) ? win->h : (WM_TITLEBAR_H + win->h);
@@ -185,6 +238,11 @@ static inline int wm_outer_h(const wm_window_t *win) {
 static inline int wm_content_y0(const wm_window_t *win) {
     return wm_chromeless(win) ? win->y : (win->y + WM_TITLEBAR_H);
 }
+
+/* Which titlebar buttons a window has (WM_FLAG_NO_* opt-outs). */
+static inline int wm_can_close(const wm_window_t *win)    { return !(win->chrome_flags & WM_FLAG_NO_CLOSE); }
+static inline int wm_can_maximize(const wm_window_t *win) { return !(win->chrome_flags & WM_FLAG_NO_MAXIMIZE); }
+static inline int wm_can_minimize(const wm_window_t *win) { return !(win->chrome_flags & WM_FLAG_NO_MINIMIZE); }
 
 /* No GPU here — every pixel we touch is a CPU store through the LFB, so the
  * whole compositor is built around never touching a pixel that didn't
@@ -228,7 +286,14 @@ static struct {
                                                  Drawn after zorder (always on top), never
                                                  raised/focus-cycled, own tiny "z-order". */
     int           dockcount;
+    int           popuporder[WM_MAX_WINDOWS]; /* popup window slot indices, creation order.
+                                                 Drawn after docks (topmost of all windows),
+                                                 hit-tested first, never in zorder. */
+    int           popupcount;
     int           focused;                /* window slot index, -1 = none */
+    int           lock_active;            /* 1 while a WM_FLAG_LOCK window exists */
+    int           lock_slot;              /* its slot, valid only if lock_active */
+    int           lock_prev_focus;        /* who had focus before the lock, -1 = none */
     uint32_t      next_shm_id;            /* monotonic, for unique shm segment names */
     uint64_t      last_reap_check_ms;      /* throttle for wm_reap_dead_clients() */
 
@@ -254,9 +319,20 @@ static struct {
     int      drag_win;
     int      drag_dx, drag_dy;
 
+    /* Edge/corner resize. While dragging only an outline is drawn; the
+     * (expensive) buffer reallocation + client remap happens once, on release. */
+    int      hit_edges;               /* WM_EDGE_* mask, valid after wm_window_at() returns HIT_RESIZE */
+    int      resizing;
+    int      rs_win, rs_edges;
+    int      rs_mx, rs_my;            /* pointer position at press */
+    int      rs_x, rs_y, rs_w, rs_h;  /* window geometry at press (content w/h) */
+    int      rs_nx, rs_ny, rs_nw, rs_nh; /* preview geometry */
+
     /* Damage tracking: single bounding dirty rect, [x0,y0)-[x1,y1). */
-    int      dirty_valid;
-    int      dirty_x0, dirty_y0, dirty_x1, dirty_y1;
+    int      dirty_valid;             /* ndirty > 0 (kept as a cheap lock-free hint for the renderer) */
+    int      ndirty;
+    int      clip_x0, clip_y0, clip_x1, clip_y1; /* every backbuffer write is clipped to the rect being composed */
+    wm_rect_t drects[WM_MAX_DIRTY];
 
     int      quit;
 } g;
@@ -266,6 +342,7 @@ static struct {
 static wm_shm_t *g_mailbox;
 
 static void wm_update_hover_cursor(void); /* used by the SET_CURSOR handler below */
+static void wm_close_window(int slot);    /* used by lock create to drop popups */
 static void wm_reflow_maximized(void);    /* used by dock create/close, defined near the
                                               rest of the minimize/maximize state machine */
 
@@ -284,30 +361,60 @@ static inline int rect_intersect(int ax0, int ay0, int ax1, int ay1,
     return 1;
 }
 
-/* Union a screen-space rect into this frame's damage. Clamped to the screen. */
-static void mark_dirty(int x, int y, int w, int h) {
-    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)g.sw) x1 = (int)g.sw;
-    if (y1 > (int)g.sh) y1 = (int)g.sh;
-    if (x0 >= x1 || y0 >= y1) return;
-
-    if (!g.dirty_valid) {
-        g.dirty_x0 = x0; g.dirty_y0 = y0; g.dirty_x1 = x1; g.dirty_y1 = y1;
-        g.dirty_valid = 1;
-        return;
-    }
-    if (x0 < g.dirty_x0) g.dirty_x0 = x0;
-    if (y0 < g.dirty_y0) g.dirty_y0 = y0;
-    if (x1 > g.dirty_x1) g.dirty_x1 = x1;
-    if (y1 > g.dirty_y1) g.dirty_y1 = y1;
+static inline long wm_rarea(const wm_rect_t *r) { return (long)(r->x1 - r->x0) * (long)(r->y1 - r->y0); }
+static inline wm_rect_t wm_runion(const wm_rect_t *a, const wm_rect_t *b) {
+    wm_rect_t u = { a->x0 < b->x0 ? a->x0 : b->x0, a->y0 < b->y0 ? a->y0 : b->y0,
+                    a->x1 > b->x1 ? a->x1 : b->x1, a->y1 > b->y1 ? a->y1 : b->y1 };
+    return u;
 }
 
-/* A window's outer rect (titlebar+content+border) changed -> mark it. Since
- * the compositor always redraws every window intersecting the dirty rect,
- * in correct z-order, marking just the changed window's own rect is enough
- * to also repaint whatever it now covers or uncovers underneath it. */
+/* Add a screen-space rect to this frame's damage (clamped to the screen).
+ * Rects that overlap, or whose union costs little more than the two apart,
+ * are merged; if the list is full the new rect is folded into whichever
+ * entry it enlarges least. Entries therefore never overlap, so the renderer
+ * can compose each independently. */
+static void mark_dirty(int x, int y, int w, int h) {
+    wm_rect_t n = { x, y, x + w, y + h };
+    if (n.x0 < 0) n.x0 = 0;
+    if (n.y0 < 0) n.y0 = 0;
+    if (n.x1 > (int)g.sw) n.x1 = (int)g.sw;
+    if (n.y1 > (int)g.sh) n.y1 = (int)g.sh;
+    if (n.x0 >= n.x1 || n.y0 >= n.y1) return;
+
+    for (;;) {
+        int merged;
+        do {
+            merged = 0;
+            for (int i = 0; i < g.ndirty; i++) {
+                wm_rect_t *r = &g.drects[i];
+                wm_rect_t u = wm_runion(&n, r);
+                int overlap = n.x0 < r->x1 && r->x0 < n.x1 && n.y0 < r->y1 && r->y0 < n.y1;
+                if (overlap || wm_rarea(&u) <= (wm_rarea(&n) + wm_rarea(r)) * 5 / 4) {
+                    n = u;
+                    g.drects[i] = g.drects[--g.ndirty];
+                    merged = 1;
+                    break;
+                }
+            }
+        } while (merged);
+
+        if (g.ndirty < WM_MAX_DIRTY) break;
+
+        /* Full: fold n into the entry it grows the least, then re-absorb. */
+        int best = 0;
+        long best_cost = -1;
+        for (int i = 0; i < g.ndirty; i++) {
+            wm_rect_t u = wm_runion(&n, &g.drects[i]);
+            long cost = wm_rarea(&u) - wm_rarea(&g.drects[i]);
+            if (best_cost < 0 || cost < best_cost) { best_cost = cost; best = i; }
+        }
+        n = wm_runion(&n, &g.drects[best]);
+        g.drects[best] = g.drects[--g.ndirty];
+    }
+    g.drects[g.ndirty++] = n;
+    g.dirty_valid = 1;
+}
+
 static void mark_window_dirty(int slot) {
     if (slot < 0 || slot >= WM_MAX_WINDOWS || !g.windows[slot].active) return;
     wm_window_t *win = &g.windows[slot];
@@ -322,9 +429,9 @@ static void mark_cursor_dirty(int cx, int cy) {
    Pixel helpers (backbuffer space)
    ============================================================ */
 static void fill(int x, int y, int w, int h, uint32_t col) {
-    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = x + w; if (x1 > (int)g.sw) x1 = (int)g.sw;
-    int y1 = y + h; if (y1 > (int)g.sh) y1 = (int)g.sh;
+    int x0 = x < g.clip_x0 ? g.clip_x0 : x, y0 = y < g.clip_y0 ? g.clip_y0 : y;
+    int x1 = x + w; if (x1 > g.clip_x1) x1 = g.clip_x1;
+    int y1 = y + h; if (y1 > g.clip_y1) y1 = g.clip_y1;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = (uint32_t *)(g.bb + (uint64_t)yy * g.bb_pitch);
         for (int xx = x0; xx < x1; xx++) row[xx] = col;
@@ -334,7 +441,7 @@ static void fill(int x, int y, int w, int h, uint32_t col) {
 static inline uint32_t div255(uint32_t x) { return (x + 1 + (x >> 8)) >> 8; }
 
 static inline void blend(int x, int y, uint8_t r, uint8_t gv, uint8_t b, uint8_t a) {
-    if ((uint32_t)x >= g.sw || (uint32_t)y >= g.sh || !g.bb || a == 0) return;
+    if (x < g.clip_x0 || x >= g.clip_x1 || y < g.clip_y0 || y >= g.clip_y1 || !g.bb || a == 0) return;
     uint32_t *d = (uint32_t *)(g.bb + (uint64_t)y * g.bb_pitch) + x;
     if (a == 255) { *d = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)gv << 8) | b; return; }
     uint32_t bg = *d; uint32_t ia = 255 - a;
@@ -550,12 +657,44 @@ static void wm_compute_reserved(int *top, int *bottom, int *left, int *right) {
  * every other normal window ends up on top of it. It also never becomes
  * g.focused on creation -- see wm_bring_to_front()'s is_desktop guard for
  * how that stays true even if something later tries to raise it. */
+/* Ctrl+Alt+Q (compositor quit) is a dev shortcut. While the screen is locked
+ * it would let anyone at the keyboard kill the GUI, so release builds should
+ * set this to 0. It stays 1 for now so a buggy locker can never brick a dev
+ * machine. */
+#ifndef WM_LOCK_ALLOW_QUIT
+#define WM_LOCK_ALLOW_QUIT 1
+#endif
+
+static int wm_tok_eq(const uint32_t *a, const uint32_t *b) {
+    uint32_t d = 0;
+    for (int i = 0; i < 4; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
+static void wm_scrub(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
 static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
                                      uint32_t flags, uint32_t owner_pid, uint32_t dock_edge,
+                                     int req_x, int req_y, int req_owner_slot,
                                      wm_response_t *resp) {
     int is_dock = (flags & WM_FLAG_DOCK) != 0;
     int is_desktop = (flags & WM_FLAG_DESKTOP) != 0;
-    if (is_dock && is_desktop) return -1; /* nonsensical combination */
+    int is_popup = (flags & WM_FLAG_POPUP) != 0;
+    int is_lock = (flags & WM_FLAG_LOCK) != 0;
+    if ((is_dock + is_desktop + is_popup + is_lock) > 1) return -1; /* nonsensical combination */
+
+    /* Lock surface: req.x/y/w/h are the unlock token, not geometry. One lock
+     * at a time, no popups while locked, and a zero token is refused so a
+     * client that forgot to set one can't create an un-unlockable lock. */
+    uint32_t lock_tok[4] = { (uint32_t)req_x, (uint32_t)req_y, w, h };
+    if (is_lock) {
+        if (g.lock_active) return -1;
+        if (!(lock_tok[0] | lock_tok[1] | lock_tok[2] | lock_tok[3])) return -1;
+    }
+    if (is_popup && g.lock_active) return -1;
     uint32_t actual_w = w, actual_h = h;
 
     if (is_dock) {
@@ -568,7 +707,7 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
         } else {
             return -1; /* bad edge */
         }
-    } else if (is_desktop) {
+    } else if (is_desktop || is_lock) {
         actual_w = g.sw;
         actual_h = g.sh;
     }
@@ -652,6 +791,13 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
     win->is_dock = is_dock;
     win->dock_edge = dock_edge;
     win->is_desktop = is_desktop;
+    win->is_popup = is_popup;
+    win->is_lock = is_lock;
+    if (is_lock) memcpy(win->lock_tok, lock_tok, sizeof(lock_tok));
+    win->chrome_flags = (is_dock || is_desktop || is_popup || is_lock) ? 0
+                      : (flags & (WM_FLAG_NO_MAXIMIZE | WM_FLAG_NO_MINIMIZE | WM_FLAG_NO_CLOSE));
+    win->popup_owner = -1;
+    win->popup_prev_focus = -1;
     copy_str(win->title, sizeof(win->title), title);
 
     if (is_dock) {
@@ -685,6 +831,48 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
         for (int i = g.zcount; i > 0; i--) g.zorder[i] = g.zorder[i - 1];
         g.zorder[0] = slot;
         g.zcount++;
+    } else if (is_lock) {
+        /* Take over the screen: drop menus, abort any drag/resize, forget
+         * who was hovered/grabbed, and remember who had focus so unlock can
+         * give it back. The lock is not in any order list; every draw and
+         * hit-test path asks g.lock_active first. */
+        for (int i = 0; i < WM_MAX_WINDOWS; i++)
+            if (i != slot && g.windows[i].active && g.windows[i].is_popup)
+                wm_close_window(i);
+        g.lock_prev_focus = g.focused;
+        g.lock_slot = slot;
+        g.lock_active = 1;
+        g.dragging = 0;
+        g.resizing = 0;
+        g.hover_win = -1;
+        g.mouse_grab = -1;
+        win->x = 0; win->y = 0;
+        g.focused = slot;
+    } else if (is_popup) {
+        /* Exact placement, clamped so the whole popup stays on screen (a
+         * menu opened near an edge slides back in rather than getting cut
+         * off). Not in zorder; lives in its own list drawn above docks. */
+        int px = req_x, py = req_y;
+        if (px > (int)g.sw - win->w) px = (int)g.sw - win->w;
+        if (py > (int)g.sh - win->h) py = (int)g.sh - win->h;
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        win->x = px; win->y = py;
+
+        /* The owner must be a live window that isn't itself a popup; any
+         * other value (including the 0 a client that never set req.win_id
+         * sends) just means "validate it or treat it as no owner". */
+        if (req_owner_slot >= 0 && req_owner_slot < WM_MAX_WINDOWS &&
+            g.windows[req_owner_slot].active && req_owner_slot != slot &&
+            !g.windows[req_owner_slot].is_popup)
+            win->popup_owner = req_owner_slot;
+
+        /* Popups take keyboard focus so Esc/arrows/Enter work; the previous
+         * holder gets it back in wm_close_window(). */
+        win->popup_prev_focus = g.focused;
+        if (g.focused >= 0 && g.focused != slot) mark_window_dirty(g.focused); /* its titlebar dims */
+        g.focused = slot;
+        g.popuporder[g.popupcount++] = slot;
     } else {
         /* simple cascade so new windows don't all land exactly on top of each other */
         win->x = 60 + (slot % 6) * 24;
@@ -706,6 +894,10 @@ static void wm_close_window(int slot) {
     mark_window_dirty(slot); /* capture the rect before it's torn down */
     wm_window_t *win = &g.windows[slot];
     int was_dock = win->is_dock;
+    int was_popup = win->is_popup;
+    int was_lock = win->is_lock;
+    int popup_prev_focus = win->popup_prev_focus;
+    int lock_prev_focus = g.lock_prev_focus;
     if (win->buf) munmap(win->buf, (size_t)win->shm_size);
     if (win->shm_name[0]) shm_unlink(win->shm_name); /* client's own mapping (if any) stays
                                                           valid until it munmaps too */
@@ -719,14 +911,40 @@ static void wm_close_window(int slot) {
         int w = 0;
         for (int i = 0; i < g.dockcount; i++) if (g.dockorder[i] != slot) g.dockorder[w++] = g.dockorder[i];
         g.dockcount = w;
+    } else if (was_popup) {
+        int w = 0;
+        for (int i = 0; i < g.popupcount; i++) if (g.popuporder[i] != slot) g.popuporder[w++] = g.popuporder[i];
+        g.popupcount = w;
+    } else if (was_lock) {
+        g.lock_active = 0;           /* not in any order list */
+        wm_scrub(win->lock_tok, sizeof(win->lock_tok));
     } else {
         int w = 0;
         for (int i = 0; i < g.zcount; i++) if (g.zorder[i] != slot) g.zorder[w++] = g.zorder[i];
         g.zcount = w;
     }
 
-    if (g.focused == slot)
-        g.focused = (g.zcount > 0) ? g.zorder[g.zcount - 1] : -1;
+    if (g.focused == slot) {
+        /* A closing popup hands focus straight back to whoever had it
+         * before (if that window is still around and visible); anything
+         * else falls back to the topmost normal window, as before. */
+        int restore = -1;
+        if (was_popup && popup_prev_focus >= 0 && popup_prev_focus != slot &&
+            g.windows[popup_prev_focus].active &&
+            g.windows[popup_prev_focus].state != WM_STATE_MINIMIZED)
+            restore = popup_prev_focus; /* may itself be a popup (stacked menus) */
+        else if (was_lock && lock_prev_focus >= 0 && lock_prev_focus != slot &&
+                 g.windows[lock_prev_focus].active &&
+                 g.windows[lock_prev_focus].state != WM_STATE_MINIMIZED)
+            restore = lock_prev_focus;
+        g.focused = (restore >= 0) ? restore : ((g.zcount > 0) ? g.zorder[g.zcount - 1] : -1);
+        if (g.focused >= 0) mark_window_dirty(g.focused); /* focus highlight comes back */
+    }
+
+    /* Popups die with their owner. */
+    for (int i = 0; i < WM_MAX_WINDOWS; i++)
+        if (g.windows[i].active && g.windows[i].is_popup && g.windows[i].popup_owner == slot)
+            wm_close_window(i);
 
     /* Drop any input routing that pointed at this window, or the next
      * mouse event would be posted into a freed ring. */
@@ -762,6 +980,16 @@ static int wm_realloc_window_buffer(int slot, int new_w, int new_h, wm_response_
     void *ptr = mmap(NULL, (size_t)new_size, PROT_R | PROT_W, MAP_SHARED, shm_h);
     if (ptr == MAP_FAILED) { shm_unlink(new_name); return -1; }
 
+    /* Carry the overlapping top-left region across so a resize doesn't flash
+     * black while the client notices the new segment and repaints. */
+    if (win->buf) {
+        int cw = win->w < new_w ? win->w : new_w;
+        int ch = win->h < new_h ? win->h : new_h;
+        for (int row = 0; row < ch; row++)
+            memcpy((uint32_t *)ptr + (size_t)row * (size_t)new_w,
+                   win->buf + (size_t)row * (size_t)win->w, (size_t)cw * 4);
+    }
+
     if (win->buf) munmap(win->buf, (size_t)win->shm_size);
     if (win->shm_name[0]) shm_unlink(win->shm_name);
 
@@ -770,6 +998,7 @@ static int wm_realloc_window_buffer(int slot, int new_w, int new_h, wm_response_
     copy_str(win->shm_name, sizeof(win->shm_name), new_name);
     win->w = new_w;
     win->h = new_h;
+    if (win->mouse_ring) __atomic_add_fetch(&win->mouse_ring->gen, 1, __ATOMIC_RELEASE);
 
     if (resp) {
         copy_str(resp->shm_name, sizeof(resp->shm_name), win->shm_name);
@@ -832,6 +1061,7 @@ static void wm_reap_dead_clients(void) {
 
     for (int i = 0; i < WM_MAX_WINDOWS; i++) {
         if (!g.windows[i].active || g.windows[i].owner_pid == 0) continue;
+        if (g.windows[i].is_lock) continue; /* fail closed: a dead locker must NOT unlock the screen */
         md64api_pid_info_u info;
         if (md64api_get_pid_info(g.windows[i].owner_pid, &info) != 0) {
             /* pid lookup failed -> process is gone -> reclaim the window */
@@ -885,7 +1115,8 @@ static void wm_cycle_focus(void) {
 static void wm_minimize_window(int slot) {
     if (slot < 0 || slot >= WM_MAX_WINDOWS || !g.windows[slot].active) return;
     wm_window_t *win = &g.windows[slot];
-    if (win->is_dock || win->is_desktop || win->state == WM_STATE_MINIMIZED) return;
+    if (win->is_dock || win->is_desktop || win->is_popup || win->state == WM_STATE_MINIMIZED) return;
+    if (!wm_can_minimize(win)) return; /* WM_FLAG_NO_MINIMIZE */
 
     mark_window_dirty(slot); /* erase it from the screen */
     win->state_before_minimize = win->state;
@@ -907,7 +1138,8 @@ static void wm_minimize_window(int slot) {
 static int wm_maximize_window(int slot, wm_response_t *resp) {
     if (slot < 0 || slot >= WM_MAX_WINDOWS || !g.windows[slot].active) return -1;
     wm_window_t *win = &g.windows[slot];
-    if (win->is_dock || win->is_desktop) return -1;
+    if (win->is_dock || win->is_desktop || win->is_popup) return -1;
+    if (!wm_can_maximize(win)) return -1; /* WM_FLAG_NO_MAXIMIZE */
 
     mark_window_dirty(slot); /* old rect */
     if (win->state == WM_STATE_NORMAL) {
@@ -936,7 +1168,8 @@ static int wm_maximize_window(int slot, wm_response_t *resp) {
 static int wm_fullscreen_window(int slot, wm_response_t *resp) {
     if (slot < 0 || slot >= WM_MAX_WINDOWS || !g.windows[slot].active) return -1;
     wm_window_t *win = &g.windows[slot];
-    if (win->is_dock || win->is_desktop) return -1;
+    if (win->is_dock || win->is_desktop || win->is_popup) return -1;
+    if (!wm_can_maximize(win)) return -1; /* WM_FLAG_NO_MAXIMIZE also blocks fullscreen */
 
     mark_window_dirty(slot);
     if (win->state == WM_STATE_NORMAL) {
@@ -953,7 +1186,7 @@ static int wm_fullscreen_window(int slot, wm_response_t *resp) {
 static int wm_restore_window(int slot, wm_response_t *resp) {
     if (slot < 0 || slot >= WM_MAX_WINDOWS || !g.windows[slot].active) return -1;
     wm_window_t *win = &g.windows[slot];
-    if (win->is_dock || win->is_desktop) return -1;
+    if (win->is_dock || win->is_desktop || win->is_popup) return -1;
 
     if (win->state == WM_STATE_MINIMIZED) {
         mark_window_dirty(slot); /* no-op visually (it was hidden) but keeps damage
@@ -993,7 +1226,7 @@ static int wm_focus_window(int slot) {
         win->state = win->state_before_minimize;
         mark_window_dirty(slot);
     }
-    if (win->is_dock || win->is_desktop) {
+    if (win->is_dock || win->is_desktop || win->is_popup) {
         int old = g.focused;
         g.focused = slot;
         if (old != slot && old >= 0) mark_window_dirty(old);
@@ -1018,11 +1251,44 @@ static void wm_reflow_maximized(void) {
 
 /* Position of the three titlebar buttons for a window, shared by drawing
  * and hit-testing so they can never disagree about where a click landed. */
+#define WM_BTN_ABSENT (-100000) /* x of a button this window doesn't have: never hit, never drawn */
 static void wm_titlebar_buttons(const wm_window_t *win, int *min_x, int *max_x, int *close_x, int *by) {
     *by = win->y + (WM_TITLEBAR_H - WM_BTN_SIZE) / 2;
-    *close_x = win->x + win->w - WM_BTN_SIZE - WM_BTN_MARGIN;
-    *max_x   = *close_x - WM_BTN_SIZE - WM_BTN_GAP;
-    *min_x   = *max_x   - WM_BTN_SIZE - WM_BTN_GAP;
+    /* Pack right-to-left (close, maximize, minimize), skipping any button the
+     * window opted out of, so there's never a gap where one used to be. */
+    int x = win->x + win->w - WM_BTN_MARGIN;
+    *close_x = *max_x = *min_x = WM_BTN_ABSENT;
+    if (wm_can_close(win))    { x -= WM_BTN_SIZE; *close_x = x; x -= WM_BTN_GAP; }
+    if (wm_can_maximize(win)) { x -= WM_BTN_SIZE; *max_x   = x; x -= WM_BTN_GAP; }
+    if (wm_can_minimize(win)) { x -= WM_BTN_SIZE; *min_x   = x; x -= WM_BTN_GAP; }
+}
+
+static inline int wm_resizable(const wm_window_t *win) {
+    return win->active && !wm_chromeless(win) && win->state == WM_STATE_NORMAL
+        && wm_can_maximize(win); /* fixed-size dialogs set NO_MAXIMIZE */
+}
+
+/* Which resize edges (WM_EDGE_* mask) the point is gripping on this window; 0 = none. */
+static int wm_resize_edges_at(const wm_window_t *win, int px, int py) {
+    int x0 = win->x, x1 = win->x + win->w;
+    int y0 = win->y, y1 = win->y + wm_outer_h(win);
+    if (px < x0 - WM_GRIP_OUT || px >= x1 + WM_GRIP_OUT ||
+        py < y0 - WM_GRIP_OUT || py >= y1 + WM_GRIP_OUT) return 0;
+
+    int l = px < x0 + WM_GRIP_IN,  r = px >= x1 - WM_GRIP_IN;
+    int t = py < y0 + WM_GRIP_IN,  b = py >= y1 - WM_GRIP_IN;
+    if (!(l || r || t || b)) return 0;
+
+    /* Strictly outside the window on one axis means the other axis must be
+     * inside its span (or within the corner reach) to count. */
+    if ((l || r) && !(t || b)) {
+        if (py < y0 + WM_GRIP_CORNER) t = 1;
+        else if (py >= y1 - WM_GRIP_CORNER) b = 1;
+    } else if ((t || b) && !(l || r)) {
+        if (px < x0 + WM_GRIP_CORNER) l = 1;
+        else if (px >= x1 - WM_GRIP_CORNER) r = 1;
+    }
+    return (l ? WM_EDGE_L : 0) | (r ? WM_EDGE_R : 0) | (t ? WM_EDGE_T : 0) | (b ? WM_EDGE_B : 0);
 }
 
 /* Topmost thing under (px,py), plus which region was hit. -1 if none.
@@ -1030,6 +1296,21 @@ static void wm_titlebar_buttons(const wm_window_t *win, int *min_x, int *max_x, 
  * normal z-order (see compose_dirty_region); within the normal z-order,
  * minimized windows are invisible and skipped entirely. */
 static int wm_window_at(int px, int py, wm_hit_region_t *out_region) {
+    /* Locked: everything, everywhere, belongs to the lock surface. */
+    if (g.lock_active) {
+        if (out_region) *out_region = HIT_CONTENT;
+        return g.lock_slot;
+    }
+    /* Popups are drawn above everything, so they get first refusal. */
+    for (int i = g.popupcount - 1; i >= 0; i--) {
+        int slot = g.popuporder[i];
+        wm_window_t *win = &g.windows[slot];
+        if (px >= win->x && px < win->x + win->w && py >= win->y && py < win->y + win->h) {
+            if (out_region) *out_region = HIT_CONTENT; /* no chrome */
+            return slot;
+        }
+    }
+
     for (int i = g.dockcount - 1; i >= 0; i--) {
         int slot = g.dockorder[i];
         wm_window_t *win = &g.windows[slot];
@@ -1046,6 +1327,16 @@ static int wm_window_at(int px, int py, wm_hit_region_t *out_region) {
 
         int x0 = win->x, x1 = win->x + win->w;
         int y0 = win->y, y1 = win->y + wm_outer_h(win);
+
+        /* Resize grips come first: they reach a few pixels outside the window. */
+        if (wm_resizable(win)) {
+            int edges = wm_resize_edges_at(win, px, py);
+            if (edges) {
+                g.hit_edges = edges;
+                if (out_region) *out_region = HIT_RESIZE;
+                return slot;
+            }
+        }
         if (px < x0 || px >= x1 || py < y0 || py >= y1) continue;
 
         if (!wm_chromeless(win) && py < win->y + WM_TITLEBAR_H) {
@@ -1096,7 +1387,7 @@ static void wm_post_mouse(int slot, int type, uint32_t buttons, uint32_t changed
  * belongs to the WM, and leaking its moves into the client would make a
  * window-drag look like a content-drag to whatever it passes over. */
 static int wm_content_window_under_cursor(void) {
-    if (g.dragging) return -1;
+    if (g.dragging || g.resizing) return -1;
     wm_hit_region_t region;
     int slot = wm_window_at(g.mouse_x, g.mouse_y, &region);
     return (slot >= 0 && region == HIT_CONTENT) ? slot : -1;
@@ -1113,10 +1404,51 @@ static int wm_content_window_under_cursor(void) {
 static void wm_service_handle_request(const wm_request_t *req, wm_response_t *resp) {
     memset(resp, 0, sizeof(*resp));
 
+    /* Popups are fixed-position and have no window state; reject every
+     * command that would change either, in one place, rather than adding a
+     * popup branch to each case below. (FOCUS/DAMAGE/CLOSE/SET_CURSOR are
+     * fine and fall through to the normal handlers.) */
+    /* While locked, nothing may change the window arrangement or take focus,
+     * and no second lock / popup may appear. (Normal DAMAGE/CLOSE/CREATE of
+     * ordinary windows still work, so apps keep running; they just can't be
+     * seen or touched.) */
+    if (g.lock_active) {
+        int refuse = 0;
+        switch (req->cmd) {
+            case WM_CMD_MOVE: case WM_CMD_MINIMIZE: case WM_CMD_MAXIMIZE:
+            case WM_CMD_RESTORE: case WM_CMD_FULLSCREEN: case WM_CMD_RESIZE:
+            case WM_CMD_FOCUS:
+                refuse = 1; break;
+            case WM_CMD_CREATE:
+                if (req->flags & (WM_FLAG_POPUP | WM_FLAG_LOCK)) refuse = 1;
+                break;
+            default: break;
+        }
+        if (refuse) {
+            copy_str(resp->message, sizeof(resp->message), "screen is locked");
+            resp->success = 0;
+            return;
+        }
+    }
+
+    switch (req->cmd) {
+        case WM_CMD_MOVE: case WM_CMD_MINIMIZE: case WM_CMD_MAXIMIZE:
+        case WM_CMD_RESTORE: case WM_CMD_FULLSCREEN: case WM_CMD_RESIZE:
+            if (req->win_id >= 0 && req->win_id < WM_MAX_WINDOWS &&
+                g.windows[req->win_id].active && g.windows[req->win_id].is_popup) {
+                copy_str(resp->message, sizeof(resp->message), "popup windows are fixed and have no window state");
+                resp->success = 0;
+                return;
+            }
+            break;
+        default: break;
+    }
+
     switch (req->cmd) {
         case WM_CMD_CREATE: {
             int slot = wm_service_create_window(req->title, req->w, req->h, req->flags,
-                                                 req->pid, req->dock_edge, resp);
+                                                 req->pid, req->dock_edge,
+                                                 req->x, req->y, req->win_id, resp);
             if (slot < 0) {
                 copy_str(resp->message, sizeof(resp->message), "create failed (bad size/edge or no free slot/shm)");
                 resp->success = 0;
@@ -1144,7 +1476,7 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
             if (cx1 > win->w) cx1 = win->w;
             if (cy1 > win->h) cy1 = win->h;
             if (cx1 > cx0 && cy1 > cy0)
-                mark_dirty(win->x + cx0, win->y + WM_TITLEBAR_H + cy0, cx1 - cx0, cy1 - cy0);
+                mark_dirty(win->x + cx0, wm_content_y0(win) + cy0, cx1 - cx0, cy1 - cy0);
             resp->success = 1;
             resp->win_id = req->win_id;
             return;
@@ -1208,7 +1540,30 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
                 resp->success = 0;
                 return;
             }
+            if (g.windows[req->win_id].is_lock) {
+                copy_str(resp->message, sizeof(resp->message), "the lock can only be removed with UNLOCK");
+                resp->success = 0;
+                return;
+            }
             wm_close_window(req->win_id);
+            resp->success = 1;
+            return;
+        }
+        case WM_CMD_UNLOCK: {
+            if (!g.lock_active || req->win_id != g.lock_slot) {
+                copy_str(resp->message, sizeof(resp->message), "not the lock window");
+                resp->success = 0;
+                return;
+            }
+            uint32_t tok[4] = { (uint32_t)req->x, (uint32_t)req->y, req->w, req->h };
+            int ok = wm_tok_eq(tok, g.windows[g.lock_slot].lock_tok);
+            wm_scrub(tok, sizeof(tok));
+            if (!ok) {
+                copy_str(resp->message, sizeof(resp->message), "bad unlock token");
+                resp->success = 0;
+                return;
+            }
+            wm_close_window(g.lock_slot);
             resp->success = 1;
             return;
         }
@@ -1249,6 +1604,11 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
                 resp->success = 0;
                 return;
             }
+            if (!wm_can_minimize(&g.windows[req->win_id])) {
+                copy_str(resp->message, sizeof(resp->message), "this window can't be minimized");
+                resp->success = 0;
+                return;
+            }
             wm_minimize_window(req->win_id);
             resp->success = 1;
             resp->win_id = req->win_id;
@@ -1267,6 +1627,11 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
             }
             if (g.windows[req->win_id].is_desktop) {
                 copy_str(resp->message, sizeof(resp->message), "the desktop window can't be maximized");
+                resp->success = 0;
+                return;
+            }
+            if (!wm_can_maximize(&g.windows[req->win_id])) {
+                copy_str(resp->message, sizeof(resp->message), "this window can't be maximized");
                 resp->success = 0;
                 return;
             }
@@ -1292,6 +1657,11 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
             }
             if (g.windows[req->win_id].is_desktop) {
                 copy_str(resp->message, sizeof(resp->message), "the desktop window can't go fullscreen");
+                resp->success = 0;
+                return;
+            }
+            if (!wm_can_maximize(&g.windows[req->win_id])) {
+                copy_str(resp->message, sizeof(resp->message), "this window can't go fullscreen");
                 resp->success = 0;
                 return;
             }
@@ -1384,6 +1754,8 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
                 info->focused = (i == g.focused) ? 1 : 0;
                 info->is_dock = win->is_dock;
                 info->is_desktop = win->is_desktop;
+                info->is_popup = win->is_popup || win->is_lock; /* taskbars skip popups */
+                info->chrome_flags = win->chrome_flags;
                 info->dock_edge = win->dock_edge;
                 info->x = win->x; info->y = win->y;
                 info->w = win->w; info->h = win->h;
@@ -1415,7 +1787,10 @@ static void wm_service_poll_mailbox(void) {
     if (wm_ipc_get_state(g_mailbox) != WM_SLOT_REQUEST_PENDING) return;
 
     wm_response_t resp;
+    int token_cmd = (g_mailbox->req.cmd == WM_CMD_UNLOCK) ||
+                    (g_mailbox->req.cmd == WM_CMD_CREATE && (g_mailbox->req.flags & WM_FLAG_LOCK));
     wm_service_handle_request(&g_mailbox->req, &resp);
+    if (token_cmd) wm_scrub((void *)&g_mailbox->req, sizeof(g_mailbox->req)); /* token out of shared memory */
     memcpy(&g_mailbox->resp, &resp, sizeof(resp));
     wm_ipc_set_state(g_mailbox, WM_SLOT_RESPONSE_READY);
 }
@@ -1438,28 +1813,39 @@ static void draw_window_chrome(int slot) {
     wm_titlebar_buttons(win, &min_x, &max_x, &close_x, &by);
 
     /* close */
-    fill(close_x, by, WM_BTN_SIZE, WM_BTN_SIZE, focused ? COL_CLOSE_BG : COL_CLOSE_BG_BLUR);
-    for (int i = 2; i < WM_BTN_SIZE - 2; i++) {
-        blend(close_x + i, by + i, 0xF2, 0xF5, 0xFA, 255);
-        blend(close_x + i, by + WM_BTN_SIZE - 1 - i, 0xF2, 0xF5, 0xFA, 255);
+    if (wm_can_close(win)) {
+        fill(close_x, by, WM_BTN_SIZE, WM_BTN_SIZE, focused ? COL_CLOSE_BG : COL_CLOSE_BG_BLUR);
+        for (int i = 2; i < WM_BTN_SIZE - 2; i++) {
+            blend(close_x + i, by + i, 0xF2, 0xF5, 0xFA, 255);
+            blend(close_x + i, by + WM_BTN_SIZE - 1 - i, 0xF2, 0xF5, 0xFA, 255);
+        }
     }
 
     /* maximize/restore -- a single square outline normally; once maximized,
      * the classic two-overlapping-squares "restore" glyph instead, so the
      * button visually tells you which way it's about to switch. */
-    fill(max_x, by, WM_BTN_SIZE, WM_BTN_SIZE, btn_bg);
-    if (win->state == WM_STATE_MAXIMIZED) {
-        draw_rect_outline(max_x + 5, by + 3, WM_BTN_SIZE - 9, WM_BTN_SIZE - 9, COL_BTN_ICON);
-        draw_rect_outline(max_x + 3, by + 5, WM_BTN_SIZE - 9, WM_BTN_SIZE - 9, COL_BTN_ICON);
-    } else {
-        draw_rect_outline(max_x + 3, by + 3, WM_BTN_SIZE - 6, WM_BTN_SIZE - 6, COL_BTN_ICON);
+    if (wm_can_maximize(win)) {
+        fill(max_x, by, WM_BTN_SIZE, WM_BTN_SIZE, btn_bg);
+        if (win->state == WM_STATE_MAXIMIZED) {
+            draw_rect_outline(max_x + 5, by + 3, WM_BTN_SIZE - 9, WM_BTN_SIZE - 9, COL_BTN_ICON);
+            draw_rect_outline(max_x + 3, by + 5, WM_BTN_SIZE - 9, WM_BTN_SIZE - 9, COL_BTN_ICON);
+        } else {
+            draw_rect_outline(max_x + 3, by + 3, WM_BTN_SIZE - 6, WM_BTN_SIZE - 6, COL_BTN_ICON);
+        }
     }
 
     /* minimize -- a single horizontal bar near the bottom of the button */
-    fill(min_x, by, WM_BTN_SIZE, WM_BTN_SIZE, btn_bg);
-    for (int i = 3; i < WM_BTN_SIZE - 3; i++) blend(min_x + i, by + WM_BTN_SIZE - 5, 0xF2, 0xF5, 0xFA, 255);
+    if (wm_can_minimize(win)) {
+        fill(min_x, by, WM_BTN_SIZE, WM_BTN_SIZE, btn_bg);
+        for (int i = 3; i < WM_BTN_SIZE - 3; i++) blend(min_x + i, by + WM_BTN_SIZE - 5, 0xF2, 0xF5, 0xFA, 255);
+    }
 
-    int title_clip_x1 = min_x - 6;
+    /* Title text stops just left of the leftmost button that exists. */
+    int left_btn = win->x + win->w - WM_BTN_MARGIN; /* right edge when there are no buttons */
+    if (wm_can_close(win))    left_btn = close_x;
+    if (wm_can_maximize(win)) left_btn = max_x;
+    if (wm_can_minimize(win)) left_btn = min_x;
+    int title_clip_x1 = left_btn - 6;
     draw_text_clip(win->x + 8, win->y + (WM_TITLEBAR_H - 8) / 2, win->x + 8, title_clip_x1, win->title, COL_TITLE_TEXT);
 
     draw_rect_outline(win->x, win->y, win->w, wm_outer_h(win), border_col);
@@ -1471,7 +1857,23 @@ static void draw_window_chrome(int slot) {
    the compositor never walks a pixel outside the rect that actually changed.
    ============================================================ */
 static void compose_dirty_region(int rx0, int ry0, int rx1, int ry1) {
+    /* Several rects are composed back to back into the same backbuffer, and
+     * each is uploaded separately afterwards. Anything drawn outside the
+     * current rect (chrome, text, cursor, outlines all draw unclipped by
+     * nature) would overwrite pixels of a rect already composed, so every
+     * write is clipped to this rect. */
+    g.clip_x0 = rx0; g.clip_y0 = ry0; g.clip_x1 = rx1; g.clip_y1 = ry1;
     fill(rx0, ry0, rx1 - rx0, ry1 - ry0, COL_DESKTOP);
+
+    /* Locked: draw ONLY the lock surface and the cursor. Nothing underneath is
+     * composited, so no window content can show through (even with alpha). */
+    if (g.lock_active) {
+        blit_window_content_region(&g.windows[g.lock_slot], rx0, ry0, rx1, ry1);
+        const ilib_image_t *lcur = wm_get_cursor(g.cursor_id);
+        if (lcur) draw_image_alpha(g.mouse_x, g.mouse_y, lcur);
+        else      fill(g.mouse_x, g.mouse_y, 4, 4, 0xFFFFFFFFu);
+        return;
+    }
 
     for (int i = 0; i < g.zcount; i++) {
         int slot = g.zorder[i];
@@ -1503,6 +1905,27 @@ static void compose_dirty_region(int rx0, int ry0, int rx1, int ry1) {
         blit_window_content_region(win, rx0, ry0, rx1, ry1);
     }
 
+    /* Popups sit above docks (a Start menu opens over the taskbar's own
+     * edge), chrome-less, same blit path. Only the cursor is above them. */
+    for (int i = 0; i < g.popupcount; i++) {
+        int slot = g.popuporder[i];
+        wm_window_t *win = &g.windows[slot];
+        int ix0, iy0, ix1, iy1;
+        if (!rect_intersect(win->x, win->y, win->x + win->w, win->y + win->h,
+                             rx0, ry0, rx1, ry1, &ix0, &iy0, &ix1, &iy1))
+            continue;
+        blit_window_content_region(win, rx0, ry0, rx1, ry1);
+    }
+
+    /* Resize preview: a 2px outline of the window-to-be. */
+    if (g.resizing) {
+        int ow = g.rs_nw, oh = WM_TITLEBAR_H + g.rs_nh;
+        draw_rect_outline(g.rs_nx, g.rs_ny, ow, oh, 0xFFF2F5FA);
+        draw_rect_outline(g.rs_nx + 1, g.rs_ny + 1, ow - 2, oh - 2, COL_BORDER_FOCUS);
+    }
+
+    /* Clipped to this rect like everything else, so across several rects each
+     * cursor pixel is blended exactly once. */
     const ilib_image_t *cur = wm_get_cursor(g.cursor_id);
     if (cur) draw_image_alpha(g.mouse_x, g.mouse_y, cur);
     else     fill(g.mouse_x, g.mouse_y, 4, 4, 0xFFFFFFFFu); /* fallback if cursor art missing */
@@ -1519,7 +1942,7 @@ static void wm_clamp_mouse(void) {
 }
 
 static void wm_update_hover_cursor(void) {
-    if (g.dragging) { g.cursor_id = CURSOR_MOVE_ALL; return; }
+    if (g.dragging || g.resizing) { g.cursor_id = CURSOR_MOVE_ALL; return; }
 
     /* A grabbing client keeps its cursor for the whole drag, even once the
      * pointer wanders off its window -- the gesture is still theirs. */
@@ -1535,17 +1958,89 @@ static void wm_update_hover_cursor(void) {
             g.cursor_id = CURSOR_HAND;
             return;
         }
+        if (region == HIT_RESIZE) { g.cursor_id = CURSOR_MOVE_ALL; return; }
         if (region == HIT_CONTENT) { g.cursor_id = g.windows[slot].content_cursor; return; }
     }
     g.cursor_id = CURSOR_POINTER;
 }
 
+static void wm_resize_mark_ghost(void) {
+    mark_dirty(g.rs_nx - 1, g.rs_ny - 1, g.rs_nw + 2, WM_TITLEBAR_H + g.rs_nh + 2);
+}
+
+static void wm_resize_cancel(void) {
+    if (!g.resizing) return;
+    wm_resize_mark_ghost();
+    g.resizing = 0;
+}
+
+static void wm_resize_update(void) {
+    int dx = g.mouse_x - g.rs_mx, dy = g.mouse_y - g.rs_my;
+    int e = g.rs_edges;
+    int maxw = (int)g.sw, maxh = (int)g.sh - WM_TITLEBAR_H;
+    int nx = g.rs_x, ny = g.rs_y, nw = g.rs_w, nh = g.rs_h;
+
+    if (e & WM_EDGE_R) nw = g.rs_w + dx;
+    if (e & WM_EDGE_L) nw = g.rs_w - dx;
+    if (e & WM_EDGE_B) nh = g.rs_h + dy;
+    if (e & WM_EDGE_T) nh = g.rs_h - dy;
+
+    if (nw < WM_MIN_CONTENT_W) nw = WM_MIN_CONTENT_W;
+    if (nh < WM_MIN_CONTENT_H) nh = WM_MIN_CONTENT_H;
+    if (nw > maxw) nw = maxw;
+    if (nh > maxh) nh = maxh;
+
+    /* Left/top edges move the origin so the opposite edge stays put. */
+    if (e & WM_EDGE_L) nx = g.rs_x + (g.rs_w - nw);
+    if (e & WM_EDGE_T) ny = g.rs_y + (g.rs_h - nh);
+    if (nx < 0) { if (e & WM_EDGE_L) nw += nx; nx = 0; }
+    if (ny < 0) { if (e & WM_EDGE_T) nh += ny; ny = 0; }
+    if (nw < WM_MIN_CONTENT_W) nw = WM_MIN_CONTENT_W;
+    if (nh < WM_MIN_CONTENT_H) nh = WM_MIN_CONTENT_H;
+    if (!(e & WM_EDGE_L) && nx + nw > (int)g.sw) nw = (int)g.sw - nx;
+    if (!(e & WM_EDGE_T) && ny + WM_TITLEBAR_H + nh > (int)g.sh) nh = (int)g.sh - ny - WM_TITLEBAR_H;
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+
+    wm_resize_mark_ghost(); /* old preview */
+    g.rs_nx = nx; g.rs_ny = ny; g.rs_nw = nw; g.rs_nh = nh;
+    wm_resize_mark_ghost(); /* new preview */
+}
+
+/* Button released: apply the previewed geometry for real. */
+static void wm_resize_commit(void) {
+    if (!g.resizing) return;
+    int slot = g.rs_win;
+    wm_resize_cancel();
+    if (slot < 0 || slot >= WM_MAX_WINDOWS) return;
+    wm_window_t *win = &g.windows[slot];
+    if (!wm_resizable(win)) return; /* closed/maximized/minimized meanwhile */
+
+    int nx = g.rs_nx, ny = g.rs_ny, nw = g.rs_nw, nh = g.rs_nh;
+    mark_window_dirty(slot); /* old rect */
+    if (nw != win->w || nh != win->h) {
+        if (wm_realloc_window_buffer(slot, nw, nh, NULL) != 0) return; /* keep old size */
+    }
+    win->x = nx; win->y = ny;
+    mark_window_dirty(slot); /* new rect */
+}
+
 static void wm_handle_mouse_move(const MouseEventData *m) {
     mark_cursor_dirty(g.mouse_x, g.mouse_y); /* erase the old cursor footprint */
 
-    g.mouse_x = m->x;
-    g.mouse_y = m->y;
+    if (m->x || m->y) {
+        g.mouse_x = m->x;
+        g.mouse_y = m->y;
+    } else {
+        g.mouse_x += m->delta_x;
+        g.mouse_y += m->delta_y;
+    }
     wm_clamp_mouse();
+
+    if (g.resizing) {
+        if (wm_resizable(&g.windows[g.rs_win])) wm_resize_update();
+        else wm_resize_cancel();
+    }
 
     if (g.dragging) {
         wm_window_t *win = &g.windows[g.drag_win];
@@ -1585,17 +2080,54 @@ static void wm_handle_mouse_move(const MouseEventData *m) {
     if (target >= 0) wm_post_mouse(target, WM_MOUSE_MOVE, m->buttons, 0);
 }
 
+/* Close every popup a press at (px,py) lands outside of -- outside the
+ * popup itself AND outside its owner. Presses on the owner are left alone on
+ * purpose: they're delivered to the owner, which decides (a Start button
+ * that toggles its menu would otherwise race mdw: mdw closes the menu on
+ * the press, the owner then sees the click and reopens it). Victims are
+ * collected first because closing one can close others it owns. */
+static void wm_dismiss_popups_for_press(int px, int py) {
+    int victims[WM_MAX_WINDOWS];
+    int nv = 0;
+    for (int i = 0; i < g.popupcount; i++) {
+        int slot = g.popuporder[i];
+        wm_window_t *p = &g.windows[slot];
+        if (px >= p->x && px < p->x + p->w && py >= p->y && py < p->y + p->h) continue;
+        int o = p->popup_owner;
+        if (o >= 0 && g.windows[o].active) {
+            wm_window_t *ow = &g.windows[o];
+            if (px >= ow->x && px < ow->x + ow->w && py >= ow->y && py < ow->y + wm_outer_h(ow)) continue;
+        }
+        victims[nv++] = slot;
+    }
+    for (int i = 0; i < nv; i++)
+        if (g.windows[victims[i]].active) wm_close_window(victims[i]);
+}
+
 static void wm_handle_mouse_button(const MouseEventData *m) {
     uint8_t pressed  = (uint8_t)(~g.prev_buttons & m->buttons);
     uint8_t released = (uint8_t)(g.prev_buttons & ~m->buttons);
     g.prev_buttons = m->buttons;
 
     if (pressed) {
+        /* Light-dismiss first, so the click that closes a menu still goes
+         * on to whatever is underneath it (focus/raise/click-through). */
+        wm_dismiss_popups_for_press(g.mouse_x, g.mouse_y);
+
         wm_hit_region_t region;
         int slot = wm_window_at(g.mouse_x, g.mouse_y, &region);
         if (slot >= 0) {
-            wm_bring_to_front(slot); /* safe no-op for dock windows, which aren't in zorder */
-            if (region == HIT_CLOSE && (pressed & 0x1)) {
+            wm_bring_to_front(slot); /* safe no-op for dock/popup windows, which aren't in zorder */
+            if (region == HIT_RESIZE && (pressed & 0x1)) {
+                wm_window_t *w = &g.windows[slot];
+                g.resizing = 1;
+                g.rs_win = slot;
+                g.rs_edges = g.hit_edges;
+                g.rs_mx = g.mouse_x; g.rs_my = g.mouse_y;
+                g.rs_x = w->x; g.rs_y = w->y; g.rs_w = w->w; g.rs_h = w->h;
+                g.rs_nx = w->x; g.rs_ny = w->y; g.rs_nw = w->w; g.rs_nh = w->h;
+                wm_resize_mark_ghost();
+            } else if (region == HIT_CLOSE && (pressed & 0x1)) {
                 wm_close_window(slot);
             } else if (region == HIT_MAXIMIZE && (pressed & 0x1)) {
                 if (g.windows[slot].state == WM_STATE_MAXIMIZED) wm_restore_window(slot, NULL);
@@ -1638,12 +2170,29 @@ static void wm_handle_mouse_button(const MouseEventData *m) {
             }
         }
         if ((released & 0x1) && g.dragging) g.dragging = 0;
+        if ((released & 0x1) && g.resizing) wm_resize_commit();
     }
 
     wm_update_hover_cursor();
 }
 
 static void wm_handle_key(const KeyboardEventData *k) {
+    /* Locked: the lock surface gets every key and nobody else does. Key feeds
+     * are deliberately NOT fed, so hotkey daemons can't fire and nothing can
+     * observe the password being typed. */
+    if (g.lock_active) {
+#if WM_LOCK_ALLOW_QUIT
+        if ((k->ascii == 'q' || k->ascii == 'Q') &&
+            (k->modifiers & MOD_CTRL) && (k->modifiers & MOD_ALT)) {
+            __atomic_store_n(&g.quit, 1, __ATOMIC_RELEASE);
+            return;
+        }
+#endif
+        wm_window_t *lw = &g.windows[g.lock_slot];
+        if (lw->active && lw->key_ring) wm_key_ring_push(lw->key_ring, k);
+        return;
+    }
+
     /* Windowless feeds see every key press system-wide, focus or no focus,
      * before anything below can consume it (WM shortcuts, focused client). */
     for (int i = 0; i < WM_MAX_KEYFEEDS; i++)
@@ -1654,10 +2203,13 @@ static void wm_handle_key(const KeyboardEventData *k) {
      * previously this ate every lowercase-q keystroke system-wide. */
     if ((k->ascii == 'q' || k->ascii == 'Q') &&
         (k->modifiers & MOD_CTRL) && (k->modifiers & MOD_ALT)) {
-        g.quit = 1;
+        __atomic_store_n(&g.quit, 1, __ATOMIC_RELEASE);
         return;
     }
-    if (k->keycode == KEY_TAB) {
+    /* Tab cycles normal windows -- but not away from a popup that has
+     * focus; there it's just another key for the popup (menu navigation). */
+    int popup_focused = g.focused >= 0 && g.windows[g.focused].active && g.windows[g.focused].is_popup;
+    if (k->keycode == KEY_TAB && !popup_focused) {
         wm_cycle_focus();
         return;
     }
@@ -1667,6 +2219,99 @@ static void wm_handle_key(const KeyboardEventData *k) {
     if (g.focused >= 0 && g.windows[g.focused].active && g.windows[g.focused].key_ring) {
         wm_key_ring_push(g.windows[g.focused].key_ring, k);
     }
+}
+
+/* ============================================================
+   Threading
+   ============================================================ */
+static mtx_t   g_lock;                 /* guards every field of g and g_mailbox->req/resp handling */
+static int     g_has_vsync;
+static uint32_t g_target_frame_ms = 16; /* ~60Hz software cap when there is no vsync */
+
+#define WM_LOCK()   mtx_lock(&g_lock)
+#define WM_UNLOCK() mtx_unlock(&g_lock)
+
+/* After this long with no work a thread stops yield()-spinning and sleeps
+ * (one scheduler tick) between polls, so an idle WM costs ~nothing. Any
+ * work snaps it back to spinning, so a busy WM stays responsive. */
+#define WM_SPIN_MS 50
+
+static int wm_quitting(void) { return __atomic_load_n(&g.quit, __ATOMIC_ACQUIRE); }
+
+static void wm_idle_wait(uint64_t *last_active_ms, int active) {
+    uint64_t now = time_ms();
+    if (active) *last_active_ms = now;
+    if (active || (now - *last_active_ms) < WM_SPIN_MS) { yield(); return; }
+    struct timespec ts = { 0, 1000000L };
+    thrd_sleep(&ts, NULL);
+}
+
+/* Service thread: client requests (CREATE/DAMAGE/MOVE/...) + dead-client
+ * reaping. A CREATE maps several SHM segments; that now only holds g_lock,
+ * it no longer also stalls the event reader and the presenter's hardware
+ * wait. */
+static int wm_service_thread(void *arg) {
+    (void)arg;
+    uint64_t last_active = time_ms();
+    while (!wm_quitting()) {
+        int did = 0;
+        if (wm_ipc_get_state(g_mailbox) == WM_SLOT_REQUEST_PENDING) {
+            WM_LOCK();
+            wm_service_poll_mailbox();
+            WM_UNLOCK();
+            did = 1;
+        }
+        WM_LOCK();
+        wm_reap_dead_clients(); /* self-throttled to once a second */
+        WM_UNLOCK();
+        wm_idle_wait(&last_active, did);
+    }
+    return 0;
+}
+
+/* Render thread: take the accumulated dirty rect, compose it under the lock
+ * (it reads window/z-order state), then upload + present with the lock
+ * released. Damage that arrives while presenting just becomes the next frame. */
+static int wm_render_thread(void *arg) {
+    (void)arg;
+    uint64_t last_present = 0, last_active = time_ms();
+    while (!wm_quitting()) {
+        int pending = __atomic_load_n(&g.dirty_valid, __ATOMIC_ACQUIRE);
+        if (pending) {
+            uint64_t now = time_ms();
+            if (g_has_vsync || (now - last_present) >= g_target_frame_ms) {
+                wm_rect_t todo[WM_MAX_DIRTY];
+                int ntodo = 0;
+                WM_LOCK();
+                for (int i = 0; i < g.ndirty; i++) {
+                    wm_rect_t r = g.drects[i];
+                    if (r.x0 < 0) r.x0 = 0;
+                    if (r.y0 < 0) r.y0 = 0;
+                    if (r.x1 > (int)g.sw) r.x1 = (int)g.sw;
+                    if (r.y1 > (int)g.sh) r.y1 = (int)g.sh;
+                    if (r.x1 > r.x0 && r.y1 > r.y0) {
+                        compose_dirty_region(r.x0, r.y0, r.x1, r.y1);
+                        todo[ntodo++] = r;
+                    }
+                }
+                g.ndirty = 0;
+                g.dirty_valid = 0;
+                WM_UNLOCK();
+                for (int i = 0; i < ntodo; i++) {
+                    const wm_rect_t *r = &todo[i];
+                    NodGL_DrawTexture(g.ctx, g.screen_tex, r->x0, r->y0, r->x0, r->y0,
+                                       (uint32_t)(r->x1 - r->x0), (uint32_t)(r->y1 - r->y0));
+                    NodGL_PresentContextRect(g.ctx, (uint32_t)r->x0, (uint32_t)r->y0,
+                                              (uint32_t)(r->x1 - r->x0), (uint32_t)(r->y1 - r->y0), 1);
+                }
+                if (ntodo) last_present = now;
+            }
+        }
+        /* pending-but-paced counts as active: keep spinning toward the next
+         * frame slot instead of sleeping a whole tick past it. */
+        wm_idle_wait(&last_active, pending);
+    }
+    return 0;
 }
 
 /* ============================================================
@@ -1700,11 +2345,9 @@ int md_main(long argc, char **argv) {
     int has_vsync = 0;
     if (NodGL_GetDeviceCaps(g.device, &caps) == NodGL_OK)
         has_vsync = (caps.capabilities & NodGL_CAP_VSYNC) != 0;
+    g_has_vsync = has_vsync;
     if (!has_vsync)
         printf("mdw: warning: device has no NodGL_CAP_VSYNC, using software frame pacing\n");
-
-    uint64_t g_last_present_ms = 0;
-    const uint32_t g_target_frame_ms = 16; /* ~60Hz fallback cap when no vsync */
 
     NodGL_TextureDesc td; memset(&td, 0, sizeof(td));
     td.width = g.sw; td.height = g.sh;
@@ -1729,6 +2372,11 @@ int md_main(long argc, char **argv) {
     if (!g.cursor_lib) printf("mdw: warning: couldn't open %s (cursor art disabled)\n", MOUSE_ILIB);
     if (!g.icon_lib)   printf("mdw: warning: couldn't open %s (icons disabled)\n", ICONS_ILIB);
 
+    /* Load all art now, single-threaded: the lazy loaders do file I/O, which
+     * must never happen under g_lock once the threads are running. */
+    for (int i = 0; i < CURSOR_COUNT; i++) (void)wm_get_cursor(i);
+    for (int i = 0; i < ICON_COUNT; i++)   (void)wm_get_icon(i);
+
     g.mouse_x = (int)g.sw / 2;
     g.mouse_y = (int)g.sh / 2;
     g.cursor_id = CURSOR_POINTER;
@@ -1752,74 +2400,42 @@ int md_main(long argc, char **argv) {
     mark_dirty(0, 0, (int)g.sw, (int)g.sh);
     mark_cursor_dirty(g.mouse_x, g.mouse_y);
 
-    g.quit = 0;
-    while (!g.quit) {
-        Event ev;
-        while (read(efd, &ev, sizeof(ev)) > 0) {
-            switch (ev.type) {
-                case EVENT_MOUSE_MOVE:   wm_handle_mouse_move(&ev.data.mouse); break;
-                case EVENT_MOUSE_BUTTON: wm_handle_mouse_button(&ev.data.mouse); break;
-                case EVENT_KEY_PRESSED:  wm_handle_key(&ev.data.keyboard); break;
-                default: break;
-            }
-        }
-        if (g.quit) break;
+    mtx_init(&g_lock, mtx_plain);
+    __atomic_store_n(&g.quit, 0, __ATOMIC_RELEASE);
 
-        /* Service at most one pending client request per loop iteration --
-         * non-blocking, same cadence as event polling. Single mailbox
-         * slot means only one client's control call is in flight system-
-         * wide at a time (identical trade-off to netd's mailbox), which
-         * is fine: CREATE/DAMAGE/MOVE/CLOSE are short and this isn't the
-         * per-frame compositing path. */
-        wm_service_poll_mailbox();
-
-        wm_reap_dead_clients();
-
-        /* Damage keeps accumulating every iteration regardless of whether we
-         * present this iteration -- mark_dirty/mark_window_dirty/mark_cursor_dirty
-         * calls from events and WM_CMD_DAMAGE above are untouched. What's gated
-         * here is only the actual flush to the screen: with real vsync support
-         * we present as soon as there's damage (the driver/hardware paces us);
-         * without it we self-throttle to g_target_frame_ms so a fast CPU can't
-         * issue multiple unsynced presents inside a single refresh interval,
-         * which is what produces tearing. */
-        uint64_t now_ms = time_ms();
-        int should_present = g.dirty_valid &&
-            (has_vsync || (now_ms - g_last_present_ms) >= g_target_frame_ms);
-
-        if (should_present) {
-            /* Clip in case damage marking ever runs before sw/sh are set (it doesn't
-             * here, but this keeps the invariant airtight if that ever changes). */
-            int rx0 = g.dirty_x0, ry0 = g.dirty_y0, rx1 = g.dirty_x1, ry1 = g.dirty_y1;
-            if (rx0 < 0) rx0 = 0;
-            if (ry0 < 0) ry0 = 0;
-            if (rx1 > (int)g.sw) rx1 = (int)g.sw;
-            if (ry1 > (int)g.sh) ry1 = (int)g.sh;
-
-            if (rx1 > rx0 && ry1 > ry0) {
-                compose_dirty_region(rx0, ry0, rx1, ry1);
-                /* Partial upload: only the changed rect crosses into the presented
-                 * texture, not the whole screen — this is the other half of the
-                 * no-GPU budget, since NodGL_DrawTexture's cost scales with area. */
-                NodGL_DrawTexture(g.ctx, g.screen_tex, rx0, ry0, rx0, ry0,
-                                   (uint32_t)(rx1 - rx0), (uint32_t)(ry1 - ry0));
-                /* Rect-scoped present — NodGL_PresentContext would flush the full
-                 * viewport regardless of what we drew, undoing all the dirty-rect
-                 * work above it. sync_interval=1 gives true tear-free vsync when
-                 * has_vsync is set; when it isn't, the software pacing above is
-                 * what actually prevents tearing. */
-                NodGL_PresentContextRect(g.ctx, (uint32_t)rx0, (uint32_t)ry0,
-                                          (uint32_t)(rx1 - rx0), (uint32_t)(ry1 - ry0), 1);
-                g_last_present_ms = now_ms;
-            }
-            g.dirty_valid = 0;
-        }
-        /* No damage this iteration, or damage is being held back by frame pacing
-         * -> no clear, no blit, no present. Just poll input/mailbox again. This is
-         * what keeps an idle WM from burning a full core doing nothing, which is
-         * what was starving the rest of the system. */
-        yield();
+    thrd_t t_service, t_render;
+    int have_service = (thrd_create_ex(&t_service, wm_service_thread, NULL, 256 * 1024) == thrd_success);
+    int have_render  = (thrd_create_ex(&t_render,  wm_render_thread,  NULL, 256 * 1024) == thrd_success);
+    if (!have_service || !have_render) {
+        printf("mdw: failed to start worker threads\n");
+        __atomic_store_n(&g.quit, 1, __ATOMIC_RELEASE);
     }
+
+    /* Main thread = input. Events are read in batches with no lock held,
+     * then handled under one lock acquisition. */
+    uint64_t last_active = time_ms();
+    while (!wm_quitting()) {
+        Event evs[32];
+        int n = 0;
+        while (n < 32 && read(efd, &evs[n], sizeof(evs[0])) > 0) n++;
+
+        if (n > 0) {
+            WM_LOCK();
+            for (int i = 0; i < n; i++) {
+                switch (evs[i].type) {
+                    case EVENT_MOUSE_MOVE:   wm_handle_mouse_move(&evs[i].data.mouse); break;
+                    case EVENT_MOUSE_BUTTON: wm_handle_mouse_button(&evs[i].data.mouse); break;
+                    case EVENT_KEY_PRESSED:  wm_handle_key(&evs[i].data.keyboard); break;
+                    default: break;
+                }
+            }
+            WM_UNLOCK();
+        }
+        wm_idle_wait(&last_active, n > 0);
+    }
+
+    if (have_service) thrd_join(t_service, NULL);
+    if (have_render)  thrd_join(t_render, NULL);
 
     for (int i = 0; i < WM_MAX_WINDOWS; i++)
         if (g.windows[i].active) wm_close_window(i); /* munmaps + shm_unlinks properly */

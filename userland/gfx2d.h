@@ -13,6 +13,15 @@
  * 4 GiB; a 32-bit field would silently corrupt addresses in that range and
  * cause usercopy_from_user to read garbage, producing silent blit failures.
  *
+ * Render targets
+ * ──────────────
+ * Drawing calls (fill_rect / blit_rect / blit_buf) render into the current
+ * target, which is the screen until gfx2d_set_target() selects a surface made
+ * with gfx2d_alloc_surface().  The switch is queued in-band with the draw
+ * commands, so ordering is preserved.  gfx2d_flush() always presents the
+ * screen, whatever the current target is.  Existing callers never select a
+ * target and therefore keep drawing to the screen exactly as before.
+ *
  * Copyright © 2025-2026 New Technologies Software — GPL v2.0
  */
 
@@ -50,6 +59,8 @@ typedef struct {
  * fmt        — format tag echoed back by MAP_BUF.
  * kva_mapped — 1 if user_va came from a kernel mmap (do NOT free it),
  *              0 if it came from a local malloc (free it in gfx2d_close).
+ * is_surface — 1 for gfx2d_alloc_surface buffers (valid render targets);
+ *              width/height are only meaningful for those.
  */
 typedef struct {
     uint64_t kva;
@@ -58,7 +69,13 @@ typedef struct {
     uint32_t pitch;
     uint32_t fmt;
     int      kva_mapped;  /* 1 = kernel-owned mapping, 0 = local malloc */
+    int      is_surface;
+    uint32_t width;
+    uint32_t height;
 } gfx2d_buf_t;
+
+/* Handle value that selects the screen as render target. */
+#define GFX2D_TARGET_SCREEN 0ULL
 
 #define GFX2D_MAX_BUFS 64
 
@@ -100,6 +117,10 @@ typedef struct {
      * ------------------------------------------------------------------ */
     gfx2d_buf_t bufs[GFX2D_MAX_BUFS];
     uint32_t    n_bufs;
+
+    /* Render target selected by the last gfx2d_set_target(); mirrors the
+     * kernel session state once the queued SET_TARGET has been submitted. */
+    uint64_t    target;
 } gfx2d_t;
 
 /* ── Public API ────────────────────────────────────────────────────── */
@@ -158,8 +179,38 @@ int  gfx2d_map_buf(gfx2d_t *g, uint64_t handle,
                    void **out_addr, uint32_t *out_size,
                    uint32_t *out_pitch, uint32_t *out_fmt);
 
+/* Allocate a backbuffer: a kernel-owned, zero-initialised ARGB8888 surface of
+ * width x height pixels, mapped into this process.
+ *
+ * It can be drawn into by the CPU through the mapped pointer
+ * (gfx2d_map_buf), rendered into with the GPU-less 2D calls after
+ * gfx2d_set_target(), and used as the source of gfx2d_blit_buf /
+ * gfx2d_present_surface.  out_pitch is always width * 4.
+ *
+ * Requires the kernel mapping path: unlike gfx2d_alloc_buf there is no
+ * malloc fallback, because the kernel must be able to write into the surface.
+ * Returns -ENOSYS when the mapping is unavailable.  Surfaces live until
+ * gfx2d_close(); there is no free call yet. */
+int  gfx2d_alloc_surface(gfx2d_t *g, uint32_t width, uint32_t height,
+                         uint64_t *out_handle, uint32_t *out_pitch);
+
+/* Select the render target for subsequent draw calls.
+ * handle is GFX2D_TARGET_SCREEN or a handle from gfx2d_alloc_surface. */
+int  gfx2d_set_target(gfx2d_t *g, uint64_t handle);
+
+/* Currently selected render target (GFX2D_TARGET_SCREEN by default). */
+uint64_t gfx2d_get_target(const gfx2d_t *g);
+
+/* Copy a region of a surface to the same position on the screen and present
+ * it.  Pass w == 0 or h == 0 for the whole surface.  The previously selected
+ * render target is restored afterwards, so a draw loop can keep rendering
+ * into the backbuffer without re-selecting it. */
+int  gfx2d_present_surface(gfx2d_t *g, uint64_t handle,
+                           uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+
 /* Submit all pending draw commands and present a screen region.
- * Pass (0,0,0,0) to present the entire screen. */
+ * Pass (0,0,0,0) to present the entire screen.  Always presents the screen,
+ * independent of the current render target. */
 int  gfx2d_flush(gfx2d_t *g, uint32_t x, uint32_t y,
                  uint32_t w, uint32_t h);
 

@@ -20,6 +20,14 @@ struct tm {
     int tm_isdst;
 };
 
+/* C11 */
+struct timespec {
+    time_t tv_sec;
+    long   tv_nsec;
+};
+#define TIME_UTC 1
+int timespec_get(struct timespec *ts, int base);   /* uptime-based, ms resolution */
+
 clock_t clock(void);                       /* ms since boot */
 time_t  time(time_t *out);                 /* uptime-based until an RTC syscall exists */
 time_t  mktime(struct tm *tm);

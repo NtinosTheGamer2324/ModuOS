@@ -7,15 +7,14 @@
 #include <stdint.h>
 
 /*
- * The TSS RSP0 field is the authoritative kernel-stack pointer for privilege
- * transitions.  Both the hardware (interrupt/exception entry) and
- * syscall64_entry (which reads it directly from g_tss) use this value.
+ * Two consumers need the kernel stack top:
+ *   - The TSS RSP0 field, used by hardware on interrupt/exception entry.
+ *   - cpu_local->syscall_rsp0 (GS+24), loaded by syscall64_entry after
+ *     swapgs.  A global would race across CPUs: another CPU's context
+ *     switch can update it between switch_to() and SYSCALL entry.
  *
- * The GS-slot copy (cpu_local->syscall_rsp0) is kept in sync as a
- * convenience for any future SMP path that prefers not to indirect through
- * g_tss, but it is not load-bearing: syscall64_entry no longer reads from
- * it.  If cpu_local_get() returns NULL (GS not yet initialised) we simply
- * skip the GS update — the TSS copy is sufficient.
+ * g_syscall_rsp0 remains only as a diagnostic mirror for
+ * amd64_syscall_get_kernel_stack(); nothing loads it for a transition.
  */
 
 static uint64_t g_syscall_rsp0;
@@ -26,10 +25,10 @@ void amd64_syscall_set_kernel_stack(uint64_t rsp0) {
 
     g_syscall_rsp0 = rsp0;
 
-    /* TSS RSP0 — used by hardware and by syscall64_entry directly. */
+    /* TSS RSP0 - hardware interrupt/exception entry. */
     amd64_tss_set_rsp0(rsp0);
 
-    /* GS-slot copy — best-effort; not relied upon for stack switching. */
+    /* GS slot - SYSCALL entry on this CPU. */
     cpu_local_t *local = cpu_local_get();
     if (local)
         local->syscall_rsp0 = rsp0;

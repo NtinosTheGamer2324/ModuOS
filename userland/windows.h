@@ -43,9 +43,24 @@ typedef struct {
     int      w, h;       /* RESIZE */
 } win_event_t;
 
+/* ---- window flags (for win_open_flags; same bits as WM_FLAG_* in wm_protocol.h) ---- */
+#define WIN_FLAG_NO_MAXIMIZE (1u << 4)  /* no maximize button; can't be maximized/fullscreened */
+#define WIN_FLAG_NO_MINIMIZE (1u << 5)  /* no minimize button; can't be minimized */
+#define WIN_FLAG_NO_CLOSE    (1u << 6)  /* no close (X) button -- offer your own Close/OK */
+#define WIN_FLAG_DIALOG      (WIN_FLAG_NO_MAXIMIZE | WIN_FLAG_NO_MINIMIZE) /* titlebar + X only */
+#define WIN_FLAG_NO_BUTTONS  (WIN_FLAG_NO_MAXIMIZE | WIN_FLAG_NO_MINIMIZE | WIN_FLAG_NO_CLOSE)
+
 /* ---- lifecycle ---- */
 win_t *win_open(const char *title, int w, int h);   /* NULL on failure */
-win_t *win_open_flags(const char *title, int w, int h, unsigned wm_flags);
+win_t *win_open_flags(const char *title, int w, int h, unsigned wm_flags); /* WIN_FLAG_* ORed */
+win_t *win_open_dialog(const char *title, int w, int h); /* = win_open_flags(..., WIN_FLAG_DIALOG) */
+/* Screen lock surface: fullscreen, topmost, owns all input (see WM_FLAG_LOCK in
+ * wm_protocol.h). token = 4 random words (not all zero) that you keep secret.
+ * Returns NULL if the lock can't be taken (another lock, no free slot, old mdw).
+ * NEVER win_close() it: that is refused. Remove it with win_unlock(). If the
+ * process dies while locked the screen STAYS locked (fail closed). */
+win_t *win_open_lock(const char *title, const uint32_t token[4]);
+int    win_unlock(win_t *w, const uint32_t token[4]);      /* 0 = unlocked, win is dead */
 void   win_close(win_t *w);                          /* marks dead + destroys */
 int    win_alive(win_t *w);                          /* 0 after close / mdw gone */
 

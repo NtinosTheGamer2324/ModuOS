@@ -44,6 +44,12 @@ pid_t   getsid(pid_t pid);
 
 unsigned int sleep(unsigned int seconds);
 
+/* sysconf: _SC_PAGESIZE, _SC_NPROCESSORS_CONF/_ONLN (online CPUs, SMP-aware). */
+#define _SC_PAGESIZE          30
+#define _SC_NPROCESSORS_CONF  83
+#define _SC_NPROCESSORS_ONLN  84
+long    sysconf(int name);
+
 int     chdir(const char *path);
 char   *getcwd(char *buf, size_t size);
 int     rmdir(const char *path);

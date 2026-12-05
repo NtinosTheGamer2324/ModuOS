@@ -103,6 +103,13 @@ int fd_open_devfs(const char *node, int flags);
 // Open a USERFS character device (e.g. "$/userland/users/auth")
 int fd_open_userfs(const char *node, int flags);
 
+/**
+ * Retarget open file/directory descriptions after a successful rename.
+ * Any descriptor whose mount slot and path match old_path is switched to
+ * new_path so later reads, writes and flushes follow the moved object.
+ */
+void fd_rename_path(int mount_slot, const char *old_path, const char *new_path);
+
 
 /**
  * Close a file descriptor

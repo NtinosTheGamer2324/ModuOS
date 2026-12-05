@@ -1,5 +1,6 @@
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/io/io.h"
+#include "moduos/kernel/debug.h"
 #include <stddef.h>
 
 /* Timeout counter for blocking operations */
@@ -10,6 +11,21 @@ uint8_t com_global_initialized = 0;
 
 /* Track which ports are initialized */
 static uint8_t com_port_initialized[4] = {0, 0, 0, 0};
+static char com1_log[COM1_LOG_CAPACITY];
+static volatile uint32_t com1_log_written;
+
+uint32_t com1_log_count(void) {
+    return com1_log_written < COM1_LOG_CAPACITY ?
+           com1_log_written : COM1_LOG_CAPACITY;
+}
+
+char com1_log_get(uint32_t index) {
+    uint32_t count = com1_log_count();
+    if (index >= count) return '\0';
+    uint32_t first = com1_log_written > COM1_LOG_CAPACITY ?
+                     com1_log_written - COM1_LOG_CAPACITY : 0;
+    return com1_log[(first + index) % COM1_LOG_CAPACITY];
+}
 
 /* Helper: Get port index from port address */
 static int get_port_index(uint16_t port) {
@@ -152,17 +168,50 @@ int com_is_initialized(uint16_t port) {
     return com_port_initialized[port_idx];
 }
 
+/* TX throttling state.
+ *
+ * Waiting for THR-empty before *every* byte serialises the CPU against the
+ * UART (87us/byte at 115200 on real hardware, and QEMU models the baud rate
+ * too). The 16550 has a 16-byte TX FIFO and THRE is set only when it is
+ * empty, so after one THRE we can burst 16 bytes without polling again.
+ *
+ * If the UART never becomes ready (absent/stuck port) we mark it dead so we
+ * stop burning COM_TIMEOUT port reads on every single byte. */
+volatile uint8_t com_force_output = 0;
+void com_set_force_output(int on) { com_force_output = on ? 1 : 0; }
+
+static uint8_t com_tx_credit[4];
+static uint8_t com_port_dead[4];
+
 int com_write_byte(uint16_t port, uint8_t data) {
     int port_idx = get_port_index(port);
-    
+
     /* If port not initialized, try early init */
     if (port_idx >= 0 && !com_port_initialized[port_idx]) {
         com_early_init(port);
     }
-    
-    if (wait_tx_ready(port) != 0) {
-        return -1; /* Timeout */
+
+    if (port == COM1_PORT) {
+        uint32_t index = com1_log_written++;
+        com1_log[index % COM1_LOG_CAPACITY] = (char)data;
     }
+
+    if (port_idx < 0) {
+        if (wait_tx_ready(port) != 0) return -1;
+        outb(port + COM_DATA_REG, data);
+        return 0;
+    }
+
+    if (com_port_dead[port_idx]) return 0; /* transcript only */
+
+    if (com_tx_credit[port_idx] == 0) {
+        if (wait_tx_ready(port) != 0) {
+            com_port_dead[port_idx] = 1;
+            return -1; /* Timeout */
+        }
+        com_tx_credit[port_idx] = 16;
+    }
+    com_tx_credit[port_idx]--;
     outb(port + COM_DATA_REG, data);
     return 0;
 }
@@ -543,4 +592,55 @@ int com_printf(uint16_t port, const char* format, ...) {
     
     __builtin_va_end(args);
     return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* Runtime reconfiguration helpers (used by $/dev/serial/comN invoke)  */
+/* ------------------------------------------------------------------ */
+
+int com_set_line(uint16_t port, uint16_t divisor, uint8_t line_config) {
+    int port_idx = get_port_index(port);
+    if (port_idx < 0 || divisor == 0) return -1;
+
+    if (!com_port_initialized[port_idx]) com_early_init(port);
+
+    /* Let any in-flight byte finish so it is not clocked out at the wrong rate. */
+    uint32_t timeout = COM_TIMEOUT;
+    while (timeout-- > 0) {
+        if (inb(port + COM_LINE_STATUS_REG) & COM_LSR_TX_EMPTY) break;
+    }
+
+    outb(port + COM_LINE_CTRL_REG, 0x80);                       /* DLAB on  */
+    outb(port + COM_DIVISOR_LOW_REG,  divisor & 0xFF);
+    outb(port + COM_DIVISOR_HIGH_REG, (divisor >> 8) & 0xFF);
+    outb(port + COM_LINE_CTRL_REG, line_config & 0x3F);         /* DLAB off */
+    return 0;
+}
+
+uint8_t com_get_modem_status(uint16_t port) {
+    return inb(port + COM_MODEM_STATUS_REG);
+}
+
+uint8_t com_get_modem_ctrl(uint16_t port) {
+    return inb(port + COM_MODEM_CTRL_REG);
+}
+
+int com_set_modem_lines(uint16_t port, int dtr, int rts) {
+    if (get_port_index(port) < 0) return -1;
+    /* Only DTR/RTS change; OUT2 (IRQ gate) is kept and loopback is never enabled. */
+    uint8_t mcr = inb(port + COM_MODEM_CTRL_REG);
+    mcr &= (uint8_t)~0x13;                  /* clear DTR, RTS, loopback */
+    if (dtr) mcr |= 0x01;
+    if (rts) mcr |= 0x02;
+    outb(port + COM_MODEM_CTRL_REG, mcr);
+    return 0;
+}
+
+int com_flush_fifo(uint16_t port, int rx, int tx) {
+    if (get_port_index(port) < 0) return -1;
+    uint8_t fcr = 0xC1;                     /* FIFO enabled, 14-byte trigger */
+    if (rx) fcr |= 0x02;
+    if (tx) fcr |= 0x04;
+    outb(port + COM_FIFO_CTRL_REG, fcr);
+    return 0;
 }

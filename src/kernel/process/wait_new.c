@@ -67,7 +67,10 @@ int do_waitpid_full(int32_t pid, int *kernel_status, int options,
                         (pid >  0 && (uint32_t)pid == child->pid) ||
                         (pid == 0 && child->pgid == parent->pgid) ||
                         (pid < -1 && child->pgid == (uint32_t)(-pid));
-            if (match && child->state == PROCESS_STATE_ZOMBIE) {
+            /* group_hold: a threaded process whose leader thread has left but
+             * whose last thread has not finished teardown yet. */
+            if (match && child->state == PROCESS_STATE_ZOMBIE &&
+                !child->group_hold) {
                 found = child;
                 break;
             }
@@ -180,6 +183,8 @@ int do_waitpid_full(int32_t pid, int *kernel_status, int options,
              * will not fire and will not attempt a second free.
              */
             extern void process_destroy(process_t *p);
+            extern void thread_reap_all(process_t *leader);
+            thread_reap_all(found);          /* free zombie thread structs */
             process_destroy(found);
 
             if (kernel_debug_is_on()) {
@@ -192,11 +197,41 @@ int do_waitpid_full(int32_t pid, int *kernel_status, int options,
             return (int)child_pid;
         }
 
-        spinlock_unlock(&children_lock);
-
-        if (options & 1)  /* WNOHANG */
+        if (options & 1) { /* WNOHANG */
+            spinlock_unlock(&children_lock);
             return 0;
+        }
 
-        sleep_on(parent);
+        /* Child exit takes children_lock before publishing the zombie, then
+         * wakes this channel. Keep the condition lock through sleep setup so
+         * an exit cannot land between the scan and becoming a waiter. The
+         * process-table lock also closes the corresponding signal wakeup gap. */
+        uint64_t table_flags;
+        process_table_lock_irqsave(&table_flags);
+        uint64_t unblocked = __atomic_load_n(&parent->pending_signals,
+                                              __ATOMIC_ACQUIRE) &
+                             ~parent->blocked_signals;
+        if (unblocked) {
+            int interrupting = 0;
+            for (int sig = 1; sig < 64; sig++) {
+                if (!(unblocked & (1ULL << sig))) continue;
+                uint64_t handler = parent->signal_actions[sig].handler;
+                if (handler != SIGNAL_IGNORE &&
+                    !(handler == SIGNAL_DEFAULT && sig == SIGCHLD)) {
+                    interrupting = 1;
+                    break;
+                }
+            }
+            process_table_unlock_irqrestore(table_flags);
+            spinlock_unlock(&children_lock);
+            check_signals();
+            if (interrupting) return -EINTR;
+            continue;
+        }
+
+        scheduler_sleep_prepare(parent);
+        process_table_unlock_irqrestore(table_flags);
+        spinlock_unlock(&children_lock);
+        schedule();
     }
 }

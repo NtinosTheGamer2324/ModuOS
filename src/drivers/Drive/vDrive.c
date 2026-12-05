@@ -3,6 +3,7 @@
 #include "moduos/drivers/Drive/ATA/atapi.h"
 #include "moduos/drivers/Drive/SATA/SATA.h"
 #include "moduos/drivers/Drive/SATA/satapi.h"
+#include "moduos/drivers/Drive/SATA/AHCI.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/macros.h"
 #include "moduos/fs/devfs.h"
@@ -681,17 +682,14 @@ int vdrive_init(void) {
     if (sata_info && sata_info->initialized) {
         com_write_string(COM1_PORT, "[vDrive] Scanning SATA drives...\n");
         
-        for (int i = 0; i < 32; i++) {
+        for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
             sata_device_t *sata_dev = sata_get_device(i);
             if (sata_dev && sata_dev->present) {
                 int vdrive_id = vdrive_register_sata_drive(i, sata_dev);
                 if (vdrive_id >= 0) {
-                    com_write_string(COM1_PORT, "[vDrive] Registered SATA drive as vDrive");
-                    char id_str[4];
-                    id_str[0] = '0' + vdrive_id;
-                    id_str[1] = '\0';
-                    com_write_string(COM1_PORT, id_str);
-                    com_write_string(COM1_PORT, "\n");
+                    com_printf(COM1_PORT,
+                               "[vDrive] Registered SATA drive as vDrive%d\n",
+                               vdrive_id);
                 }
             }
         }
@@ -708,35 +706,16 @@ int vdrive_init(void) {
             }
             int vdrive_id = vdrive_register_ata_drive(i, ata_drive);
             if (vdrive_id >= 0) {
-                com_write_string(COM1_PORT, "[vDrive] Registered ATA drive as vDrive");
-                char id_str[4];
-                id_str[0] = '0' + vdrive_id;
-                id_str[1] = '\0';
-                com_write_string(COM1_PORT, id_str);
-                com_write_string(COM1_PORT, "\n");
+                com_printf(COM1_PORT,
+                           "[vDrive] Registered ATA drive as vDrive%d\n",
+                           vdrive_id);
             }
         }
     }
     
-    com_write_string(COM1_PORT, "[vDrive] Total drives: ");
-    char count[4];
-    count[0] = '0' + vdrive_system.drive_count;
-    count[1] = ' ';
-    count[2] = '(';
-    count[3] = '\0';
-    com_write_string(COM1_PORT, count);
-    
-    count[0] = '0' + vdrive_system.sata_count;
-    count[1] = ' ';
-    count[2] = '\0';
-    com_write_string(COM1_PORT, count);
-    com_write_string(COM1_PORT, "SATA, ");
-    
-    count[0] = '0' + vdrive_system.ata_count;
-    count[1] = ' ';
-    count[2] = '\0';
-    com_write_string(COM1_PORT, count);
-    com_write_string(COM1_PORT, "ATA)\n");
+    com_printf(COM1_PORT, "[vDrive] Total drives: %u (%u SATA, %u ATA)\n",
+               vdrive_system.drive_count, vdrive_system.sata_count,
+               vdrive_system.ata_count);
     
     if (vdrive_system.drive_count == 0) {
         COM_LOG_WARN(COM1_PORT, "No drives detected!");
@@ -904,6 +883,44 @@ int vdrive_read(uint8_t vdrive_id, uint64_t lba, uint32_t count, void *buffer) {
         }
     }
     
+    /* About to start a real (polled, interrupts-masked) device command. If we
+     * are a user process inside a filesystem call, let the scheduler run
+     * someone else first: this is the point where an app launch used to hog
+     * the CPU. No-op for everyone else (boot code, kernel threads, raw
+     * vdrive users). The FS lock guarantees nobody re-enters a driver. */
+    fs_yield_point();
+
+    /* Read-ahead: filesystems typically read sector-by-sector (FAT chains,
+     * directory walks, ELF loads). Each miss would be a full AHCI command
+     * round trip, which is cheap on VirtualBox/VMware but very slow on QEMU
+     * and real hardware. On a single-sector miss for a plain disk, fetch an
+     * aligned 64 KiB window in ONE command and fill the cache with it. */
+    if (count == 1 && !is_optical && drive->sector_size == 512 &&
+        (drive->backend == VDRIVE_BACKEND_SATA || drive->backend == VDRIVE_BACKEND_ATA)) {
+        const uint32_t RA = 128;
+        uint64_t base = lba & ~(uint64_t)(RA - 1);
+        uint32_t n = RA;
+        if (drive->total_sectors && base + n > drive->total_sectors)
+            n = (base < drive->total_sectors) ? (uint32_t)(drive->total_sectors - base) : 0;
+        uint8_t *tmp = (n > 1) ? (uint8_t*)kmalloc((size_t)n * 512u) : NULL;
+        if (tmp) {
+            int r = (drive->backend == VDRIVE_BACKEND_SATA)
+                  ? ((sata_read(drive->backend_id, base, n, tmp) == SATA_SUCCESS) ? 0 : -1)
+                  : ata_read_sectors(drive->backend_id, (uint32_t)base, tmp, n);
+            if (r == 0) {
+                for (uint32_t i = 0; i < n; i++)
+                    vdrive_cache_put(vdrive_id, base + i, tmp + (size_t)i * 512u);
+                memcpy(buffer, tmp + (size_t)(lba - base) * 512u, 512u);
+                kfree(tmp);
+                drive->reads++;
+                drive->status = VDRIVE_STATUS_READY;
+                drive_last_error[vdrive_id] = VDRIVE_SUCCESS;
+                return VDRIVE_SUCCESS;
+            }
+            kfree(tmp); /* fall through to the plain single-sector path */
+        }
+    }
+
     int result = -1;
     drive->status = VDRIVE_STATUS_BUSY;
     
@@ -1110,12 +1127,7 @@ void vdrive_dump_info(uint8_t vdrive_id) {
     }
     
     com_write_string(COM1_PORT, "\n=== vDrive Information ===\n");
-    com_write_string(COM1_PORT, "Drive ID:     ");
-    char id[4];
-    id[0] = '0' + vdrive_id;
-    id[1] = '\0';
-    com_write_string(COM1_PORT, id);
-    com_write_string(COM1_PORT, "\n");
+    com_printf(COM1_PORT, "Drive ID:     %u\n", vdrive_id);
     
     com_write_string(COM1_PORT, "Type:         ");
     com_write_string(COM1_PORT, vdrive_get_type_string(drive->type));
@@ -1123,10 +1135,7 @@ void vdrive_dump_info(uint8_t vdrive_id) {
     
     com_write_string(COM1_PORT, "Backend:      ");
     com_write_string(COM1_PORT, vdrive_get_backend_string(drive->backend));
-    com_write_string(COM1_PORT, " (ID: ");
-    id[0] = '0' + drive->backend_id;
-    com_write_string(COM1_PORT, id);
-    com_write_string(COM1_PORT, ")\n");
+    com_printf(COM1_PORT, " (ID: %u)\n", drive->backend_id);
     
     com_write_string(COM1_PORT, "Status:       ");
     com_write_string(COM1_PORT, vdrive_get_status_string(drive->status));

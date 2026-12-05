@@ -34,6 +34,48 @@ static size_t alloc_start_region = 0;
 
 static spinlock_t phys_lock __attribute__((aligned(64)));
 
+/*
+ * Ranges the bootloader handed us (MB2 info, modules) that live in ordinary
+ * usable RAM. phys_init() builds its bitmap before any frame can be reserved,
+ * so these must be known up front or the metadata can land on top of them.
+ */
+#define MAX_EARLY_PROTECT 8
+static uint64_t early_protect[MAX_EARLY_PROTECT * 2];
+static size_t   early_protect_count = 0;
+
+void phys_protect_early(uint64_t pstart, uint64_t plen) {
+    if (!plen) return;
+
+    uint64_t start = pstart & ~(PAGE_SIZE - 1ULL);
+    uint64_t end   = (pstart + plen + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ULL);
+    if (end <= start) return; /* overflow guard */
+
+    if (early_protect_count >= MAX_EARLY_PROTECT) {
+        com_write_string(COM1_PORT, "[PHYS] WARNING: early protect table full\n");
+        return;
+    }
+    early_protect[early_protect_count * 2 + 0] = start;
+    early_protect[early_protect_count * 2 + 1] = end;
+    early_protect_count++;
+}
+
+/* Lowest page-aligned address >= cand where [addr, addr+bytes) is clear. */
+static uint64_t early_protect_skip(uint64_t cand, uint64_t bytes) {
+    int moved;
+    do {
+        moved = 0;
+        for (size_t i = 0; i < early_protect_count; i++) {
+            uint64_t s = early_protect[i * 2 + 0];
+            uint64_t e = early_protect[i * 2 + 1];
+            if (cand < e && cand + bytes > s) {
+                cand  = e;
+                moved = 1;
+            }
+        }
+    } while (moved);
+    return cand;
+}
+
 /* Bitmap helpers */
 static inline void bm_set(uint64_t i)   { bitmap[i >> 3] |=  (uint8_t)(1u << (i & 7)); }
 static inline void bm_clear(uint64_t i) { bitmap[i >> 3] &= ~(uint8_t)(1u << (i & 7)); }
@@ -148,24 +190,27 @@ void phys_init(uint64_t total_mem, const void *usable, size_t count) {
     if (min_meta_phys < 0x100000ULL) min_meta_phys = 0x100000ULL;
 
     /*
-     * Find a region with enough room to hold the bitmap + refcount array,
-     * starting at or above min_meta_phys.
-     *
-     * We perform a two-pass scan: first pass picks the smallest region that
-     * fits; second pass falls back to the first usable byte in any region.
+     * Pick the first region that can hold the bitmap + refcount array at or
+     * above min_meta_phys, stepping over bootloader-owned ranges. Metadata
+     * size depends on which region we start from, so it is sized per region.
      */
     uint64_t bitmap_location    = 0;
     alloc_start_region          = 0;
 
     for (size_t r = 0; r < region_count; r++) {
         uint64_t base = regions[r * 2 + 0];
-        uint64_t len  = regions[r * 2 + 1];
-        uint64_t end  = base + len;
+        uint64_t end  = base + regions[r * 2 + 1];
+
+        uint64_t frames = 0;
+        for (size_t k = r; k < region_count; k++)
+            frames += regions[k * 2 + 1] / PAGE_SIZE;
+        uint64_t need = (frames + 7) / 8 + frames * sizeof(uint32_t);
 
         uint64_t candidate = base > min_meta_phys ? base : min_meta_phys;
         candidate = (candidate + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ULL);
+        candidate = early_protect_skip(candidate, need);
 
-        if (candidate + PAGE_SIZE * 2 <= end) {
+        if (candidate + need <= end) {
             alloc_start_region = r;
             bitmap_location    = candidate;
             break;

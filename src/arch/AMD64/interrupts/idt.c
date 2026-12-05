@@ -18,6 +18,11 @@ void idt_set_entry(int vector, void (*isr)(), uint8_t flags)
     idt[vector].zero = 0;
 }
 
+void idt_set_ist(int vector, uint8_t ist)
+{
+    idt[vector].ist = ist & 7;
+}
+
 void idt_load()
 {
     idtr.limit = sizeof(idt) - 1;

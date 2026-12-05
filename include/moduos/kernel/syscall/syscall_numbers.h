@@ -57,6 +57,7 @@
 #define SYS_OPENDIR         56 /* opendir(path) -> dirfd */
 #define SYS_READDIR         57 /* readdir(dirfd, namebuf, bufsz, is_dir*, size*) */
 #define SYS_CLOSEDIR        58 /* closedir(dirfd) */
+#define SYS_RENAME           59 /* rename(old, new) */
 
 /* Userland USERFS nodes */
 #define SYS_USERFS_REGISTER 64
@@ -144,5 +145,23 @@
 #define SIG_IGN    ((void (*)(int))1)  /* Ignore signal */
 #define SIG_ERR    ((void (*)(int))-1) /* Error return */
 #define SYS_RT_SIGRETURN   25
+
+/* Threads / SMP (see kernel/process/thread.c).
+ * A thread is a schedulable entity that shares its creator's address space,
+ * heap, mmap area and file descriptors. The thread id (tid) is a pid-table slot;
+ * getpid() returns the thread-group id, gettid() the thread's own id. */
+#define SYS_GETTID          110 /* gettid() -> tid */
+#define SYS_THREAD_CREATE   111 /* (entry, user_sp, arg, tls_base) -> tid or -errno.
+                                 * New thread starts at entry(arg) on user_sp (SysV
+                                 * entry state: rsp+8 is 16-aligned, i.e. as after CALL). */
+#define SYS_THREAD_EXIT     112 /* (retval) -> never returns */
+#define SYS_THREAD_JOIN     113 /* (tid, int *retval_out) -> 0 or -errno; blocks */
+#define SYS_THREAD_DETACH   114 /* (tid) -> 0 or -errno */
+#define SYS_FUTEX           115 /* (uaddr, op, val, timeout_ms) -> 0 or -errno */
+#define SYS_SET_TLS         116 /* (base) -> 0; sets this thread's FS base */
+#define SYS_GETCPU          117 /* (unsigned *cpu, unsigned *ncpus) -> 0 */
+
+#define FUTEX_WAIT 0  /* sleep if *uaddr == val; timeout_ms 0 = forever */
+#define FUTEX_WAKE 1  /* wake every waiter on uaddr (val ignored) */
 
 #endif

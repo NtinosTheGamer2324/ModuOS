@@ -550,6 +550,24 @@ static int uctl_handle(const uctl_request_t *req, uctl_response_t *resp) {
             return 0;
         }
 
+        case UCTL_CMD_LIST_USERS: {
+            /* Public by design (login screen). Names only. */
+            char *names;
+            int n = list_usernames(&names, MAX_USERS);
+            uint64_t seen = 0;
+            int found = 0;
+            for (int i = 0; i < n && !found; i++) {
+                const char *nm = names + i * 32;
+                if (!user_exists(nm)) continue;   /* skips stray dirs */
+                if (seen++ == req->intarg) {
+                    strlcpy(resp->name, nm, sizeof(resp->name));
+                    found = 1;
+                }
+            }
+            free(names);
+            return found ? 0 : -ENOENT;
+        }
+
         case UCTL_CMD_LOGIN: {
             user_record_t r;
             /* Same error for unknown user and bad password. */
@@ -603,9 +621,8 @@ int md_main(long argc, char **argv) {
      * or if the filesystem is read-only and it was created at install time. */
     mkdir(USER_BASE_DIR);
 
-    /* Drop a stale segment from a previous run, then create ours exclusively:
-     * clients trust whoever owns the name, and shm_unlink is owner-only. */
-    shm_unlink(UCTL_IPC_SHM_NAME);
+    /* Claim the endpoint exclusively; unlinking first could disconnect a
+     * live instance and strand clients on its old shared-memory object. */
     int h = shm_open(UCTL_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666,
                      sizeof(uctl_shm_t));
     if (h < 0) {
@@ -619,14 +636,15 @@ int md_main(long argc, char **argv) {
         printf("userctl: mmap of mailbox failed\n");
         return 1;
     }
-    memset(shm, 0, sizeof(*shm));
+    /* New shared-memory pages are zeroed by the kernel. */
 
     printf("userctl: mailbox '%s' ready\n", UCTL_IPC_SHM_NAME);
 
     uctl_request_t  req;
     uctl_response_t resp;
     for (;;) {
-        if (uctl_get_state(shm) == UCTL_SLOT_REQUEST_PENDING) {
+        if (uctl_transition(shm, UCTL_SLOT_REQUEST_PENDING,
+                            UCTL_SLOT_PROCESSING)) {
             /* Work on a private copy so the secrets leave shared memory
              * before the slow part (filesystem I/O) starts. */
             memcpy(&req, &shm->req, sizeof(req));
@@ -642,7 +660,11 @@ int md_main(long argc, char **argv) {
             uctl_scrub(&req, sizeof(req));
 
             memcpy(&shm->resp, &resp, sizeof(resp));
-            uctl_set_state(shm, UCTL_SLOT_RESPONSE_READY);
+            if (!uctl_transition(shm, UCTL_SLOT_PROCESSING,
+                                 UCTL_SLOT_RESPONSE_READY)) {
+                uctl_scrub(&shm->resp, sizeof(shm->resp));
+                uctl_transition(shm, UCTL_SLOT_ABANDONED, UCTL_SLOT_IDLE);
+            }
         }
         yield();
     }

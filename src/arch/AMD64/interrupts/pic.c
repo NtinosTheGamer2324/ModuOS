@@ -5,6 +5,8 @@
 #define ICW1_ICW4  0x01
 #define ICW4_8086  0x01
 
+static int g_pic_enabled = 1;
+
 void pic_remap(int offset1, int offset2)
 {
     uint8_t pic1_mask = inb(PIC1_DATA);
@@ -46,6 +48,8 @@ void pic_send_eoi(uint8_t irq)
 }
 
 void pic_mask_irq(uint8_t irq) {
+    if (irq >= 16)
+        return;
     uint16_t port;
     uint8_t value;
     if (irq < 8) {
@@ -59,6 +63,8 @@ void pic_mask_irq(uint8_t irq) {
 }
 
 void pic_unmask_irq(uint8_t irq) {
+    if (irq >= 16)
+        return;
     uint16_t port;
     uint8_t value;
     if (irq < 8) {
@@ -69,4 +75,23 @@ void pic_unmask_irq(uint8_t irq) {
     }
     value = inb(port) & (uint8_t)~(1u << irq);
     outb(port, value);
+}
+
+int pic_register_irq(int irq)
+{
+    if (!g_pic_enabled || irq < 0 || irq > 15)
+        return -1;
+    return 0;
+}
+
+int pic_is_enabled(void)
+{
+    return g_pic_enabled;
+}
+
+void pic_disable(void)
+{
+    outb(PIC1_DATA, 0xFF);
+    outb(PIC2_DATA, 0xFF);
+    g_pic_enabled = 0;
 }

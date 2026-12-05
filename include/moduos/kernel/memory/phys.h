@@ -6,6 +6,9 @@
 
 #define PAGE_SIZE 4096ULL
 
+/* Register a bootloader-owned range; must be called before phys_init(). */
+void phys_protect_early(uint64_t pstart, uint64_t plen);
+
 /* Called by memory_init: pass total memory and pointer to usable regions array.
  * usable_regions is an array of pairs {addr, len} laid out as uint64_t[2*count].
  */

@@ -12,7 +12,7 @@
 // another process's credentials.
 //
 // Server (userctl):
-//   shm_unlink + shm_open(UCTL_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL)
+//   shm_open(UCTL_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL)
 //   mmap once, then answer UCTL_SLOT_REQUEST_PENDING with RESPONSE_READY.
 // Client:
 //   uctl_attach() once, then uctl_call() per request.
@@ -37,6 +37,11 @@ typedef enum {
     UCTL_CMD_CREATEUSER  = 4,  /* arg_user, arg_pass, admin_*   -> uid
                                 * (admin_* not needed while no users exist)    */
     UCTL_CMD_DELETEUSER  = 5,  /* arg_user, admin_*                            */
+    UCTL_CMD_LIST_USERS  = 6,  /* intarg = index (0-based)      -> name
+                                * -ENOENT once index is past the last user.   */
+                               /* No credentials: a login screen needs the names
+                                * before anyone has authenticated. Returns the
+                                * name only, never uid/gid/groups.              */
 } uctl_cmd_t;
 
 typedef struct {
@@ -61,6 +66,8 @@ typedef enum {
     UCTL_SLOT_IDLE            = 0,
     UCTL_SLOT_REQUEST_PENDING = 1,
     UCTL_SLOT_RESPONSE_READY  = 2,
+    UCTL_SLOT_PROCESSING      = 3,
+    UCTL_SLOT_ABANDONED       = 4,
 } uctl_slot_state_t;
 
 typedef struct {
@@ -100,6 +107,13 @@ static inline void uctl_set_state(uctl_shm_t *shm, uctl_slot_state_t s) {
     __atomic_store_n(&shm->state, (uint32_t)s, __ATOMIC_RELEASE);
 }
 
+static inline int uctl_transition(uctl_shm_t *shm, uctl_slot_state_t from,
+                                  uctl_slot_state_t to) {
+    uint32_t expected = (uint32_t)from;
+    return __atomic_compare_exchange_n(&shm->state, &expected, (uint32_t)to,
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 /* Maps the service mailbox. Returns NULL when userctl is not running. */
 static inline uctl_shm_t *uctl_attach(void) {
     int h = shm_open(UCTL_IPC_SHM_NAME, O_RDWR, 0, 0);
@@ -109,11 +123,20 @@ static inline uctl_shm_t *uctl_attach(void) {
 }
 
 /* One round trip. Returns resp->status, or -1 if the mailbox stayed busy or
- * the service never answered. The request is scrubbed from the slot (and
- * the caller's copy is left to the caller) once the call completes. */
+ * the service never answered. Timed-out requests remain reserved until the
+ * service retires its private copy, preventing the next caller overwriting it. */
 static inline int uctl_call(uctl_shm_t *shm, const uctl_request_t *req,
                             uctl_response_t *out) {
     if (uctl_lock(shm, UCTL_IPC_LOCK_TIMEOUT_MS) != 0) return -1;
+
+    uint64_t idle_deadline = time_ms() + UCTL_IPC_LOCK_TIMEOUT_MS;
+    while (uctl_get_state(shm) != UCTL_SLOT_IDLE) {
+        if (time_ms() >= idle_deadline) {
+            uctl_unlock(shm);
+            return -1;
+        }
+        yield();
+    }
 
     memcpy(&shm->req, req, sizeof(*req));
     uctl_set_state(shm, UCTL_SLOT_REQUEST_PENDING);
@@ -125,9 +148,30 @@ static inline int uctl_call(uctl_shm_t *shm, const uctl_request_t *req,
         yield();
     }
 
-    if (got) memcpy(out, &shm->resp, sizeof(*out));
-    uctl_scrub(&shm->req, sizeof(shm->req));
-    uctl_set_state(shm, UCTL_SLOT_IDLE);
+    if (got) {
+        memcpy(out, &shm->resp, sizeof(*out));
+        uctl_set_state(shm, UCTL_SLOT_IDLE);
+    } else {
+        for (;;) {
+            uctl_slot_state_t state = uctl_get_state(shm);
+            if (state == UCTL_SLOT_RESPONSE_READY) {
+                memcpy(out, &shm->resp, sizeof(*out));
+                uctl_set_state(shm, UCTL_SLOT_IDLE);
+                got = 1;
+                break;
+            }
+            if (state == UCTL_SLOT_REQUEST_PENDING &&
+                uctl_transition(shm, UCTL_SLOT_REQUEST_PENDING,
+                                UCTL_SLOT_IDLE)) {
+                uctl_scrub(&shm->req, sizeof(shm->req));
+                break;
+            }
+            if (state == UCTL_SLOT_PROCESSING &&
+                uctl_transition(shm, UCTL_SLOT_PROCESSING,
+                                UCTL_SLOT_ABANDONED)) break;
+            if (state == UCTL_SLOT_ABANDONED || state == UCTL_SLOT_IDLE) break;
+        }
+    }
     uctl_unlock(shm);
 
     return got ? out->status : -1;
@@ -142,6 +186,21 @@ static inline int uctl_name_of_uid(uctl_shm_t *shm, uint64_t uid,
     req.cmd = UCTL_CMD_GETUSERNAME;
     req.intarg = uid;
     if (uctl_call(shm, &req, &resp) != 0) return -1;
+    strlcpy(out, resp.name, out_sz);
+    return 0;
+}
+
+/* index-th username (0-based). Returns 0 on success, -ENOENT past the end,
+ * other negative values on IPC failure. Loop until non-zero to enumerate. */
+static inline int uctl_list_users(uctl_shm_t *shm, uint64_t index,
+                                  char *out, size_t out_sz) {
+    uctl_request_t req;
+    uctl_response_t resp;
+    memset(&req, 0, sizeof(req));
+    req.cmd = UCTL_CMD_LIST_USERS;
+    req.intarg = index;
+    int rc = uctl_call(shm, &req, &resp);
+    if (rc != 0) return rc;
     strlcpy(out, resp.name, out_sz);
     return 0;
 }

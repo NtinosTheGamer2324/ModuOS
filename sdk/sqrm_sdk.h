@@ -199,10 +199,17 @@ typedef struct fs_ext_driver_ops {
 
     int (*read_file)(fs_mount_t *mount, const char *path, void *buffer, size_t buffer_size, size_t *bytes_read);
     int (*write_file)(fs_mount_t *mount, const char *path, const void *buffer, size_t size);
+    int (*create_file)(fs_mount_t *mount, const char *path, int truncate);
     int (*stat)(fs_mount_t *mount, const char *path, fs_file_info_t *info);
     int (*file_exists)(fs_mount_t *mount, const char *path);
     int (*directory_exists)(fs_mount_t *mount, const char *path);
     int (*list_directory)(fs_mount_t *mount, const char *path);
+
+    int (*mkdir)(fs_mount_t *mount, const char *path);
+    int (*rmdir)(fs_mount_t *mount, const char *path);
+    int (*unlink)(fs_mount_t *mount, const char *path);
+    int (*rename)(fs_mount_t *mount, const char *old_path,
+                  const char *new_path);
 
     fs_dir_t* (*opendir)(fs_mount_t *mount, const char *path);
     int (*readdir)(fs_dir_t *dir, fs_dirent_t *entry);
@@ -491,8 +498,10 @@ typedef struct sqrm_kernel_api {
     void (*outl)(uint16_t port, uint32_t val);
 
     /* IRQ — AUDIO modules only; NULL for all other types. */
-    void (*irq_install_handler)(int irq, void (*handler)(void));
+    int (*irq_install_handler)(int irq, void (*handler)(void));
     void (*irq_uninstall_handler)(int irq);
+    // Deprecated: the kernel sends the EOI after the handler returns, so
+    // this is a no-op. Handlers must not rely on it.
     void (*pic_send_eoi)(uint8_t irq);
 
     /* Timing — always available */
@@ -591,6 +600,20 @@ typedef struct sqrm_kernel_api {
     int (*usercopy_string_from_user)(char *kernel_dst, const char *user_src, size_t max_len);
 
     void (*panic_system)(const char* title, const char* message, const char* tips, const char* err_cat, const char* err_code, int reboot_delay);
+
+    // IRQ with explicit trigger/polarity. Appended at the end to keep older
+    // layouts valid. flags: bit0 = level triggered, bit1 = active low
+    // (IRQ_FLAG_PCI = 0x3, what PCI INTx wants); 0 = ISA default.
+    // Returns 0 on success, -1 if the line could not be claimed.
+    int (*irq_install_handler_flags)(int irq, void (*handler)(void), uint32_t flags);
+
+    /* NET firmware sidecar access, limited to SQRM_MODULE_DIR. */
+    int (*fs_read_module_file)(const char *filename, void *buffer,
+                               size_t capacity, size_t *bytes_read);
+
+    // Shared IRQ handlers return 0 when they handled the interrupt or -1
+    // when dispatch should try the next shared handler.
+    int (*register_shared_irq)(int irq, int (*handler)(void), uint32_t flags);
 } sqrm_kernel_api_t;
 
 typedef int (*sqrm_module_init_fn)(const sqrm_kernel_api_t *api);

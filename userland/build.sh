@@ -50,11 +50,11 @@ LD_SCRIPT_LIB="lib_user.ld"  # shared libs (ET_DYN)
 #
 # libc (libc/libc.c -> dist/libc.sqrl) is built from libc/, not from lib_libc.c,
 # and every other library and every app is linked against it, so it comes first.
-SHARED_LIBS="libc demo_gfx fnt crypto tls windows"
+SHARED_LIBS="libc demo_gfx fnt crypto tls windows cfg guitk qrcode"
 
 # Libraries that need other .sqrl libraries, as lib:dep1,dep2. The deps become
 # DT_NEEDED entries so ld-moduos loads them when the library is loaded.
-LIB_DEPS="tls:crypto windows:fnt"
+LIB_DEPS="tls:crypto windows:fnt guitk:windows"
 
 # Apps linked dynamically, as app:lib1,lib2 (names without lib_/.sqrl).
 DYNAMIC_APPS="demo_dyn:demo_gfx
@@ -71,7 +71,6 @@ DYNAMIC_APPS="demo_dyn:demo_gfx
     mdw_test:fnt
     mdterm:fnt
     mdparted_gui:fnt
-    mdrun:fnt
     mdinfo:fnt
     mdfm:fnt
     mdedit:fnt
@@ -80,7 +79,25 @@ DYNAMIC_APPS="demo_dyn:demo_gfx
     ntosiux_ttyman:fnt
     win_demo:fnt,windows
     sshc:crypto
-    sshd:crypto"
+    sshd:crypto
+    zenith5.1:cfg
+    comview:fnt
+    mdwlogon:fnt,windows,guitk
+    setup:fnt,windows,guitk
+    shellmgr:cfg
+    login:cfg
+    mdver:fnt,windows,guitk,cfg
+    mdcalc:fnt,windows,guitk
+    mdrun:fnt,windows,guitk,cfg
+    mdnet:fnt,windows,guitk
+    mdclock:fnt,windows,guitk
+    plainedit:fnt,windows,guitk
+    taskmgr:fnt,windows,guitk
+    mdqr:fnt,windows,guitk,qrcode
+    mdpaint:fnt,windows,guitk
+    mdplay:fnt,windows,guitk
+    mdaudmgr:fnt,windows,guitk
+    mdlock:fnt,windows,guitk"
 
 list_has() {
     for item in $2; do
@@ -396,7 +413,7 @@ for obj in "$BUILD_DIR"/*.o; do
             ld_app "$base" "$obj" "$BUILD_DIR/lib_NodGL.o" "$BUILD_DIR/lib_gfx2d.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
                 --hash-style=sysv
             ;;
-        demo_welcome|demo_notes|mdw_test|mdterm|mdparted_gui|mdrun|mdbindkeys|mdinfo|mdfm|mdedit|mdtaskbar|mddesktop)
+        demo_welcome|demo_notes|mdw_test|mdterm|mdparted_gui|mdbindkeys|mdinfo|mdfm|mdedit|mdtaskbar|mddesktop)
             bin="$DIST_DIR/${base}.sqr"
             echo "[BUILD] LD(app static fnt) $obj + lib_fnt.o -> $bin"
             ld_app "$base" "$obj" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \

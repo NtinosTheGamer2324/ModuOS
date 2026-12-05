@@ -1,10 +1,8 @@
 //fs.c - Kernel-owned mount table with FORMAT support
 #include "moduos/fs/fs.h"
-#include "moduos/fs/DOS/FAT32/fat32.h"
-#include "moduos/fs/ISOFS/iso9660.h"
-#include "moduos/fs/MDFS/mdfs.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/spinlock.h"
+#include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/errno.h"
 #include "moduos/kernel/memory/string.h"
 #include "moduos/arch/AMD64/interrupts/timer.h"
@@ -213,6 +211,38 @@ static int fs_try_external_mount(int vdrive_id, uint32_t lba, fs_mount_t *mount,
     return 0;
 }
 
+// Try one named external driver on a specific partition. Used when the caller
+// asks for an explicit filesystem type.
+static int fs_try_external_mount_named(int vdrive_id, uint32_t lba,
+                                       const char *name, fs_mount_t *mount) {
+    if (!name || !mount) return 0;
+
+    for (int i = 0; i < FS_EXT_MAX_DRIVERS; i++) {
+        if (!g_ext_drivers[i].in_use || !g_ext_drivers[i].ops) continue;
+        if (strcmp(g_ext_drivers[i].name, name) != 0) continue;
+        if (g_ext_drivers[i].ops->probe(vdrive_id, lba) != 1) return 0;
+
+        mount->type = FS_TYPE_EXTERNAL;
+        mount->handle = -1;
+        mount->valid = 1;
+        mount->ext_ops = g_ext_drivers[i].ops;
+        mount->ext_ctx = NULL;
+        memset(mount->ext_name, 0, sizeof(mount->ext_name));
+        strncpy(mount->ext_name, g_ext_drivers[i].name,
+                sizeof(mount->ext_name) - 1);
+
+        if (g_ext_drivers[i].ops->mount(vdrive_id, lba, mount) == 0) return 1;
+
+        mount->valid = 0;
+        mount->ext_ops = NULL;
+        mount->ext_ctx = NULL;
+        mount->ext_name[0] = 0;
+        return 0;
+    }
+
+    return 0;
+}
+
 typedef struct {
     fs_mount_t mount;
     int vdrive_id;
@@ -314,8 +344,9 @@ int fs_format(int vdrive_id, uint32_t partition_lba, uint32_t partition_sectors,
     VGA_Write(volume_label ? volume_label : "NO NAME");
     VGA_Write("...\n");
     
-    int result = fat32_format(vdrive_id, partition_lba, partition_sectors,
-                             volume_label, sectors_per_cluster);
+    int result = fs_ext_mkfs("fatt32", vdrive_id, partition_lba,
+                             partition_sectors, volume_label);
+    (void)sectors_per_cluster; /* cluster size is derived from volume size */
     
     if (result != 0) {
         com_write_string(COM1_PORT, "[FS] Format failed with code ");
@@ -357,201 +388,55 @@ int fs_mount_drive(int vdrive_id, uint32_t partition_lba, fs_type_t type) {
         return -3;
     }
     
-    /* Mount the filesystem */
+    /* Mount the filesystem. Every filesystem is an external SQRM module now. */
     fs_mount_t mount = {0};
-    int handle = -1;
-
-    /* Keep underlying error codes for diagnostics */
-    int fat_rc = -9999;
-    int iso_rc = -9999;
+    int mounted = 0;
+    const char *ext_name = NULL;
 
     /* If partition_lba is 0, auto-detect. Otherwise, use specified LBA */
     if (partition_lba == 0 && type == FS_TYPE_UNKNOWN) {
-        /* Auto-detect filesystem AND partition (built-ins first) */
-        fat_rc = fat32_mount_auto(vdrive_id);
-        handle = fat_rc;
-        if (handle >= 0) {
-            mount.type = FS_TYPE_FAT32;
-            mount.handle = handle;
-            mount.valid = 1;
-            /* Get actual LBA from mounted filesystem */
-            const fat32_fs_t *fs = fat32_get_fs(handle);
-            if (fs) partition_lba = fs->partition_lba;
+        /* Prefer a whole-disk (superfloppy) match, then scan MBR partitions. */
+        if (fs_try_external_mount(vdrive_id, 0, &mount, &ext_name)) {
+            mounted = 1;
         } else {
-            /* Only probe ISO9660 automatically on optical drives. */
-            vdrive_t *vd = vdrive_get(vdrive_id);
-            int is_optical = 0;
-            if (vd) {
-                is_optical = (vd->type == VDRIVE_TYPE_ATA_ATAPI || vd->type == VDRIVE_TYPE_SATA_OPTICAL);
-            }
-
-            if (is_optical) {
-                iso_rc = iso9660_mount_auto(vdrive_id);
-                handle = iso_rc;
-            } else {
-                iso_rc = -9999;
-                handle = -1;
-            }
-
-            if (handle >= 0) {
-                mount.type = FS_TYPE_ISO9660;
-                mount.handle = handle;
-                mount.valid = 1;
-                /* Get actual LBA from mounted filesystem */
-                const iso9660_fs_t *fs = iso9660_get_fs(handle);
-                if (fs) partition_lba = fs->partition_lba;
-            } else {
-                // Try external filesystem drivers (after built-ins)
-                com_write_string(COM1_PORT, "[FS] Trying external FS drivers...\n");
-
-                // First try whole-disk (superfloppy) match at LBA 0.
-                const char *ext_name = NULL;
-                if (fs_try_external_mount(vdrive_id, 0, &mount, &ext_name)) {
-                    com_write_string(COM1_PORT, "[FS] External FS matched: ");
-                    com_write_string(COM1_PORT, ext_name);
-                    com_write_string(COM1_PORT, " (LBA 0)\n");
-                } else {
-                    // Then try MBR partitions.
-                    uint32_t first_lba[4];
-                    uint8_t ptype[4];
-                    (void)ptype;
-                    int pc = fs_mbr_list_partitions(vdrive_id, first_lba, ptype);
-                    if (pc > 0) {
-                        // Fast-path: if partition type is ModularFS (0xE1), try in-kernel MDFS first.
-                        for (int pi = 0; pi < 4; pi++) {
-                            if (first_lba[pi] == 0) continue;
-                            if (ptype[pi] == 0xE1) {
-                                int mh = mdfs_mount(vdrive_id, first_lba[pi]);
-                                if (mh >= 0) {
-                                    mount.type = FS_TYPE_MDFS;
-                                    mount.handle = mh;
-                                    mount.valid = 1;
-                                    partition_lba = first_lba[pi];
-                                    goto autodetect_done;
-                                }
-                            }
-                        }
-
-                        com_write_string(COM1_PORT, "[FS] Probing external drivers on MBR partitions...\n");
-                        for (int pi = 0; pi < 4; pi++) {
-                            if (first_lba[pi] == 0) continue;
-                            if (fs_try_external_mount(vdrive_id, first_lba[pi], &mount, &ext_name)) {
-                                com_write_string(COM1_PORT, "[FS] External FS matched: ");
-                                com_write_string(COM1_PORT, ext_name);
-                                com_write_string(COM1_PORT, " (LBA ");
-                                char lba_str[16];
-                                itoa(first_lba[pi], lba_str, 10);
-                                com_write_string(COM1_PORT, lba_str);
-                                com_write_string(COM1_PORT, ")\n");
-                                partition_lba = first_lba[pi];
-                                break;
-                            }
-                        }
+            uint32_t first_lba[4];
+            uint8_t ptype[4];
+            (void)ptype;
+            int pc = fs_mbr_list_partitions(vdrive_id, first_lba, ptype);
+            if (pc > 0) {
+                for (int pi = 0; pi < 4; pi++) {
+                    if (first_lba[pi] == 0) continue;
+                    if (fs_try_external_mount(vdrive_id, first_lba[pi], &mount,
+                                              &ext_name)) {
+                        partition_lba = first_lba[pi];
+                        mounted = 1;
+                        break;
                     }
                 }
             }
         }
-autodetect_done:
     } else if (type == FS_TYPE_UNKNOWN) {
-        /* User specified LBA, but unknown filesystem type.
-         * IMPORTANT: If FAT32 probe fails with an invalid boot signature (-3),
-         * do NOT fall back to other filesystem probes, because that can lead
-         * to incorrect auto-mounts (false positives) on unformatted/unknown data.
-         */
-        // First try MDFS (in-kernel) since FAT32 signature mismatch is common on non-FAT partitions.
-        int mdfs_rc = mdfs_mount(vdrive_id, partition_lba);
-        if (mdfs_rc >= 0) {
-            mount.type = FS_TYPE_MDFS;
-            mount.handle = mdfs_rc;
-            mount.valid = 1;
-        } else {
-            fat_rc = fat32_mount(vdrive_id, partition_lba);
-            handle = fat_rc;
-            if (handle >= 0) {
-                mount.type = FS_TYPE_FAT32;
-                mount.handle = handle;
-                mount.valid = 1;
-            } else {
-                /* fall through to ISO/external probing below */
-            }
-            /*
-             * FAT32 returning -3 (invalid boot signature) is expected for non-FAT partitions
-             * (e.g. ext2). Do NOT treat it as a hard failure here; continue probing other
-             * filesystem types.
-             */
-            /* Only probe ISO9660 on optical drives unless explicitly requested. */
-            vdrive_t *vd = vdrive_get(vdrive_id);
-            int is_optical = 0;
-            if (vd) {
-                is_optical = (vd->type == VDRIVE_TYPE_ATA_ATAPI || vd->type == VDRIVE_TYPE_SATA_OPTICAL);
-            }
-
-            if (is_optical) {
-                iso_rc = iso9660_mount(vdrive_id, partition_lba);
-                handle = iso_rc;
-            } else {
-                iso_rc = -9999;
-                handle = -1;
-            }
-
-            if (handle >= 0) {
-                mount.type = FS_TYPE_ISO9660;
-                mount.handle = handle;
-                mount.valid = 1;
-            } else {
-                // external
-                com_write_string(COM1_PORT, "[FS] Trying external FS drivers...\n");
-                const char *ext_name = NULL;
-                if (fs_try_external_mount(vdrive_id, partition_lba, &mount, &ext_name)) {
-                    com_write_string(COM1_PORT, "[FS] External FS matched: ");
-                    com_write_string(COM1_PORT, ext_name);
-                    com_write_string(COM1_PORT, "\n");
-                }
-            }
-        }
+        /* User specified an LBA but no type: probe external drivers there. */
+        if (fs_try_external_mount(vdrive_id, partition_lba, &mount, &ext_name))
+            mounted = 1;
     } else {
-        /* User specified both LBA and filesystem type */
+        /* User specified both LBA and type: map the legacy fs_type_t onto the
+         * module names and mount that driver only. */
+        const char *name = NULL;
         switch (type) {
-            case FS_TYPE_FAT32:
-                fat_rc = fat32_mount(vdrive_id, partition_lba);
-                handle = fat_rc;
-                if (handle >= 0) {
-                    mount.type = FS_TYPE_FAT32;
-                    mount.handle = handle;
-                    mount.valid = 1;
-                }
-                break;
-
-            case FS_TYPE_ISO9660:
-                iso_rc = iso9660_mount(vdrive_id, partition_lba);
-                handle = iso_rc;
-                if (handle >= 0) {
-                    mount.type = FS_TYPE_ISO9660;
-                    mount.handle = handle;
-                    mount.valid = 1;
-                }
-                break;
-
-            case FS_TYPE_MDFS: {
-                int mrc = mdfs_mount(vdrive_id, partition_lba);
-                handle = mrc;
-                if (handle >= 0) {
-                    mount.type = FS_TYPE_MDFS;
-                    mount.handle = handle;
-                    mount.valid = 1;
-                }
-                break;
-            }
-
-            default:
-                return -4;
+            case FS_TYPE_FAT32:   name = "fatt32";  break;
+            case FS_TYPE_ISO9660: name = "iso9660"; break;
+            case FS_TYPE_MDFS:    name = "mdfs";    break;
+            default: return -4;
         }
+        if (fs_try_external_mount_named(vdrive_id, partition_lba, name, &mount))
+            mounted = 1;
     }
 
-    if (!mount.valid) {
+    if (!mounted || !mount.valid) {
         com_printf(COM1_PORT,
-                   "[FS] fs_mount_drive failed: vDrive=%d lba=%u type=%d fat_rc=%d iso_rc=%d\n",
-                   vdrive_id, (unsigned)partition_lba, (int)type, fat_rc, iso_rc);
+                   "[FS] fs_mount_drive failed: vDrive=%d lba=%u type=%d\n",
+                   vdrive_id, (unsigned)partition_lba, (int)type);
         return -5;
     }
     
@@ -604,23 +489,9 @@ int fs_unmount_slot(int slot) {
     
     fs_mount_t* mount = &mount_table[slot].mount;
     
-    switch (mount->type) {
-        case FS_TYPE_FAT32:
-            fat32_unmount(mount->handle);
-            break;
-        case FS_TYPE_ISO9660:
-            iso9660_unmount(mount->handle);
-            break;
-        case FS_TYPE_MDFS:
-            mdfs_unmount(mount->handle);
-            break;
-        case FS_TYPE_EXTERNAL:
-            if (mount->ext_ops && mount->ext_ops->unmount) {
-                mount->ext_ops->unmount(mount);
-            }
-            break;
-        default:
-            break;
+    if (mount->type == FS_TYPE_EXTERNAL && mount->ext_ops &&
+        mount->ext_ops->unmount) {
+        mount->ext_ops->unmount(mount);
     }
     
     mount_table[slot].in_use = 0;
@@ -758,6 +629,55 @@ int fs_get_mount_count(void) {
 
 /* --- FILE OPERATIONS --- */
 
+/* ---------------------------------------------------------------------------
+ * FS lock + yield point
+ *
+ * Every syscall runs with interrupts masked and is never preempted, and disk
+ * reads are polled. So a single app launch (read the ELF, walk the FAT, ...)
+ * used to own the CPU for its whole duration and nothing else -- the window
+ * manager, input, rendering -- ran until it finished.
+ *
+ * Fix: let the process hand the CPU back *while the disk is the bottleneck*.
+ * vdrive_read() calls fs_yield_point() right before each real device command.
+ * That is only safe if no other process can be inside a filesystem driver at
+ * the same time (static scratch buffers, half-updated FAT state), hence this
+ * lock: it is recursive, taken around every driver entry, and waiters yield
+ * instead of spinning, so the lock owner (parked in a disk wait) always gets
+ * the CPU back. Boot / idle contexts (no current process, or pid 0) skip it
+ * entirely and behave exactly as before.
+ * ------------------------------------------------------------------------- */
+static process_t *volatile g_fs_owner;
+static int                 g_fs_depth;
+
+int fs_lock(void) {
+    process_t *me = process_get_current();
+    if (!me || me->pid == 0) return 0;
+    if (g_fs_owner == me) { g_fs_depth++; return 1; }
+    for (;;) {
+        process_t *expected = NULL;
+        if (__atomic_compare_exchange_n(&g_fs_owner, &expected, me, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;
+        process_yield(); /* owner is runnable (or parked in a disk wait): let it run */
+    }
+    g_fs_depth = 1;
+    return 1;
+}
+
+void fs_unlock(int token) {
+    if (!token) return;
+    if (--g_fs_depth == 0)
+        __atomic_store_n(&g_fs_owner, (process_t *)NULL, __ATOMIC_RELEASE);
+}
+
+void fs_yield_point(void) {
+    process_t *me = process_get_current();
+    if (me && me->is_user && g_fs_owner == me)
+        process_yield();
+}
+
+#define FSCALL(expr) ({ int _fl = fs_lock(); __typeof__(expr) _fr = (expr); fs_unlock(_fl); _fr; })
+
 int fs_read_file(fs_mount_t* mount, const char* path, void* buffer, 
                  size_t buffer_size, size_t* bytes_read) {
     if (!mount || !mount->valid || !path || !buffer) {
@@ -769,29 +689,13 @@ int fs_read_file(fs_mount_t* mount, const char* path, void* buffer,
 
     int result = -1;
     size_t size = 0;
-    
-    if (mount->type == FS_TYPE_EXTERNAL && mount->ext_ops && mount->ext_ops->read_file) {
-        result = mount->ext_ops->read_file(mount, path, buffer, buffer_size, &size);
-    } else {
-        switch (mount->type) {
-            case FS_TYPE_FAT32:
-                result = fat32_read_file_by_path(mount->handle, path, buffer, 
-                                                buffer_size, &size);
-                break;
 
-            case FS_TYPE_ISO9660:
-                result = iso9660_read_file_by_path(mount->handle, path, buffer, buffer_size, &size);
-                break;
-
-            case FS_TYPE_MDFS:
-                result = mdfs_read_file_by_path(mount->handle, path, buffer, buffer_size, &size);
-                break;
-
-            default:
-                return -3;
-        }
+    if (mount->type != FS_TYPE_EXTERNAL || !mount->ext_ops ||
+        !mount->ext_ops->read_file) {
+        return -3;
     }
-    
+    result = FSCALL(mount->ext_ops->read_file(mount, path, buffer, buffer_size, &size));
+
     if (bytes_read) *bytes_read = size;
 
     if (g_fs_trace) {
@@ -823,32 +727,11 @@ int fs_write_file_at(fs_mount_t* mount, const char* path, const void* buffer, si
     uint64_t t0 = 0;
     if (g_fs_trace) t0 = get_system_ticks();
 
-    /* External FS drivers currently only expose whole-file overwrite (no offset writes). */
-    if (mount->type == FS_TYPE_EXTERNAL) {
-        if (offset != 0) return -10;
-        if (mount->ext_ops && mount->ext_ops->write_file) {
-            return mount->ext_ops->write_file(mount, path, buffer, size);
-        }
-        return -4;
-    }
-
-    int rc;
-    switch (mount->type) {
-        case FS_TYPE_FAT32:
-            /* FAT32 write path is whole-file overwrite only for now. */
-            if (offset != 0) rc = -10;
-            else rc = fat32_write_file_by_path(mount->handle, path, buffer, size);
-            break;
-        case FS_TYPE_ISO9660:
-            rc = -EROFS; // read-only
-            break;
-        case FS_TYPE_MDFS:
-            rc = mdfs_write_file_at_by_path(mount->handle, path, buffer, size, offset);
-            break;
-        default:
-            rc = -3;
-            break;
-    }
+    /* External FS drivers expose whole-file overwrite only (no offset writes). */
+    if (mount->type != FS_TYPE_EXTERNAL) return -3;
+    if (offset != 0) return -10;
+    if (!mount->ext_ops || !mount->ext_ops->write_file) return -4;
+    int rc = FSCALL(mount->ext_ops->write_file(mount, path, buffer, size));
 
     if (g_fs_trace) {
         uint64_t t1 = get_system_ticks();
@@ -874,92 +757,12 @@ int fs_stat(fs_mount_t* mount, const char* path, fs_file_info_t* info) {
     }
     
     memset(info, 0, sizeof(fs_file_info_t));
-    
-    if (mount->type == FS_TYPE_EXTERNAL && mount->ext_ops && mount->ext_ops->stat) {
-        return mount->ext_ops->stat(mount, path, info);
+
+    if (mount->type != FS_TYPE_EXTERNAL || !mount->ext_ops ||
+        !mount->ext_ops->stat) {
+        return -4;
     }
-
-    switch (mount->type) {
-        case FS_TYPE_FAT32: {
-            struct __attribute__((packed)) {
-                char name[11];
-                uint8_t attr;
-                uint8_t nt_reserved;
-                uint8_t create_time_tenth;
-                uint16_t create_time;
-                uint16_t create_date;
-                uint16_t last_access_date;
-                uint16_t first_cluster_high;
-                uint16_t write_time;
-                uint16_t write_date;
-                uint16_t first_cluster_low;
-                uint32_t filesize;
-            } entry;
-            
-            extern int fat32_find_file(int handle, const char* path, void* out_entry);
-            
-            int result = fat32_find_file(mount->handle, path, &entry);
-            if (result != 0) return -2;
-            
-            int idx = 0;
-            for (int j = 0; j < 8 && entry.name[j] != ' '; j++) {
-                info->name[idx++] = entry.name[j];
-            }
-            int has_ext = 0;
-            for (int j = 8; j < 11; j++) {
-                if (entry.name[j] != ' ') { has_ext = 1; break; }
-            }
-            if (has_ext) {
-                info->name[idx++] = '.';
-                for (int j = 8; j < 11 && entry.name[j] != ' '; j++) {
-                    info->name[idx++] = entry.name[j];
-                }
-            }
-            info->name[idx] = '\0';
-            
-            info->size = entry.filesize;
-            info->is_directory = (entry.attr & 0x10) ? 1 : 0;
-            info->cluster = ((uint32_t)entry.first_cluster_high << 16) | 
-                           (uint32_t)entry.first_cluster_low;
-            return 0;
-        }
-            
-        case FS_TYPE_ISO9660: {
-            iso9660_dir_entry_t entry;
-            
-            int result = iso9660_find_file(mount->handle, path, &entry);
-            if (result != 0) return -2;
-            
-            strncpy(info->name, entry.name, sizeof(info->name) - 1);
-            info->name[sizeof(info->name) - 1] = '\0';
-            
-            info->size = entry.size;
-            info->is_directory = (entry.flags & 0x02) ? 1 : 0;
-            info->cluster = entry.extent_lba;
-            return 0;
-        }
-
-        case FS_TYPE_MDFS: {
-            uint32_t sz = 0;
-            int is_dir = 0;
-            int rc = mdfs_stat_by_path(mount->handle, path, &sz, &is_dir);
-            if (rc != 0) return -2;
-
-            const char *bn = path;
-            const char *p = path;
-            while (*p) { if (*p == '/') bn = p + 1; p++; }
-            if (!*bn) bn = "/";
-            strncpy(info->name, bn, sizeof(info->name) - 1);
-            info->name[sizeof(info->name) - 1] = 0;
-            info->size = sz;
-            info->is_directory = is_dir;
-            info->cluster = 0;
-            return 0;
-        }
-            
-        default:
-            return -4;
-    }
+    return FSCALL(mount->ext_ops->stat(mount, path, info));
 }
 
 int fs_file_exists(fs_mount_t* mount, const char* path) {
@@ -999,92 +802,51 @@ int fs_list_directory(fs_mount_t* mount, const char* path) {
 int fs_directory_exists(fs_mount_t* mount, const char* path) {
     if (!mount || !mount->valid) return 0;
     
-    if (mount->type == FS_TYPE_EXTERNAL && mount->ext_ops && mount->ext_ops->directory_exists) {
-        return mount->ext_ops->directory_exists(mount, path);
+    if (mount->type != FS_TYPE_EXTERNAL || !mount->ext_ops ||
+        !mount->ext_ops->directory_exists) {
+        return 0;
     }
-
-    switch (mount->type) {
-        case FS_TYPE_FAT32:
-            return fat32_directory_exists(mount->handle, path);
-
-        case FS_TYPE_ISO9660:
-            return iso9660_directory_exists(mount->handle, path);
-
-        case FS_TYPE_MDFS: {
-            uint32_t sz = 0;
-            int is_dir = 0;
-            return (mdfs_stat_by_path(mount->handle, path ? path : "/", &sz, &is_dir) == 0) && is_dir;
-        }
-
-        default:
-            return 0;
-    }
+    return FSCALL(mount->ext_ops->directory_exists(mount, path));
 }
 
 int fs_mkdir(fs_mount_t* mount, const char* path) {
     if (!mount || !mount->valid || !path) return -1;
 
-    if (mount->type == FS_TYPE_EXTERNAL) {
-        if (mount->ext_ops && mount->ext_ops->mkdir) {
-            return mount->ext_ops->mkdir(mount, path);
-        }
-        return -4;
+    if (mount->type != FS_TYPE_EXTERNAL) return -3;
+    if (mount->ext_ops && mount->ext_ops->mkdir) {
+        return FSCALL(mount->ext_ops->mkdir(mount, path));
     }
-
-    switch (mount->type) {
-        case FS_TYPE_FAT32:
-            return fat32_mkdir_by_path(mount->handle, path);
-        case FS_TYPE_MDFS:
-            return mdfs_mkdir_by_path(mount->handle, path);
-        case FS_TYPE_ISO9660:
-            return -EROFS; // read-only
-        default:
-            return -3;
-    }
+    return -4;
 }
 
 int fs_rmdir(fs_mount_t* mount, const char* path) {
     if (!mount || !mount->valid || !path) return -1;
 
-    if (mount->type == FS_TYPE_EXTERNAL) {
-        if (mount->ext_ops && mount->ext_ops->rmdir) {
-            return mount->ext_ops->rmdir(mount, path);
-        }
-        return -4;
+    if (mount->type != FS_TYPE_EXTERNAL) return -3;
+    if (mount->ext_ops && mount->ext_ops->rmdir) {
+        return FSCALL(mount->ext_ops->rmdir(mount, path));
     }
-
-    switch (mount->type) {
-        case FS_TYPE_FAT32:
-            return fat32_rmdir_by_path(mount->handle, path);
-        case FS_TYPE_MDFS:
-            return mdfs_rmdir_by_path(mount->handle, path);
-        case FS_TYPE_ISO9660:
-            return -EROFS;
-        default:
-            return -3;
-    }
+    return -4;
 }
 
 int fs_unlink(fs_mount_t* mount, const char* path) {
     if (!mount || !mount->valid || !path) return -1;
 
-    if (mount->type == FS_TYPE_EXTERNAL) {
-        if (mount->ext_ops && mount->ext_ops->unlink) {
-            return mount->ext_ops->unlink(mount, path);
-        }
-        return -4;
+    if (mount->type != FS_TYPE_EXTERNAL) return -3;
+    if (mount->ext_ops && mount->ext_ops->unlink) {
+        return FSCALL(mount->ext_ops->unlink(mount, path));
     }
+    return -4;
+}
 
-    switch (mount->type) {
-        case FS_TYPE_FAT32:
-            return fat32_unlink_by_path(mount->handle, path);
-        case FS_TYPE_MDFS:
-            return mdfs_unlink_by_path(mount->handle, path);
-        case FS_TYPE_ISO9660:
-            return -EROFS;
-        default:
-            return -3;
+int fs_rename(fs_mount_t* mount, const char* old_path, const char* new_path) {
+    if (!mount || !mount->valid || !old_path || !new_path) return -1;
+
+    if (mount->type != FS_TYPE_EXTERNAL) return -3;
+    if (mount->ext_ops && mount->ext_ops->rename) {
+        return FSCALL(mount->ext_ops->rename(mount, old_path, new_path));
     }
+    return -4;
 }
 
 /* --- UTILITY FUNCTIONS --- */
@@ -1129,322 +891,34 @@ void fs_rescan_all(void) {
 
 /* --- DIRECTORY ITERATION FUNCTIONS --- */
 
-
-
-typedef struct {
-
-    fat32_folder_entry_t* entries;
-
-    int total_entries;
-
-    int current_position;
-
-} fat32_dir_data_t;
-
-
-
-typedef struct {
-
-    iso9660_folder_entry_t* entries;
-
-    int total_entries;
-
-    int current_position;
-
-} iso9660_dir_data_t;
-
-
-
 fs_dir_t* fs_opendir(fs_mount_t* mount, const char* path) {
-
     if (!mount || !mount->valid) return NULL;
-
-
-
-    fs_dir_t* dir = (fs_dir_t*)kmalloc(sizeof(fs_dir_t));
-
-    if (!dir) return NULL;
-
-
-
-    memset(dir, 0, sizeof(fs_dir_t));
-
-    dir->mount = mount;
-
-    dir->position = 0;
-
-
-
-    if (path) {
-
-        strncpy(dir->path, path, sizeof(dir->path) - 1);
-
-        dir->path[sizeof(dir->path) - 1] = '\0';
-
-    } else {
-
-        strcpy(dir->path, "/");
-
+    if (mount->type != FS_TYPE_EXTERNAL || !mount->ext_ops ||
+        !mount->ext_ops->opendir) {
+        return NULL;
     }
 
-
-
-    if (mount->type == FS_TYPE_EXTERNAL && mount->ext_ops && mount->ext_ops->opendir) {
-       dir->ext_ops = mount->ext_ops;
-       return mount->ext_ops->opendir(mount, path);
-   }
-
-   switch (mount->type) {
-
-        case FS_TYPE_FAT32: {
-
-            fat32_dir_data_t* data = (fat32_dir_data_t*)kmalloc(sizeof(fat32_dir_data_t));
-
-            if (!data) { kfree(dir); return NULL; }
-
-
-
-            data->entries = (fat32_folder_entry_t*)kmalloc(sizeof(fat32_folder_entry_t) * FAT32_MAX_FOLDER_ENTRIES);
-
-            if (!data->entries) { kfree(data); kfree(dir); return NULL; }
-
-
-
-            data->total_entries = fat32_read_folder(mount->handle, path, data->entries, FAT32_MAX_FOLDER_ENTRIES);
-
-            if (data->total_entries < 0) { kfree(data->entries); kfree(data); kfree(dir); return NULL; }
-
-
-
-            data->current_position = 0;
-
-            dir->fs_specific = data;
-
-            break;
-
-        }
-
-
-
-        case FS_TYPE_ISO9660: {
-
-            iso9660_dir_data_t* data = (iso9660_dir_data_t*)kmalloc(sizeof(iso9660_dir_data_t));
-
-            if (!data) { kfree(dir); return NULL; }
-
-
-
-            data->entries = (iso9660_folder_entry_t*)kmalloc(sizeof(iso9660_folder_entry_t) * ISO9660_MAX_FOLDER_ENTRIES);
-
-            if (!data->entries) { kfree(data); kfree(dir); return NULL; }
-
-
-
-            data->total_entries = iso9660_read_folder(mount->handle, path, data->entries, ISO9660_MAX_FOLDER_ENTRIES);
-
-            if (data->total_entries < 0) { kfree(data->entries); kfree(data); kfree(dir); return NULL; }
-
-
-
-            data->current_position = 0;
-
-            dir->fs_specific = data;
-
-            break;
-
-        }
-
-
-
-        case FS_TYPE_MDFS: {
-            typedef struct { mdfs_dirent_t *entries; int total; int pos; } mdfs_dir_data_t;
-            mdfs_dir_data_t *data = (mdfs_dir_data_t*)kmalloc(sizeof(mdfs_dir_data_t));
-            if (!data) { kfree(dir); return NULL; }
-            memset(data, 0, sizeof(*data));
-            // v2 entry-set dirs: allocate a fixed number of decoded entries for readdir.
-            const int max_entries = 256;
-            data->entries = (mdfs_dirent_t*)kmalloc(sizeof(mdfs_dirent_t) * (size_t)max_entries);
-            if (!data->entries) { kfree(data); kfree(dir); return NULL; }
-            data->total = mdfs_read_dir(mount->handle, path ? path : "/", data->entries, max_entries);
-            if (data->total < 0) { kfree(data->entries); kfree(data); kfree(dir); return NULL; }
-            data->pos = 0;
-            dir->fs_specific = data;
-            break;
-        }
-
-        default:
-
-            kfree(dir);
-
-            return NULL;
-
-    }
-
-
-
-    return dir;
-
+    /* The driver allocates and owns its fs_dir_t. */
+    return FSCALL(mount->ext_ops->opendir(mount, path));
 }
 
 
 
 int fs_readdir(fs_dir_t* dir, fs_dirent_t* entry) {
-
-    if (!dir || !entry || !dir->mount || !dir->fs_specific) return -1;
-
-
-
-    if (dir->mount->type == FS_TYPE_EXTERNAL && dir->mount->ext_ops && dir->mount->ext_ops->readdir) {
-       return dir->mount->ext_ops->readdir(dir, entry);
-   }
-
-   switch (dir->mount->type) {
-
-        case FS_TYPE_FAT32: {
-
-            fat32_dir_data_t* data = (fat32_dir_data_t*)dir->fs_specific;
-
-            if (data->current_position >= data->total_entries) return 0;
-
-
-
-            fat32_folder_entry_t* src = &data->entries[data->current_position];
-
-            strncpy(entry->name, src->name, sizeof(entry->name) - 1);
-
-            entry->name[sizeof(entry->name) - 1] = '\0';
-
-            entry->size = src->size;
-
-            entry->is_directory = src->is_directory;
-
-            entry->reserved = 0;
-
-
-
-            data->current_position++;
-
-            dir->position++;
-
-            return 1;
-
-        }
-
-
-
-        case FS_TYPE_ISO9660: {
-
-            iso9660_dir_data_t* data = (iso9660_dir_data_t*)dir->fs_specific;
-
-            if (data->current_position >= data->total_entries) return 0;
-
-
-
-            iso9660_folder_entry_t* src = &data->entries[data->current_position];
-
-            strncpy(entry->name, src->name, sizeof(entry->name) - 1);
-
-            entry->name[sizeof(entry->name) - 1] = '\0';
-
-            entry->size = src->size;
-
-            entry->is_directory = src->is_directory;
-
-            entry->reserved = 0;
-
-
-
-            data->current_position++;
-
-            dir->position++;
-
-            return 1;
-
-        }
-
-        case FS_TYPE_MDFS: {
-            typedef struct { mdfs_dirent_t *entries; int total; int pos; } mdfs_dir_data_t;
-            mdfs_dir_data_t *data = (mdfs_dir_data_t*)dir->fs_specific;
-            if (data->pos >= data->total) return 0;
-            mdfs_dirent_t *src = &data->entries[data->pos++];
-            strncpy(entry->name, src->name, sizeof(entry->name) - 1);
-            entry->name[sizeof(entry->name) - 1] = 0;
-            entry->size = 0;
-            entry->is_directory = (src->type == 2);
-            entry->reserved = 0;
-            dir->position++;
-            return 1;
-        }
-
-        default:
-
-            return -1;
-
+    if (!dir || !entry || !dir->mount) return -1;
+    if (dir->mount->type != FS_TYPE_EXTERNAL || !dir->mount->ext_ops ||
+        !dir->mount->ext_ops->readdir) {
+        return -1;
     }
-
+    return FSCALL(dir->mount->ext_ops->readdir(dir, entry));
 }
 
-
-
 void fs_closedir(fs_dir_t* dir) {
-
     if (!dir) return;
-
-
-
-    if (dir->mount && dir->fs_specific) {
-
-        if (dir->mount->type == FS_TYPE_EXTERNAL && dir->mount->ext_ops && dir->mount->ext_ops->closedir) {
-            dir->mount->ext_ops->closedir(dir);
-            return;
-        }
-
-        switch (dir->mount->type) {
-
-            case FS_TYPE_FAT32: {
-
-                fat32_dir_data_t* data = (fat32_dir_data_t*)dir->fs_specific;
-
-                if (data->entries) kfree(data->entries);
-
-                kfree(data);
-
-                break;
-
-            }
-
-            case FS_TYPE_ISO9660: {
-
-                iso9660_dir_data_t* data = (iso9660_dir_data_t*)dir->fs_specific;
-
-                if (data->entries) kfree(data->entries);
-
-                kfree(data);
-
-                break;
-
-            }
-
-            case FS_TYPE_MDFS: {
-                typedef struct { mdfs_dirent_t *entries; int total; int pos; } mdfs_dir_data_t;
-                mdfs_dir_data_t *data = (mdfs_dir_data_t*)dir->fs_specific;
-                if (data) {
-                    if (data->entries) kfree(data->entries);
-                    kfree(data);
-                }
-                break;
-            }
-
-            default:
-
-                break;
-
-        }
-
+    if (dir->mount && dir->mount->type == FS_TYPE_EXTERNAL &&
+        dir->mount->ext_ops && dir->mount->ext_ops->closedir) {
+        dir->mount->ext_ops->closedir(dir);
+        return;
     }
-
-
-
     kfree(dir);
-
 }

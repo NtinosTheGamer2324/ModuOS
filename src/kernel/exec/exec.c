@@ -147,8 +147,9 @@ int exec_run(const char *args, int wait_for_exit) {
 
     // Build normalized absolute path for the executable
     char exec_path[256];
-    // Get current working directory from process
-    const char *cwd = current ? current->cwd : "/";
+    // Get current working directory from this CPU's current process
+    process_t *cur = process_get_current();
+    const char *cwd = cur ? cur->cwd : "/";
     join_path(cwd, argv[0], exec_path);
 
     com_write_string(COM1_PORT, "[EXEC] Path: ");

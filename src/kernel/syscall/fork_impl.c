@@ -13,7 +13,7 @@
 #include "moduos/kernel/memory/phys.h"
 #include "moduos/kernel/COM/com.h"
 
-extern volatile uint64_t g_syscall_entry_rbp;
+extern uint64_t syscall_get_entry_rbp(void);
 extern void syscall_entry_return(void);
 
 #ifndef KERNEL_STACK_SIZE
@@ -226,7 +226,7 @@ int sys_fork_impl(void) {
     uint64_t parent_stack_base = (uint64_t)(uintptr_t)parent->kernel_stack;
     uint64_t child_stack_base  = (uint64_t)(uintptr_t)child->kernel_stack;
 
-    uint64_t parent_rbp = g_syscall_entry_rbp;
+    uint64_t parent_rbp = syscall_get_entry_rbp();
     if (!parent_rbp ||
         parent_rbp < parent_stack_base ||
         parent_rbp >= parent_stack_base + KERNEL_STACK_SIZE) {
@@ -252,8 +252,7 @@ int sys_fork_impl(void) {
     com_write_string(COM1_PORT, " RSP=0x");
     com_write_hex64(COM1_PORT, child->context.rsp);
     com_write_string(COM1_PORT, " current=0x");
-    extern volatile process_t *current;
-    com_write_hex64(COM1_PORT, (uint64_t)current);
+    com_write_hex64(COM1_PORT, (uint64_t)(uintptr_t)process_get_current());
     com_write_string(COM1_PORT, "\n");
 
     extern uint64_t scheduler_get_min_vruntime(void);
@@ -265,7 +264,10 @@ int sys_fork_impl(void) {
 
     /* ALL kmallocs are done above. Create the child PML4 now so it captures
      * the fully up-to-date kernel_master_cr3 high-half entries. */
-    int rc = clone_user_address_space(parent, child);
+    /* In a threaded process the mm bookkeeping (image/heap/mmap ranges) lives
+     * in the group leader; only the calling thread is duplicated. */
+    child->fs_base = parent->fs_base;
+    int rc = clone_user_address_space(process_group_leader(parent), child);
     if (rc != 0) {
         extern void fd_close_all(int pid);
         fd_close_all((int)child->pid);   /* drop refs taken by fd_clone_for_fork */

@@ -1045,6 +1045,111 @@ static int ext2_free_indirect_chain(ext2_mount_ctx_t *m, uint32_t ind_blk, int l
     return 0;
 }
 
+// 1 when `path` is the same as `parent` or below it. Ext2 names are
+// case-sensitive.
+static int ext2_path_is_below(const char *path, const char *parent) {
+    if (!path || !parent) return 0;
+    size_t n = m_strlen(parent);
+    if (n == 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (path[i] != parent[i]) return 0;
+    }
+    return path[n] == '/' || path[n] == 0;
+}
+
+static int ext2_dir_is_empty(ext2_mount_ctx_t *m, uint32_t dir_ino) {
+    ext2_inode_t din;
+    if (ext2_read_inode(m, dir_ino, &din) != 0) return 0;
+    if ((din.i_mode & 0xF000) != 0x4000) return 0;
+
+    uint32_t bs = m->block_size;
+    uint8_t *blk = (uint8_t *)g_api->kmalloc(bs);
+    if (!blk) return 0;
+
+    int empty = 1;
+    uint32_t blocks = (din.i_size + bs - 1) / bs;
+    for (uint32_t lbn = 0; lbn < blocks && empty; lbn++) {
+        uint32_t pblk = ext2_get_block_ptr(m, &din, lbn);
+        if (!pblk) continue;
+        if (ext2_read_block(m, pblk, blk) != 0) continue;
+
+        uint32_t off = 0;
+        while (off + sizeof(ext2_dirent_t) <= bs) {
+            ext2_dirent_t *de = (ext2_dirent_t *)(blk + off);
+            if (de->rec_len == 0) break;
+            if (de->inode != 0 && de->name_len > 0) {
+                if (!(de->name_len == 1 && de->name[0] == '.') &&
+                    !(de->name_len == 2 && de->name[0] == '.' &&
+                      de->name[1] == '.')) {
+                    empty = 0;
+                    break;
+                }
+            }
+            off += de->rec_len;
+            if (off >= bs) break;
+        }
+    }
+
+    g_api->kfree(blk);
+    return empty;
+}
+
+// Repoint the ".." entry of a moved directory at its new parent.
+static int ext2_update_dotdot(ext2_mount_ctx_t *m, uint32_t dir_ino,
+                              uint32_t parent_ino) {
+    ext2_inode_t dir;
+    if (ext2_read_inode(m, dir_ino, &dir) != 0) return -1;
+    if ((dir.i_mode & 0xF000) != 0x4000) return -2;
+
+    uint32_t bs = m->block_size;
+    uint32_t pblk = ext2_get_block_ptr(m, &dir, 0);
+    if (!pblk) return -3;
+
+    uint8_t *blk = (uint8_t *)g_api->kmalloc(bs);
+    if (!blk) return -4;
+    if (ext2_read_block(m, pblk, blk) != 0) {
+        g_api->kfree(blk);
+        return -5;
+    }
+
+    int rc = -6;
+    uint32_t off = 0;
+    while (off + sizeof(ext2_dirent_t) <= bs) {
+        ext2_dirent_t *de = (ext2_dirent_t *)(blk + off);
+        if (de->rec_len == 0) break;
+        if (de->inode != 0 && de->name_len == 2 &&
+            de->name[0] == '.' && de->name[1] == '.') {
+            de->inode = parent_ino;
+            rc = ext2_write_block(m, pblk, blk);
+            break;
+        }
+        off += de->rec_len;
+        if (off >= bs) break;
+    }
+
+    g_api->kfree(blk);
+    return rc;
+}
+
+// Free every data block reachable from `ino`, then clear and release the
+// inode itself.
+static int ext2_release_inode(ext2_mount_ctx_t *m, uint32_t ino) {
+    ext2_inode_t in;
+    if (ext2_read_inode(m, ino, &in) != 0) return -1;
+
+    for (int i = 0; i < 12; i++) {
+        if (in.i_block[i]) (void)ext2_free_block0(m, in.i_block[i]);
+    }
+    if (in.i_block[12]) (void)ext2_free_indirect_chain(m, in.i_block[12], 1);
+    if (in.i_block[13]) (void)ext2_free_indirect_chain(m, in.i_block[13], 2);
+
+    ext2_inode_t z;
+    m_memset(&z, 0, sizeof(z));
+    (void)ext2_write_inode(m, ino, &z);
+    (void)ext2_free_inode0(m, ino);
+    return 0;
+}
+
 static int ext2_unlink(fs_mount_t *mount, const char *path) {
     ext2_mount_ctx_t *m = (ext2_mount_ctx_t*)mount->ext_ctx;
     if (!m || !g_api || !g_api->block_write) return -1;
@@ -1171,6 +1276,104 @@ static int ext2_rmdir(fs_mount_t *mount, const char *path) {
     // Update parent link count (best-effort)
     if (pin.i_links_count > 2) pin.i_links_count--;
     (void)ext2_write_inode(m, parent_ino, &pin);
+
+    return 0;
+}
+
+static int ext2_rename(fs_mount_t *mount, const char *old_path,
+                       const char *new_path) {
+    ext2_mount_ctx_t *m = (ext2_mount_ctx_t *)mount->ext_ctx;
+    if (!m || !g_api || !g_api->block_write) return -1;
+    if (!old_path || !new_path) return -2;
+    if (old_path[0] != '/' || new_path[0] != '/') return -3;
+    if ((old_path[0] == '/' && old_path[1] == 0) ||
+        (new_path[0] == '/' && new_path[1] == 0))
+        return -4;
+
+    if (m_strcmp(old_path, new_path) == 0) return 0;
+
+    uint32_t src_ino = 0;
+    if (ext2_resolve_path(m, old_path, &src_ino, 0) != 0) return -5;
+
+    char old_parent_path[512];
+    char new_parent_path[512];
+    const char *old_name = NULL;
+    const char *new_name = NULL;
+    if (ext2_split_parent(old_path, old_parent_path,
+                          sizeof(old_parent_path), &old_name) != 0)
+        return -6;
+    if (ext2_split_parent(new_path, new_parent_path,
+                          sizeof(new_parent_path), &new_name) != 0)
+        return -6;
+    if (!old_name || !*old_name || !new_name || !*new_name) return -7;
+
+    uint32_t old_parent_ino = 0;
+    uint32_t new_parent_ino = 0;
+    if (ext2_resolve_path(m, old_parent_path, &old_parent_ino, 0) != 0)
+        return -8;
+    if (ext2_resolve_path(m, new_parent_path, &new_parent_ino, 0) != 0)
+        return -8;
+
+    ext2_inode_t src;
+    if (ext2_read_inode(m, src_ino, &src) != 0) return -9;
+    int src_is_dir = ((src.i_mode & 0xF000) == 0x4000);
+
+    if (old_parent_ino == new_parent_ino && m_strcmp(old_name, new_name) == 0)
+        return 0;
+
+    if (src_is_dir) {
+        if (ext2_path_is_below(new_path, old_path)) return -10;
+        if (ext2_path_is_below(old_path, new_path)) return -10;
+    }
+
+    uint32_t dst_ino = 0;
+    if (ext2_resolve_path(m, new_path, &dst_ino, 0) == 0) {
+        if (dst_ino == src_ino) return 0;
+
+        ext2_inode_t dst;
+        if (ext2_read_inode(m, dst_ino, &dst) != 0) return -11;
+        int dst_is_dir = ((dst.i_mode & 0xF000) == 0x4000);
+        if (src_is_dir != dst_is_dir) return -12;
+
+        if (dst_is_dir && !ext2_dir_is_empty(m, dst_ino)) return -13;
+        if (ext2_dir_remove_entry(m, new_parent_ino, new_name) != 0)
+            return -14;
+        if (ext2_release_inode(m, dst_ino) != 0) return -15;
+
+        if (dst_is_dir) {
+            ext2_inode_t pin;
+            if (ext2_read_inode(m, new_parent_ino, &pin) == 0 &&
+                pin.i_links_count > 2) {
+                pin.i_links_count--;
+                (void)ext2_write_inode(m, new_parent_ino, &pin);
+            }
+        }
+    }
+
+    if (ext2_dir_add_entry(m, new_parent_ino, new_name, src_ino,
+                           src_is_dir ? 2 : 1) != 0)
+        return -16;
+
+    if (ext2_dir_remove_entry(m, old_parent_ino, old_name) != 0)
+        return -17;
+
+    if (src_is_dir && old_parent_ino != new_parent_ino) {
+        if (ext2_update_dotdot(m, src_ino, new_parent_ino) != 0)
+            return -18;
+
+        // Moving a directory between parents transfers one link from the
+        // old parent to the new one.
+        ext2_inode_t pin;
+        if (ext2_read_inode(m, old_parent_ino, &pin) == 0 &&
+            pin.i_links_count > 2) {
+            pin.i_links_count--;
+            (void)ext2_write_inode(m, old_parent_ino, &pin);
+        }
+        if (ext2_read_inode(m, new_parent_ino, &pin) == 0) {
+            pin.i_links_count++;
+            (void)ext2_write_inode(m, new_parent_ino, &pin);
+        }
+    }
 
     return 0;
 }
@@ -1746,6 +1949,7 @@ static const fs_ext_driver_ops_t g_ext2_ops = {
     .mkdir = ext2_mkdir,
     .rmdir = ext2_rmdir,
     .unlink = ext2_unlink,
+    .rename = ext2_rename,
     .opendir = ext2_opendir,
     .readdir = ext2_readdir,
     .closedir = ext2_closedir,

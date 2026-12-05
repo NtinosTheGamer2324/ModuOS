@@ -18,11 +18,13 @@ SQRM_DEFINE_MODULE(SQRM_TYPE_GENERIC, "test");
     TYPE, NAME, CLASS ID, SUBCLASS ID, DEPENDENCY COUNT, DEPENDENCY POINTER
 
     Example:
-    static const char * const g_usb_deps[] = {
-        "uhci",
+    static const char * const g_usbmaster_deps[] = {
+        "? uuhci",
     };
 
-    SQRM_DEFINE_MODULE_V2(SQRM_TYPE_USB, "usb", 1, 0, (uint16_t)(sizeof(g_usb_deps)/sizeof(g_usb_deps[0])), g_usb_deps);
+    SQRM_DEFINE_MODULE_V2(SQRM_TYPE_USB, "usbmaster", 1, 0, (uint16_t)(sizeof(g_usbmaster_deps)/sizeof(g_usbmaster_deps[0])), g_usbmaster_deps);
+    // The HID module depends on "usbmaster"; host-controller modules remain
+    // below USBMaster and expose only controller operations.
 */
 
 

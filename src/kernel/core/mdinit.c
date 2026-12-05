@@ -27,6 +27,7 @@ void memory_smoke_test(void);
 #include "moduos/arch/AMD64/interrupts/irq.h"
 #include "moduos/arch/AMD64/interrupts/pic.h"
 #include "moduos/arch/AMD64/interrupts/timer.h"
+#include "moduos/arch/AMD64/apic/apic.h"
 
 #include "moduos/drivers/input/input.h"
 #include "moduos/drivers/input/ps2/ps2.h"
@@ -137,6 +138,33 @@ static void Interrupts_Init(void) {
     COM_LOG_INFO(COM1_PORT, "IDT loaded, interrupts will be enabled after heap init");
 }
 
+/*
+ * ACPI and the APIC come up before any driver so every handler registered
+ * afterwards is routed straight to its final interrupt controller. Handlers
+ * installed earlier (the PIT tick) are moved over by the backend switch.
+ */
+static void Interrupts_Apic_Init(void) {
+    COM_LOG_INFO(COM1_PORT, "Initializing ACPI");
+    if (acpi_init() == 0) {
+        acpi_initialized = 1;
+        COM_LOG_OK(COM1_PORT, "ACPI initialized");
+    } else {
+        COM_LOG_WARN(COM1_PORT, "ACPI initialization failed");
+    }
+
+    if (irq_enable_apic_backend() != 0) {
+        COM_LOG_WARN(COM1_PORT, "APIC unavailable; staying on PIC/PIT");
+        return;
+    }
+    COM_LOG_OK(COM1_PORT, "IRQ delivery switched to APIC");
+
+    if (timer_apic_init() == 0) {
+        COM_LOG_OK(COM1_PORT, "LAPIC timer active at %d Hz", (int)pit_hz);
+    } else {
+        COM_LOG_WARN(COM1_PORT, "LAPIC timer unavailable; PIT remains the system tick");
+    }
+}
+
 // Boot screen (text-mode)
 static void loading(void);
 
@@ -210,8 +238,11 @@ static void storage_early_init(void) {
 static void devices_late_init(void) {
     // DEVFS / $/dev devices
     //  - input:    $/dev/input/kbd0, $/dev/input/event0
+    //  - serial:   $/dev/serial/com1 .. com4
     //  - graphics: ~~$/dev/graphics/video0~~ !!!!DEPRECATED!!!! - USE $/dev/mvc3/mvi0 FOR GRAPHICS. MAKE SURE MVC3.SQRM LOADED
     devfs_input_init();
+    power_devfs_init();   // $/dev/power
+    com_devfs_init();     // $/dev/serial/com1..com4
     devfs_gui_init(); // DEPRECATED BUT KEPT FOR BACKWARDS COMPATIBILITY -- USE USERFS
 
     COM_LOG_INFO(COM1_PORT, "Initializing input subsystem");
@@ -548,6 +579,8 @@ static void init(uint64_t mb2_ptr_init) {
     memory_smoke_test();
     com_write_string(COM1_PORT, "=== MEMORY INITIALIZATION COMPLETE ===\n\n");
 
+    Interrupts_Apic_Init();
+
     // Early storage stack so boot drive can be found ASAP.
     //
     // Temporarily lift the splash lock so AHCI/SATA probe diagnostics are
@@ -572,7 +605,15 @@ static void init(uint64_t mb2_ptr_init) {
     shm_init();
     COM_LOG_OK(COM1_PORT, "Filesystem layer initialized");
 
-    // Detect boot drive as soon as VFS is ready.
+    // Bootstrap SQRM modules bundled in the multiboot2 initmod.tpk. FS modules
+    // there must register before boot-drive detection, which has no on-disk
+    // module directory to scan yet. sqrm_load_early_drivers() below skips
+    // this pass once it has run.
+    sqrm_load_initmod();
+
+    // Detect boot drive as soon as VFS and bootstrap modules are ready.
+    // Built-in filesystems are tried first; bootstrap FS modules act as the
+    // fallback when the in-kernel drivers are not compiled in.
     com_write_string(COM1_PORT, "\n=== BOOT DRIVE DETECTION ===\n");
     boot_drive_index = detect_boot_drive();
 
@@ -604,8 +645,7 @@ static void init(uint64_t mb2_ptr_init) {
     }
 
     // Load SQRM early drivers: Graphics, then DRIVE (storage controllers),
-    // then FS drivers. DRIVE modules attach new vdrives via block_register;
-    // FS modules then see those vdrives when they probe/mount below.
+    // then FS drivers, scanned from the now-mounted boot filesystem.
     sqrm_load_early_drivers();
 
     // External filesystem/drive drivers may have registered during SQRM
@@ -616,14 +656,6 @@ static void init(uint64_t mb2_ptr_init) {
 
     // Load the rest of SQRM modules (USB/NET/AUDIO/etc).
     sqrm_load_late_drivers();
-
-    // Initialize ACPI
-    if (acpi_init() == 0) {
-        acpi_initialized = 1;
-        COM_LOG_OK(COM1_PORT, "ACPI initialized");
-    } else {
-        COM_LOG_WARN(COM1_PORT, "ACPI initialization failed");
-    }
 
     // Late device init (PS/2/input/etc.)
     devices_late_init();
@@ -642,6 +674,12 @@ static void init(uint64_t mb2_ptr_init) {
     // Use new POSIX-compliant process system
     process_management_init();
     syscall_init();
+
+    /* Bring APs online only after the BSP's GDT/TSS, vector table, paging,
+     * per-CPU state and APIC are fully initialized. APs idle until process
+     * scheduling is moved off the BSP. */
+    smp_init_aps();
+
     COM_LOG_OK(COM1_PORT, "Process management initialized");
 
 }

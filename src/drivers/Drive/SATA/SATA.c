@@ -10,7 +10,7 @@
 static sata_info_t sata_info = {0};
 
 // Last error per device
-static int device_last_error[32] = {0};
+static int device_last_error[AHCI_MAX_DEVICES] = {0};
 
 // ===========================================================================
 // Helper Functions
@@ -72,7 +72,7 @@ int sata_init(void) {
     COM_LOG_INFO(COM1_PORT, "Initializing SATA subsystem");
     
     // Reset state
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
         sata_info.devices[i].present = 0;
         sata_info.devices[i].port = i;
         sata_info.devices[i].status = SATA_STATUS_NOT_PRESENT;
@@ -84,9 +84,8 @@ int sata_init(void) {
     sata_info.ahci_available = 0;
     
     // Get AHCI controller
-    ahci_controller_t *ahci = ahci_get_controller();
-    
-    if (!ahci || !ahci->pci_found) {
+    uint8_t controller_count = ahci_get_controller_count();
+    if (controller_count == 0) {
         COM_LOG_ERROR(COM1_PORT, "AHCI not available - SATA cannot initialize");
         return SATA_ERR_NO_AHCI;
     }
@@ -94,17 +93,17 @@ int sata_init(void) {
     sata_info.ahci_available = 1;
     
     // Scan all AHCI ports
-    for (int i = 0; i < AHCI_MAX_PORTS; i++) {
-        ahci_port_info_t *ahci_port = &ahci->ports[i];
-        
-        if (ahci_port->type == AHCI_DEV_NULL) {
-            continue;
-        }
+    for (uint8_t c = 0; c < controller_count; c++) {
+        ahci_controller_t *ahci = ahci_get_controller_by_index(c);
+        for (uint8_t p = 0; p < AHCI_MAX_PORTS; p++) {
+            uint8_t device_id = (uint8_t)AHCI_DEVICE_ID(c, p);
+            ahci_port_info_t *ahci_port = &ahci->ports[p];
+            if (ahci_port->type == AHCI_DEV_NULL) continue;
         
         // Found a device!
-        sata_device_t *dev = &sata_info.devices[i];
+        sata_device_t *dev = &sata_info.devices[device_id];
         dev->present = 1;
-        dev->port = i;
+        dev->port = device_id;
         dev->type = sata_detect_device_type(ahci_port);
         dev->status = SATA_STATUS_READY;
         
@@ -132,25 +131,18 @@ int sata_init(void) {
         
         sata_info.device_count++;
         
-        com_write_string(COM1_PORT, "[SATA] Registered device on port ");
-        char port_str[4];
-        port_str[0] = '0' + i;
-        port_str[1] = '\0';
-        com_write_string(COM1_PORT, port_str);
-        com_write_string(COM1_PORT, " - ");
+        com_printf(COM1_PORT, "[SATA] Registered device %u (controller %u, port %u) - ",
+                   device_id, c, p);
         com_write_string(COM1_PORT, sata_get_type_string(dev->type));
         com_write_string(COM1_PORT, "\n");
+        }
     }
     
     sata_info.initialized = 1;
     
     com_write_string(COM1_PORT, "[SATA] Found ");
-    char count_str[4];
-    count_str[0] = '0' + sata_info.device_count;
-    count_str[1] = ' ';
-    count_str[2] = '\0';
-    com_write_string(COM1_PORT, count_str);
-    com_write_string(COM1_PORT, "SATA device(s)\n");
+    com_printf(COM1_PORT, "[SATA] Found %u SATA device(s)\n",
+               sata_info.device_count);
     
     // Initialize SATAPI for optical drives
     satapi_init();
@@ -170,7 +162,7 @@ void sata_shutdown(void) {
     satapi_shutdown();
     
     // Flush all devices
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
         if (sata_info.devices[i].present) {
             sata_flush(i);
         }
@@ -205,7 +197,7 @@ sata_info_t* sata_get_info(void) {
 // ===========================================================================
 
 sata_device_t* sata_get_device(uint8_t port) {
-    if (port >= 32) {
+    if (port >= AHCI_MAX_DEVICES) {
         return NULL;
     }
     
@@ -217,7 +209,7 @@ sata_device_t* sata_get_device(uint8_t port) {
 }
 
 sata_device_t* sata_get_first_device(void) {
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
         if (sata_info.devices[i].present) {
             return &sata_info.devices[i];
         }
@@ -234,7 +226,7 @@ int sata_device_ready(uint8_t port) {
         return 0;
     }
     
-    if (port >= 32) {
+    if (port >= AHCI_MAX_DEVICES) {
         return 0;
     }
     
@@ -251,7 +243,7 @@ int sata_read(uint8_t port, uint64_t lba, uint32_t count, void *buffer) {
         return SATA_ERR_NOT_INIT;
     }
     
-    if (port >= 32) {
+    if (port >= AHCI_MAX_DEVICES) {
         return SATA_ERR_INVALID_PORT;
     }
     
@@ -305,7 +297,7 @@ int sata_write(uint8_t port, uint64_t lba, uint32_t count, const void *buffer) {
         return SATA_ERR_NOT_INIT;
     }
     
-    if (port >= 32) {
+    if (port >= AHCI_MAX_DEVICES) {
         return SATA_ERR_INVALID_PORT;
     }
     
@@ -440,7 +432,7 @@ void sata_format_capacity(uint64_t capacity_mb, char *buffer, int buffer_size) {
 }
 
 void sata_dump_device_info(uint8_t port) {
-    if (port >= 32) {
+    if (port >= AHCI_MAX_DEVICES) {
         com_write_string(COM1_PORT, "[SATA] Invalid port\n");
         return;
     }
@@ -520,7 +512,7 @@ void sata_dump_all_devices(void) {
         return;
     }
     
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
         if (sata_info.devices[i].present) {
             sata_dump_device_info(i);
         }
@@ -576,14 +568,14 @@ int sata_verify(uint8_t port, uint64_t lba, uint32_t count) {
 // ===========================================================================
 
 int sata_get_last_error(uint8_t port) {
-    if (port >= 32) {
+    if (port >= AHCI_MAX_DEVICES) {
         return SATA_ERR_INVALID_PORT;
     }
     return device_last_error[port];
 }
 
 void sata_clear_error(uint8_t port) {
-    if (port < 32) {
+    if (port < AHCI_MAX_DEVICES) {
         device_last_error[port] = SATA_SUCCESS;
         if (sata_info.devices[port].present) {
             sata_info.devices[port].status = SATA_STATUS_READY;

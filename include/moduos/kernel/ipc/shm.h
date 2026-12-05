@@ -1,5 +1,10 @@
 // shm.h — POSIX-style shared memory (shm_open + mmap(MAP_SHARED))
 //
+// Lifetime: segments are tied to their creator. When the creating process
+// exits (cleanly, by signal or by fault), process teardown calls
+// shm_process_exit(), which unlinks them and drops any handle the process
+// never mmap()'d.
+//
 // Deliberately NOT built on DevFS or the regular fd table. shm_open()
 // returns a small kernel-local handle whose only valid use is as the `fd`
 // argument to sys_mmap() when MAP_SHARED is set. There is no shm_close():
@@ -66,6 +71,11 @@ int shm_open(const char *name, int oflags, uint32_t mode, uint64_t size);
  * every mapping using them has gone away (via the ordinary munmap/exit
  * path, unmodified). Returns 0 or -errno (ENOENT). */
 int shm_unlink(const char *name);
+
+/* Process teardown hook: drops `pid`'s never-mmap'd handles and unlinks every
+ * segment it created, so a dead owner can't leave a stale name or leaked
+ * pages behind. Mappings held by other processes keep working. */
+void shm_process_exit(uint32_t pid);
 
 /* --- Internal API used only by sys_mmap(); not a syscall. --- */
 

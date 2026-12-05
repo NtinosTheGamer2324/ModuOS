@@ -9,8 +9,9 @@
 #define ATAPI_SECTOR_SIZE 2048U
 
 /* polling constants */
-#define ATAPI_DRQ_POLL_LOOPS 500000  
-#define ATAPI_PACKET_POLL_LOOPS 500000
+#define ATAPI_DRQ_POLL_LOOPS 10000  
+#define ATAPI_PACKET_POLL_LOOPS 10000
+#define ATAPI_TUR_POLL_LOOPS 1000
 #define ATAPI_ATTEMPTS 5
 #define ATAPI_SPINUP_WAIT_SECONDS 1 /* wait 1s between spinup retries */
 
@@ -129,7 +130,7 @@ static int atapi_test_unit_ready_simple(uint16_t base, uint16_t ctrl, uint8_t dr
     }
 
     /* After TEST UNIT READY many devices will simply clear BSY; wait a short time */
-    if (atapi_poll_status(base, ctrl, 0, ATAPI_PACKET_POLL_LOOPS / 10) != 0) {
+    if (atapi_poll_status(base, ctrl, 0, ATAPI_TUR_POLL_LOOPS) != 0) {
         return -2;
     }
 

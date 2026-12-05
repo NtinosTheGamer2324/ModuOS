@@ -146,6 +146,8 @@ typedef enum {
     NETD_SLOT_IDLE            = 0, // free, nobody holds it
     NETD_SLOT_REQUEST_PENDING = 1, // client posted req, waiting on netd
     NETD_SLOT_RESPONSE_READY  = 2, // netd posted resp, waiting on client
+    NETD_SLOT_PROCESSING      = 3,
+    NETD_SLOT_ABANDONED       = 4,
 } netd_slot_state_t;
 
 typedef struct {
@@ -185,17 +187,35 @@ static inline void netd_ipc_set_state(netd_shm_t *shm, netd_slot_state_t s) {
     __atomic_store_n(&shm->state, (uint32_t)s, __ATOMIC_RELEASE);
 }
 
+static inline int netd_ipc_transition(netd_shm_t *shm,
+                                      netd_slot_state_t from,
+                                      netd_slot_state_t to) {
+    uint32_t expected = (uint32_t)from;
+    return __atomic_compare_exchange_n(&shm->state, &expected, (uint32_t)to,
+                                       0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 // ── Client-side convenience: one full request/response round trip ─────
 //
 // Returns 0 on success (*out_resp filled in), -1 on timeout (either the
 // mailbox stayed locked by someone else, or netd never answered within
-// wait_ms). wait_ms should be >= req->timeout_ms + NETD_IPC_RESPONSE_MARGIN_MS
+// wait_ms). A timed-out request remains reserved until netd retires it.
+// wait_ms should be >= req->timeout_ms + NETD_IPC_RESPONSE_MARGIN_MS
 // for PING/RESOLVE_ARP/UDP_SEND/TCP_* requests, since netd's own
 // processing can take that long.
 static inline int netd_ipc_call(netd_shm_t *shm, const netd_request_t *req,
                                  netd_response_t *out_resp, uint32_t wait_ms) {
     if (netd_ipc_lock(shm, NETD_IPC_LOCK_TIMEOUT_MS) != 0) {
         return -1;
+    }
+
+    uint64_t idle_deadline = time_ms() + NETD_IPC_LOCK_TIMEOUT_MS;
+    while (netd_ipc_get_state(shm) != NETD_SLOT_IDLE) {
+        if (time_ms() >= idle_deadline) {
+            netd_ipc_unlock(shm);
+            return -1;
+        }
+        yield();
     }
 
     memcpy(&shm->req, req, sizeof(*req));
@@ -211,9 +231,27 @@ static inline int netd_ipc_call(netd_shm_t *shm, const netd_request_t *req,
         yield();
     }
 
-    if (got_response) memcpy(out_resp, &shm->resp, sizeof(*out_resp));
-
-    netd_ipc_set_state(shm, NETD_SLOT_IDLE);
+    if (got_response) {
+        memcpy(out_resp, &shm->resp, sizeof(*out_resp));
+        netd_ipc_set_state(shm, NETD_SLOT_IDLE);
+    } else {
+        for (;;) {
+            netd_slot_state_t state = netd_ipc_get_state(shm);
+            if (state == NETD_SLOT_RESPONSE_READY) {
+                memcpy(out_resp, &shm->resp, sizeof(*out_resp));
+                netd_ipc_set_state(shm, NETD_SLOT_IDLE);
+                got_response = 1;
+                break;
+            }
+            if (state == NETD_SLOT_REQUEST_PENDING &&
+                netd_ipc_transition(shm, NETD_SLOT_REQUEST_PENDING,
+                                    NETD_SLOT_IDLE)) break;
+            if (state == NETD_SLOT_PROCESSING &&
+                netd_ipc_transition(shm, NETD_SLOT_PROCESSING,
+                                    NETD_SLOT_ABANDONED)) break;
+            if (state == NETD_SLOT_ABANDONED || state == NETD_SLOT_IDLE) break;
+        }
+    }
     netd_ipc_unlock(shm);
 
     return got_response ? 0 : -1;

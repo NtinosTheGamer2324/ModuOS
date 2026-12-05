@@ -1,7 +1,7 @@
 #include "moduos/kernel/syscall/syscall.h"
+#include "moduos/kernel/spinlock.h"
 #include "moduos/fs/mkfs.h"
 #include "moduos/fs/part.h"
-#include "moduos/fs/MDFS/mdfs.h"
 #include "moduos/drivers/Drive/vDrive.h"
 #include "moduos/fs/devfs.h"
 #include "moduos/fs/userfs_user_api.h"
@@ -35,7 +35,25 @@
 #include "moduos/kernel/memory/usercopy.h"
 #include "moduos/kernel/errno.h"
 #include "moduos/arch/AMD64/syscall/syscall64.h"
+#include "moduos/arch/AMD64/interrupts/timer.h"
 #include "moduos/kernel/ipc/shm.h"
+
+/* Threads / SMP (process/thread.c) */
+extern long sys_thread_create(uint64_t entry, uint64_t user_sp, uint64_t arg, uint64_t tls_base);
+extern int  sys_thread_exit(int retval);
+extern long sys_thread_join(uint32_t tid, int *retval_out);
+extern long sys_thread_detach(uint32_t tid);
+extern long sys_futex(uint64_t uaddr, int op, uint32_t val, uint64_t timeout_ms);
+extern long sys_set_tls(uint64_t base);
+extern long sys_gettid(void);
+extern long sys_getcpu(unsigned *ucpu, unsigned *uncpu);
+extern void thread_begin_group_exit(process_t *self, int status);
+extern void thread_exit_nonleader(process_t *p, int retval) __attribute__((noreturn));
+
+/* Serializes mm bookkeeping (heap / mmap bump pointers, page-table edits done
+ * on behalf of the process) between threads of one process running on
+ * different CPUs. Not held across anything that can sleep. */
+static spinlock_t g_mm_lock;
 
 /* Forward declarations */
 uint64_t sys_signal(int sig, uint64_t handler);
@@ -71,6 +89,18 @@ extern void syscall_entry(void);
 volatile uint64_t g_last_syscall_num = 0;
 volatile uint64_t g_last_syscall_args[6] = {0,0,0,0,0,0};
 volatile uint64_t g_syscall_entry_rbp = 0;
+
+/*
+ * Frame pointer of the innermost syscall on this CPU.  syscall64_entry
+ * stores it in cpu_local->syscall_rbp (GS+72); the global is only a
+ * fallback for early entry paths that run before per-CPU state exists.
+ */
+uint64_t syscall_get_entry_rbp(void) {
+    cpu_local_t *pcpu = cpu_local_get();
+    if (pcpu && pcpu->syscall_rbp)
+        return pcpu->syscall_rbp;
+    return g_syscall_entry_rbp;
+}
 
 static int sys_vfs_mkfs(const vfs_mkfs_req_t *user_req);
 static int sys_vfs_getpart(const vfs_part_req_t *user_req, vfs_part_info_t *user_out);
@@ -108,8 +138,8 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
     
     // DEBUG: Check PID 2 before each syscall from PID 4
     extern process_t *process_get_by_pid(uint32_t);
-    extern volatile process_t *current;
-    if (current && current->pid == 4) {
+    process_t *cur = process_get_current();
+    if (cur && cur->pid == 4) {
         process_t *pid2 = process_get_by_pid(2);
         if (pid2 && pid2->page_table == 0) {
             com_write_string(COM1_PORT, "[SYSCALL] PID 2 corrupted BEFORE syscall ");
@@ -132,6 +162,14 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
             // com_printf(COM1_PORT, "[EXIT] PID %d exiting with status %d\n", current->pid, (int)arg1);
             return sys_exit((int)arg1);
         case SYS_FORK:    return sys_fork();
+        case SYS_GETTID:         return (uint64_t)sys_gettid();
+        case SYS_THREAD_CREATE:  return (uint64_t)sys_thread_create(arg1, arg2, arg3, arg4);
+        case SYS_THREAD_EXIT:    return (uint64_t)(int64_t)sys_thread_exit((int)arg1);
+        case SYS_THREAD_JOIN:    return (uint64_t)sys_thread_join((uint32_t)arg1, (int*)arg2);
+        case SYS_THREAD_DETACH:  return (uint64_t)sys_thread_detach((uint32_t)arg1);
+        case SYS_FUTEX:          return (uint64_t)sys_futex(arg1, (int)arg2, (uint32_t)arg3, arg4);
+        case SYS_SET_TLS:        return (uint64_t)sys_set_tls(arg1);
+        case SYS_GETCPU:         return (uint64_t)sys_getcpu((unsigned*)arg1, (unsigned*)arg2);
         case SYS_READ:    return sys_read((int)arg1, (void*)arg2, (size_t)arg3);
         case SYS_WRITEFILE: return sys_writefile((int)arg1, (const char*)arg2, (size_t)arg3);
         case SYS_WRITE:   return sys_write((const char*)arg1);
@@ -212,6 +250,7 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
         case SYS_MKDIR:   return sys_mkdir((const char*)arg1);
         case SYS_RMDIR:   return sys_rmdir((const char*)arg1);
         case SYS_UNLINK:  return sys_unlink((const char*)arg1);
+        case SYS_RENAME:  return sys_rename((const char*)arg1, (const char*)arg2);
         case SYS_OPENDIR: return sys_opendir((const char*)arg1);
         case SYS_READDIR: return sys_readdir((int)arg1, (char*)arg2, (size_t)arg3, (int*)arg4, (uint32_t*)arg5);
         case SYS_CLOSEDIR: return sys_closedir((int)arg1);
@@ -468,6 +507,15 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
 
 int sys_exit(int status) {
     process_t* proc = process_get_current();
+    if (proc && (proc->group_leader || proc->thread_extra > 0)) {
+        /* exit() in a threaded process ends the whole thread group. The
+         * final teardown (fds, userfs, tty, address space) is done once by the
+         * last thread out, so skip the early per-pid cleanup below. */
+        thread_begin_group_exit(proc, status);
+        if (proc->group_leader)
+            thread_exit_nonleader(proc, status);
+        do_exit(status);
+    }
     if (proc) {
         /* Clean up userfs nodes by PID — reliable regardless of owner_id.
          * The old owner_id-based path (user_identity_get → "root") only matched
@@ -705,7 +753,8 @@ int sys_wait(int *status) {
 
 int sys_getpid(void) {
     process_t *proc = process_get_current();
-    return proc ? (int)proc->pid : -1;
+    if (!proc) return -1;
+    return (int)(proc->group_leader ? proc->tgid : proc->pid);
 }
 
 int sys_getppid(void) {
@@ -714,7 +763,8 @@ int sys_getppid(void) {
 }
 
 int sys_sleep(unsigned int seconds) {
-    process_sleep(seconds * 1000);
+    uint64_t duration_ms = (uint64_t)seconds * 1000ULL;
+    process_sleep(ms_to_ticks(duration_ms));
     return 0;
 }
 
@@ -736,8 +786,9 @@ static int is_user_range(uint64_t v, uint64_t sz) {
     return 1;
 }
 
-void* sys_sbrk(intptr_t increment) {
-    process_t *p = process_get_current();
+static void* sys_sbrk_locked(intptr_t increment) {
+    /* mm bookkeeping lives in the thread-group leader */
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return ERR_PTR(EPERM);
 
     if (increment < 0) return ERR_PTR(EINVAL);
@@ -793,6 +844,13 @@ void* sys_sbrk(intptr_t increment) {
 
     p->user_heap_end = new_end;
     return (void*)(uintptr_t)old;
+}
+
+void* sys_sbrk(intptr_t increment) {
+    spinlock_lock(&g_mm_lock);
+    void *r = sys_sbrk_locked(increment);
+    spinlock_unlock(&g_mm_lock);
+    return r;
 }
 
 #define MAP_FIXED  0x1
@@ -853,8 +911,8 @@ static void* sys_mmap_shared(process_t *p, void *addr, size_t size, int prot,
     return (void*)(uintptr_t)v;
 }
 
-void* sys_mmap(void *addr, size_t size, int prot, int flags, int fd) {
-    process_t *p = process_get_current();
+static void* sys_mmap_locked(void *addr, size_t size, int prot, int flags, int fd) {
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return ERR_PTR(EPERM);
     if (size == 0) return ERR_PTR(EINVAL);
 
@@ -911,6 +969,16 @@ void* sys_mmap(void *addr, size_t size, int prot, int flags, int fd) {
     return (void*)(uintptr_t)v;
 }
 
+void* sys_mmap(void *addr, size_t size, int prot, int flags, int fd) {
+    /* File-backed mappings read from the fd (may sleep), so only the
+     * anonymous / shared paths, which never block, run under the lock. */
+    int lock = (flags & (MAP_ANON | MAP_SHARED)) != 0;
+    if (lock) spinlock_lock(&g_mm_lock);
+    void *r = sys_mmap_locked(addr, size, prot, flags, fd);
+    if (lock) spinlock_unlock(&g_mm_lock);
+    return r;
+}
+
 int sys_munmap(void *addr, size_t size) {
     process_t *p = process_get_current();
     if (!p || !p->is_user) return -EPERM;
@@ -921,6 +989,7 @@ int sys_munmap(void *addr, size_t size) {
     uint64_t sz = ((uint64_t)size + 0xFFFULL) & ~0xFFFULL;
     if (!is_user_range(v, sz)) return -EACCES;
 
+    spinlock_lock(&g_mm_lock);
     for (uint64_t cur = v; cur < v + sz; cur += PAGE_SIZE) {
         uint64_t phys = paging_virt_to_phys(cur);
         if (phys != 0) {
@@ -928,6 +997,7 @@ int sys_munmap(void *addr, size_t size) {
             phys_free_frame(phys);
         }
     }
+    spinlock_unlock(&g_mm_lock);
     return 0;
 }
 
@@ -957,8 +1027,6 @@ int sys_kill(int pid, int sig) {
     if (sig < 0 || sig >= 64) return -EINVAL;
     return send_signal((uint32_t)pid, sig);
 }
-
-#include "moduos/arch/AMD64/interrupts/timer.h"
 
 // Time API: milliseconds since boot (PIT ticks). PIT runs at 100Hz by default.
 uint64_t sys_time(void) {
@@ -1162,6 +1230,91 @@ int sys_unlink(const char *path) {
     return fs_unlink(mount, r.rel_path);
 }
 
+/* Resolve a user path the same way the other FS syscalls do: copy it in,
+ * anchor it at the CWD when relative, then normalize before handing it to
+ * fs_resolve_path(). */
+static int syscall_resolve_fs_path(process_t *proc, const char *user_path,
+                                   fs_path_resolved_t *r) {
+    if (!proc || !user_path || !r) return -EINVAL;
+
+    char kpath[256];
+    if (copy_string_from_user(user_path, kpath, sizeof(kpath)) != 0)
+        return -EFAULT;
+
+    const char *p = kpath;
+    char full_path[256];
+    if (!(p[0] == '/' || (p[0] == '$' && p[1] == '/'))) {
+        const char *cwd = (proc->cwd[0] ? proc->cwd : "/");
+        strncpy(full_path, cwd, sizeof(full_path) - 1);
+        full_path[sizeof(full_path) - 1] = 0;
+        size_t len = strlen(full_path);
+        if (len == 0 || full_path[len - 1] != '/') {
+            strncat(full_path, "/", sizeof(full_path) - strlen(full_path) - 1);
+        }
+        strncat(full_path, p, sizeof(full_path) - strlen(full_path) - 1);
+        p = full_path;
+    }
+
+    char norm[256];
+    strncpy(norm, p, sizeof(norm) - 1);
+    norm[sizeof(norm) - 1] = 0;
+    path_normalize_inplace(norm);
+
+    if (fs_resolve_path(proc, norm, r) != 0) return -ENOENT;
+    return 0;
+}
+
+/* 1 when `child` names something below directory `parent`. Both paths are
+ * mount-relative and normalized, so a component-boundary prefix test is
+ * sufficient. */
+static int syscall_path_is_descendant(const char *parent, const char *child) {
+    if (!parent || !child) return 0;
+    size_t n = strlen(parent);
+    if (n == 0) return 0;
+    if (strncmp(parent, child, n) != 0) return 0;
+    if (parent[n - 1] == '/') return child[n] != 0;
+    return child[n] == '/';
+}
+
+int sys_rename(const char *old_path, const char *new_path) {
+    if (!old_path || !new_path) return -EINVAL;
+
+    process_t *proc = process_get_current();
+    if (!proc) return -EINVAL;
+
+    fs_path_resolved_t old_r;
+    fs_path_resolved_t new_r;
+    int rc = syscall_resolve_fs_path(proc, old_path, &old_r);
+    if (rc != 0) return rc;
+    rc = syscall_resolve_fs_path(proc, new_path, &new_r);
+    if (rc != 0) return rc;
+
+    if (old_r.route == FS_ROUTE_DEVVFS || new_r.route == FS_ROUTE_DEVVFS)
+        return -EINVAL;
+    if (old_r.route == FS_ROUTE_USERLAND || new_r.route == FS_ROUTE_USERLAND)
+        return -EINVAL;
+
+    int old_slot = (old_r.route == FS_ROUTE_MOUNT) ? old_r.mount_slot
+                                                   : proc->current_slot;
+    int new_slot = (new_r.route == FS_ROUTE_MOUNT) ? new_r.mount_slot
+                                                   : proc->current_slot;
+    if (old_slot < 0 || new_slot < 0) return -ENOENT;
+    if (old_slot != new_slot) return -EXDEV;
+
+    if (strcmp(old_r.rel_path, new_r.rel_path) == 0) return 0;
+    if (strcmp(old_r.rel_path, "/") == 0 || strcmp(new_r.rel_path, "/") == 0)
+        return -EINVAL;
+    if (syscall_path_is_descendant(old_r.rel_path, new_r.rel_path))
+        return -EINVAL;
+
+    fs_mount_t *mount = fs_get_mount(old_slot);
+    if (!mount || !mount->valid) return -ENOENT;
+
+    rc = fs_rename(mount, old_r.rel_path, new_r.rel_path);
+    if (rc == 0) fd_rename_path(old_slot, old_r.rel_path, new_r.rel_path);
+    return rc;
+}
+
 int sys_chdir(const char *path) {
     if (!path) return -1;
 
@@ -1351,21 +1504,11 @@ static int sys_vfs_mkfs(const vfs_mkfs_req_t *user_req) {
             return -10;
         }
 
-        uint32_t spc = req.fat32_sectors_per_cluster;
-        if (spc == 0) {
-            // Auto-pick sectors-per-cluster based on volume size (in 512B sectors).
-            uint32_t s = req.sectors;
-            if (s <= 532480u) spc = 1;            // <= ~260MiB => 512B clusters
-            else if (s <= 16777216u) spc = 8;     // <= 8GiB   => 4KiB clusters
-            else if (s <= 33554432u) spc = 16;    // <= 16GiB  => 8KiB clusters
-            else if (s <= 67108864u) spc = 32;    // <= 32GiB  => 16KiB clusters
-            else spc = 64;                        // > 32GiB   => 32KiB clusters
-        }
-
-        rc = fs_format(req.vdrive_id, req.start_lba, req.sectors, label, spc);
+        // Cluster size is derived from the volume size inside the FS module.
+        rc = fs_format(req.vdrive_id, req.start_lba, req.sectors, label, 0);
         if (rc == 0) mbr_type = 0x0C; // FAT32 LBA
     } else if (strcmp(req.fs_name, "mdfs") == 0) {
-        rc = mdfs_mkfs(req.vdrive_id, req.start_lba, req.sectors, label);
+        rc = fs_ext_mkfs("mdfs", req.vdrive_id, req.start_lba, req.sectors, label);
         if (rc == 0) mbr_type = 0xE1; // ModularFS
     } else {
         rc = fs_ext_mkfs(req.fs_name, req.vdrive_id, req.start_lba, req.sectors, label);

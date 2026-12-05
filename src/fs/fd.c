@@ -5,6 +5,7 @@
 // offsets, pipe ends and write buffers behave as in POSIX, and a description
 // is torn down exactly once when its last descriptor is closed.
 #include "moduos/fs/fd.h"
+#include "moduos/kernel/spinlock.h"
 #include "moduos/fs/fs.h"
 #include "moduos/fs/hvfs.h"
 #include "moduos/fs/hvfs_cache.h"
@@ -17,7 +18,6 @@
 #include "moduos/fs/devfs.h"
 #include "moduos/fs/userfs.h"
 #include "moduos/drivers/graphics/VGA.h"
-#include "moduos/fs/MDFS/mdfs.h"
 #include "moduos/kernel/errno.h"
 
 /* Pipe ring buffer shared between the read and write descriptions. */
@@ -119,13 +119,8 @@ static int file_flush_wbuf(fd_file_t *f) {
     fs_mount_t *mount = fs_get_mount(f->mount_slot);
     if (!mount || !mount->valid) return -3;
 
-    int rc;
-    if (mount->type == FS_TYPE_MDFS && f->cache_valid && f->cached_type == 1 && f->cached_inode != 0) {
-        rc = mdfs_write_file_at_by_inode(mount->handle, f->cached_inode,
-                                         f->wbuf, f->wbuf_len, f->wbuf_file_off);
-    } else {
-        rc = fs_write_file_at(mount, f->path, f->wbuf, f->wbuf_len, f->wbuf_file_off);
-    }
+    int rc = fs_write_file_at(mount, f->path, f->wbuf, f->wbuf_len,
+                              f->wbuf_file_off);
     if (rc != 0) return (rc < 0) ? rc : -3;
 
     f->wbuf_len = 0;
@@ -135,14 +130,6 @@ static int file_flush_wbuf(fd_file_t *f) {
 /* Runs once, when the last descriptor referencing f goes away. */
 static void file_release(fd_file_t *f) {
     (void)file_flush_wbuf(f);
-
-    if (f->type != FD_TYPE_PIPE && f->mount_slot >= 0) {
-        fs_mount_t *m = fs_get_mount(f->mount_slot);
-        if (m && m->valid && m->type == FS_TYPE_MDFS && f->cache_valid &&
-            f->cached_type == 1 && f->cached_inode != 0) {
-            (void)mdfs_flush_inode(m->handle, f->cached_inode);
-        }
-    }
 
     if (f->wbuf) kfree(f->wbuf);
 
@@ -182,8 +169,13 @@ static void file_put(fd_file_t *f) {
 /* Returns p's table, installing console stdio on first use. Lazy so every
  * process-creation path (fork, kernel spawn, idle) gets stdio without each
  * having to know about it. */
+/* Serializes slot allocation/clearing in a descriptor table shared by the
+ * threads of one process (which may run on different CPUs). */
+static spinlock_t g_fd_lock;
+
 static fd_file_t **fd_proc_table(process_t *p) {
     if (!p) return NULL;
+    p = process_group_leader(p);   /* threads share their leader's table */
     if (!p->fd_ready) {
         p->fd_ready = 1;
         for (int i = STDIN_FILENO; i <= STDERR_FILENO; i++) {
@@ -215,12 +207,14 @@ static int fd_find_free_from(fd_file_t **t, int min_fd) {
 /* Takes ownership of the caller's reference to f. */
 static int fd_install(fd_file_t *f) {
     fd_file_t **t = fd_proc_table(process_get_current());
+    spinlock_lock(&g_fd_lock);
     int fd = fd_find_free_from(t, 0);
+    if (fd >= 0) t[fd] = f;
+    spinlock_unlock(&g_fd_lock);
     if (fd < 0) {
         file_put(f);
         return -EMFILE;
     }
-    t[fd] = f;
     return fd;
 }
 
@@ -332,20 +326,53 @@ int fd_open(int mount_slot, const char* path, int flags, int mode) {
     f->cached_data = file_buffer;
     f->type = FD_TYPE_FILE;
 
-    /* Resolve/create the MDFS inode once so write() avoids a path lookup and
-     * directory scan per call. */
+    /* External drivers own their inode/entry model, so only ask them to
+     * create or truncate; data lands through write_file. */
     fs_mount_t *m = fs_get_mount(mount_slot);
-    if (m && m->valid && m->type == FS_TYPE_MDFS && (fd_flags & FD_FLAG_WRITE)) {
-        uint32_t ino_n = 0;
+    if (m && m->valid && m->type == FS_TYPE_EXTERNAL &&
+        (fd_flags & FD_FLAG_WRITE) && m->ext_ops && m->ext_ops->create_file) {
         int tr = (flags & O_TRUNC) ? 1 : 0;
-        if (mdfs_create_file_trunc(m->handle, path, tr, &ino_n) == 0) {
-            f->cache_valid = 1;
-            f->cached_inode = ino_n;
-            f->cached_type = 1;
-        }
+        int fl = fs_lock();
+        (void)m->ext_ops->create_file(m, path, tr);
+        fs_unlock(fl);
     }
 
     return fd_install(f);
+}
+
+/* A rename keeps the underlying object but changes its path. Retarget every
+ * open description that still names the old path so buffered writes and
+ * later reads do not recreate or touch the old name. */
+void fd_rename_path(int mount_slot, const char *old_path,
+                    const char *new_path) {
+    if (mount_slot < 0 || !old_path || !new_path) return;
+
+    /* Lock order is g_fd_lock then process_table_lock. The timer IRQ takes
+     * process_table_lock on CPU 0, so taking g_fd_lock first keeps that path
+     * from waiting on us while we wait on it. */
+    uint64_t fd_flags;
+    spinlock_lock_irqsave(&g_fd_lock, &fd_flags);
+
+    uint64_t table_flags;
+    process_table_lock_irqsave(&table_flags);
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        process_t *p = process_table[i];
+        if (!p) continue;
+        p = process_group_leader(p);
+        if (!p || !p->fd_ready) continue;
+
+        for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
+            fd_file_t *f = p->fd_table[fd];
+            if (!f || f->mount_slot != mount_slot) continue;
+            if (f->type != FD_TYPE_FILE && f->type != FD_TYPE_DIR) continue;
+            if (strcmp(f->path, old_path) != 0) continue;
+            strncpy(f->path, new_path, sizeof(f->path) - 1);
+            f->path[sizeof(f->path) - 1] = 0;
+        }
+    }
+    process_table_unlock_irqrestore(table_flags);
+
+    spinlock_unlock_irqrestore(&g_fd_lock, fd_flags);
 }
 
 /* ------------------------------------------------------------------ */
@@ -358,7 +385,9 @@ int fd_close(int fd) {
 
     /* Clear the slot before tearing down so a blocked/preempted release can
      * never be re-entered through the same descriptor number. */
-    process_get_current()->fd_table[fd] = NULL;
+    spinlock_lock(&g_fd_lock);
+    fd_proc_table(process_get_current())[fd] = NULL;
+    spinlock_unlock(&g_fd_lock);
     file_put(f);
     return 0;
 }
@@ -368,11 +397,11 @@ int fd_dup(int oldfd) {
     if (!f) return -EBADF;
 
     fd_file_t **t = fd_proc_table(process_get_current());
+    spinlock_lock(&g_fd_lock);
     int newfd = fd_find_free_from(t, 0);
+    if (newfd >= 0) { file_get(f); t[newfd] = f; }
+    spinlock_unlock(&g_fd_lock);
     if (newfd < 0) return -EMFILE;
-
-    file_get(f);
-    t[newfd] = f;
     return newfd;
 }
 
@@ -412,6 +441,7 @@ void fd_close_all(int pid) {
     if (pid == 0) p = process_get_current();
     else          p = process_find((uint32_t)pid);
     if (!p) return;
+    if (p->group_leader) return;   /* threads own no descriptors */
 
     for (int i = 0; i < PROCESS_MAX_FDS; i++) {
         fd_file_t *f = p->fd_table[i];
@@ -549,12 +579,7 @@ ssize_t fd_write(int fd, const void* buffer, size_t count) {
             f->wbuf_cap = 0;
             fs_mount_t *mount = fs_get_mount(f->mount_slot);
             if (!mount || !mount->valid) return -3;
-            int rc;
-            if (mount->type == FS_TYPE_MDFS && f->cache_valid && f->cached_type == 1 && f->cached_inode != 0) {
-                rc = mdfs_write_file_at_by_inode(mount->handle, f->cached_inode, buffer, count, f->position);
-            } else {
-                rc = fs_write_file_at(mount, f->path, buffer, count, f->position);
-            }
+            int rc = fs_write_file_at(mount, f->path, buffer, count, f->position);
             if (rc != 0) return (rc < 0) ? (ssize_t)rc : -3;
             f->position += count;
             if (f->position > f->file_size) f->file_size = f->position;

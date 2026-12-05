@@ -7,7 +7,7 @@
  * The library exports functions only (no data), so it needs no copy relocs.
  *
  * Not provided yet: floating point (printf/scanf %f %e %g, strtod, math.h),
- * locale, wide chars, rename(), tmpfile().
+ * locale, wide chars, tmpfile().
  */
 
 #include <stddef.h>
@@ -42,13 +42,508 @@
    errno + syscall result helper
    ============================================================ */
 
-static int g_errno = 0;
-int *__errno_location(void) { return &g_errno; }
+static int g_errno = 0;   /* errno until threads exist; __errno_location() is in the thread section */
 
 /* Kernel convention: negative return = -errno. Convert to -1 + errno. */
 static long sysret(long r) {
     if (r < 0) { errno = (int)-r; return -1; }
     return r;
+}
+
+
+/* ============================================================
+   Threads / SMP runtime  (<threads.h>, see threads.h)
+
+   Kernel model: a thread is a schedulable entity sharing the creator's address
+   space, heap, mmap area and file descriptors (SYS_THREAD_CREATE). Threads of
+   one process run in parallel on different CPUs.
+
+   Per-thread state lives in a TCB placed at the top of the thread's own stack
+   and addressed through the FS base (%fs:0 == the TCB). The main thread's TCB
+   is a static; it, and FS itself, are set up lazily by the first thrd_create(),
+   so single-threaded programs never touch any of this (errno stays a plain
+   global until then, malloc/stdio take no locks).
+   ============================================================ */
+
+#include "threads.h"
+
+#define FUTEX_NET_MS     100   /* wake-up safety net for untimed waits: a wait
+                                * that ends early is just a spurious wake-up,
+                                * which every caller below already tolerates */
+#define THRD_DEFAULT_STACK (128u * 1024u)
+#define THRD_STACK_CACHE   8
+
+struct tcb {
+    struct tcb  *self;              /* %fs:0 - must stay first                */
+    int          err;               /* this thread's errno                    */
+    int          tid;               /* kernel thread id                       */
+    uint64_t     guard[4];          /* keeps %fs:0x28 readable (stack canary) */
+    int        (*fn)(void *);
+    void        *arg;
+    int          result;
+    volatile int done;              /* set as the very last user-mode act     */
+    int          detached;
+    void        *stack_base;
+    size_t       stack_size;
+    struct tcb  *next_det;          /* list of detached, possibly-live threads */
+    void        *tss[TSS_KEYS];
+};
+
+static int         g_mt = 0;        /* 1 once a second thread may exist       */
+static int         g_tls_ready = 0;
+static struct tcb  g_main_tcb;
+
+static inline struct tcb *tcb_self(void) {
+    struct tcb *t;
+    __asm__ volatile ("mov %%fs:0, %0" : "=r"(t));
+    return t;
+}
+static inline struct tcb *tcb_cur(void) {
+    return g_tls_ready ? tcb_self() : &g_main_tcb;
+}
+
+int *__errno_location(void) {
+    return g_tls_ready ? &tcb_self()->err : &g_errno;
+}
+
+static int cur_tid(void) { return (int)syscall(SYS_GETTID, 0, 0, 0); }
+
+/* ---- futex helpers + internal lock ---- */
+
+static long futex_wait(int *addr, int val, unsigned long timeout_ms) {
+    return syscall4(SYS_FUTEX, (long)addr, FUTEX_WAIT, val, (long)timeout_ms);
+}
+static void futex_wake_all(int *addr) {
+    syscall4(SYS_FUTEX, (long)addr, FUTEX_WAKE, 0, 0);
+}
+
+typedef struct { int v; } ilock_t;      /* 0 free, 1 locked, 2 locked+waiters */
+
+static void ilock_lock(ilock_t *l) {
+    int c = 0;
+    if (__atomic_compare_exchange_n(&l->v, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    if (c != 2) c = __atomic_exchange_n(&l->v, 2, __ATOMIC_ACQUIRE);
+    while (c != 0) {
+        futex_wait(&l->v, 2, FUTEX_NET_MS);
+        c = __atomic_exchange_n(&l->v, 2, __ATOMIC_ACQUIRE);
+    }
+}
+static void ilock_unlock(ilock_t *l) {
+    if (__atomic_exchange_n(&l->v, 0, __ATOMIC_RELEASE) == 2)
+        futex_wake_all(&l->v);
+}
+
+/* Locks that only matter once threads exist. */
+static ilock_t g_heap_lock;
+static inline void heap_lock(void)   { if (g_mt) ilock_lock(&g_heap_lock); }
+static inline void heap_unlock(void) { if (g_mt) ilock_unlock(&g_heap_lock); }
+
+/* Recursive stdio output lock (printf -> fwrite re-enters). */
+static ilock_t g_stdio_lock;
+static int     g_stdio_owner = 0, g_stdio_depth = 0;
+static void stdio_lock(void) {
+    if (!g_mt) return;
+    int me = tcb_cur()->tid;
+    if (__atomic_load_n(&g_stdio_owner, __ATOMIC_ACQUIRE) == me) { g_stdio_depth++; return; }
+    ilock_lock(&g_stdio_lock);
+    __atomic_store_n(&g_stdio_owner, me, __ATOMIC_RELEASE);
+    g_stdio_depth = 1;
+}
+static void stdio_unlock(void) {
+    if (!g_mt) return;
+    if (--g_stdio_depth > 0) return;
+    __atomic_store_n(&g_stdio_owner, 0, __ATOMIC_RELEASE);
+    ilock_unlock(&g_stdio_lock);
+}
+
+/* ---- thread-specific storage keys ---- */
+
+static ilock_t     g_tss_lock;
+static tss_dtor_t  g_tss_dtor[TSS_KEYS];
+static unsigned char g_tss_used[TSS_KEYS];
+
+int tss_create(tss_t *key, tss_dtor_t dtor) {
+    if (!key) return thrd_error;
+    ilock_lock(&g_tss_lock);
+    for (unsigned i = 0; i < TSS_KEYS; i++) {
+        if (!g_tss_used[i]) {
+            g_tss_used[i] = 1; g_tss_dtor[i] = dtor;
+            ilock_unlock(&g_tss_lock);
+            *key = i;
+            return thrd_success;
+        }
+    }
+    ilock_unlock(&g_tss_lock);
+    return thrd_error;
+}
+void tss_delete(tss_t key) {
+    if (key >= TSS_KEYS) return;
+    ilock_lock(&g_tss_lock);
+    g_tss_used[key] = 0; g_tss_dtor[key] = NULL;
+    ilock_unlock(&g_tss_lock);
+}
+void *tss_get(tss_t key) { return key < TSS_KEYS ? tcb_cur()->tss[key] : NULL; }
+int tss_set(tss_t key, void *val) {
+    if (key >= TSS_KEYS || !g_tss_used[key]) return thrd_error;
+    tcb_cur()->tss[key] = val;
+    return thrd_success;
+}
+
+static void run_tss_dtors(struct tcb *t) {
+    for (int pass = 0; pass < TSS_DTOR_ITERATIONS; pass++) {
+        int ran = 0;
+        for (unsigned i = 0; i < TSS_KEYS; i++) {
+            void *v = t->tss[i];
+            tss_dtor_t d = g_tss_dtor[i];
+            if (v && d && g_tss_used[i]) { t->tss[i] = NULL; d(v); ran = 1; }
+        }
+        if (!ran) break;
+    }
+}
+
+/* ---- stacks (small cache: the kernel's mmap area is a bump allocator) ---- */
+
+static ilock_t g_stack_lock;
+static struct { void *base; size_t size; } g_stack_cache[THRD_STACK_CACHE];
+
+static void *stack_alloc(size_t size) {
+    ilock_lock(&g_stack_lock);
+    for (int i = 0; i < THRD_STACK_CACHE; i++) {
+        if (g_stack_cache[i].base && g_stack_cache[i].size == size) {
+            void *b = g_stack_cache[i].base;
+            g_stack_cache[i].base = NULL;
+            ilock_unlock(&g_stack_lock);
+            return b;
+        }
+    }
+    ilock_unlock(&g_stack_lock);
+    void *p = mmap(NULL, size, PROT_R | PROT_W, MAP_ANON, -1);
+    return (p == MAP_FAILED) ? NULL : p;
+}
+static void stack_free(void *base, size_t size) {
+    ilock_lock(&g_stack_lock);
+    for (int i = 0; i < THRD_STACK_CACHE; i++) {
+        if (!g_stack_cache[i].base) {
+            g_stack_cache[i].base = base; g_stack_cache[i].size = size;
+            ilock_unlock(&g_stack_lock);
+            return;
+        }
+    }
+    ilock_unlock(&g_stack_lock);
+    munmap(base, size);
+}
+
+/* ---- detached threads: their stack can only be freed after they are done ---- */
+
+static ilock_t     g_det_lock;
+static struct tcb *g_det_list = NULL;
+
+static void sweep_detached(void) {
+    ilock_lock(&g_det_lock);
+    struct tcb **pp = &g_det_list;
+    while (*pp) {
+        struct tcb *t = *pp;
+        if (__atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) {
+            *pp = t->next_det;              /* unlink before the stack goes away */
+            void *b = t->stack_base; size_t s = t->stack_size;
+            stack_free(b, s);
+        } else {
+            pp = &t->next_det;
+        }
+    }
+    ilock_unlock(&g_det_lock);
+}
+
+/* ---- lazy switch to multi-threaded mode ---- */
+
+static void mt_enable(void) {
+    if (g_mt) return;
+    g_main_tcb.self  = &g_main_tcb;
+    g_main_tcb.tid   = cur_tid();
+    g_main_tcb.err   = g_errno;
+    g_main_tcb.guard[3] = 0x4D6F64754F53ULL;
+    syscall(SYS_SET_TLS, (long)&g_main_tcb, 0, 0);
+    __atomic_store_n(&g_tls_ready, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt, 1, __ATOMIC_RELEASE);
+}
+
+/* ---- thread start / finish ---- */
+
+__attribute__((noreturn))
+static void thread_final(struct tcb *t, int res) {
+    /* After 'done' is published another thread may recycle this stack, so the
+     * store and the exit syscall are one asm block that uses registers only. */
+    volatile int *flag = &t->done;
+    __asm__ volatile ("movl $1, (%0)\n\t"
+                      "syscall"
+                      :: "r"(flag), "a"((long)SYS_THREAD_EXIT), "D"((long)res)
+                      : "rcx", "r11", "memory");
+    for (;;) { }
+}
+
+__attribute__((noreturn, used))
+static void thread_entry(struct tcb *t) {
+    t->tid = cur_tid();
+    int r = t->fn(t->arg);
+    t->result = r;
+    run_tss_dtors(t);
+    thread_final(t, r);
+}
+
+int thrd_create_ex(thrd_t *thr, thrd_start_t fn, void *arg, size_t stack_size) {
+    if (!thr || !fn) return thrd_error;
+    mt_enable();
+    sweep_detached();
+
+    size_t size = stack_size ? stack_size : THRD_DEFAULT_STACK;
+    if (size < 16384) size = 16384;
+    size = (size + 0xFFF) & ~(size_t)0xFFF;
+
+    uint8_t *base = stack_alloc(size);
+    if (!base) return thrd_nomem;
+
+    uintptr_t top = (uintptr_t)base + size;
+    struct tcb *t = (struct tcb *)((top - sizeof(struct tcb)) & ~(uintptr_t)63);
+    memset(t, 0, sizeof *t);
+    t->self = t;
+    t->fn = fn; t->arg = arg;
+    t->stack_base = base; t->stack_size = size;
+    t->guard[3] = 0x4D6F64754F53ULL;
+
+    /* Entry state mimics a CALL: rsp + 8 is 16-byte aligned. */
+    uintptr_t sp = ((uintptr_t)t & ~(uintptr_t)15) - 8;
+    *(uint64_t *)sp = 0;
+
+    long tid = syscall4(SYS_THREAD_CREATE, (long)thread_entry, (long)sp,
+                        (long)t /* arg */, (long)t /* FS base */);
+    if (tid < 0) {
+        stack_free(base, size);
+        return (tid == -ENOMEM || tid == -EAGAIN) ? thrd_nomem : thrd_error;
+    }
+    t->tid = (int)tid;
+    *thr = (thrd_t)(uintptr_t)t;
+    return thrd_success;
+}
+
+int thrd_create(thrd_t *thr, thrd_start_t fn, void *arg) {
+    return thrd_create_ex(thr, fn, arg, 0);
+}
+
+thrd_t thrd_current(void) { return (thrd_t)(uintptr_t)tcb_cur(); }
+int thrd_equal(thrd_t a, thrd_t b) { return a == b; }
+
+int thrd_join(thrd_t thr, int *res) {
+    struct tcb *t = (struct tcb *)(uintptr_t)thr;
+    if (!t || t == &g_main_tcb || t == tcb_cur() || t->detached) return thrd_error;
+    int rv = 0;
+    long r = syscall(SYS_THREAD_JOIN, t->tid, (long)&rv, 0);
+    if (r < 0) return thrd_error;
+    if (res) *res = rv;
+    void *b = t->stack_base; size_t s = t->stack_size;
+    stack_free(b, s);
+    return thrd_success;
+}
+
+int thrd_detach(thrd_t thr) {
+    struct tcb *t = (struct tcb *)(uintptr_t)thr;
+    if (!t || t == &g_main_tcb || t->detached) return thrd_error;
+    t->detached = 1;
+    if (syscall(SYS_THREAD_DETACH, t->tid, 0, 0) < 0) { t->detached = 0; return thrd_error; }
+    ilock_lock(&g_det_lock);
+    t->next_det = g_det_list;
+    g_det_list = t;
+    ilock_unlock(&g_det_lock);
+    sweep_detached();
+    return thrd_success;
+}
+
+__attribute__((noreturn)) void thrd_exit(int res) {
+    struct tcb *t = tcb_cur();
+    run_tss_dtors(t);
+    if (t == &g_main_tcb) {
+        /* Main thread: the process ends when the last thread does. With no
+         * other thread alive that is exit(EXIT_SUCCESS). */
+        if (!g_mt) exit(0);
+        syscall(SYS_THREAD_EXIT, res, 0, 0);
+        for (;;) { }
+    }
+    t->result = res;
+    thread_final(t, res);
+}
+
+void thrd_yield(void) { yield(); }
+
+int thrd_sleep(const struct timespec *dur, struct timespec *rem) {
+    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
+    if (!dur || dur->tv_sec < 0 || dur->tv_nsec < 0) return -2;
+    uint64_t ms = (uint64_t)dur->tv_sec * 1000u + (uint64_t)(dur->tv_nsec + 999999) / 1000000u;
+    if (ms == 0) { yield(); return 0; }
+    static int word;
+    uint64_t end = time_ms() + ms;
+    for (;;) {
+        uint64_t now = time_ms();
+        if (now >= end) return 0;
+        futex_wait(&word, 0, (unsigned long)(end - now));
+    }
+}
+
+/* ---- once ---- */
+
+void call_once(once_flag *flag, void (*fn)(void)) {
+    int c = 0;
+    if (__atomic_load_n(&flag->v, __ATOMIC_ACQUIRE) == 2) return;
+    if (__atomic_compare_exchange_n(&flag->v, &c, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        fn();
+        __atomic_store_n(&flag->v, 2, __ATOMIC_RELEASE);
+        futex_wake_all(&flag->v);
+        return;
+    }
+    while (__atomic_load_n(&flag->v, __ATOMIC_ACQUIRE) != 2)
+        futex_wait(&flag->v, 1, FUTEX_NET_MS);
+}
+
+/* ---- mutex ---- */
+
+static void raw_lock(mtx_t *m) {
+    int c = 0;
+    if (__atomic_compare_exchange_n(&m->v, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    if (c != 2) c = __atomic_exchange_n(&m->v, 2, __ATOMIC_ACQUIRE);
+    while (c != 0) {
+        futex_wait(&m->v, 2, FUTEX_NET_MS);
+        c = __atomic_exchange_n(&m->v, 2, __ATOMIC_ACQUIRE);
+    }
+}
+static void raw_unlock(mtx_t *m) {
+    if (__atomic_exchange_n(&m->v, 0, __ATOMIC_RELEASE) == 2)
+        futex_wake_all(&m->v);
+}
+
+int mtx_init(mtx_t *m, int type) {
+    if (!m || (type & ~(mtx_plain | mtx_recursive | mtx_timed))) return thrd_error;
+    m->v = 0; m->type = type; m->owner = 0; m->count = 0;
+    return thrd_success;
+}
+void mtx_destroy(mtx_t *m) { (void)m; }
+
+int mtx_lock(mtx_t *m) {
+    if (m->type & mtx_recursive) {
+        int me = cur_tid();
+        if (m->count && __atomic_load_n(&m->owner, __ATOMIC_RELAXED) == me) {
+            m->count++;
+            return thrd_success;
+        }
+        raw_lock(m);
+        m->owner = me; m->count = 1;
+        return thrd_success;
+    }
+    raw_lock(m);
+    return thrd_success;
+}
+
+int mtx_trylock(mtx_t *m) {
+    if (m->type & mtx_recursive) {
+        int me = cur_tid();
+        if (m->count && __atomic_load_n(&m->owner, __ATOMIC_RELAXED) == me) {
+            m->count++;
+            return thrd_success;
+        }
+    }
+    int c = 0;
+    if (!__atomic_compare_exchange_n(&m->v, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return thrd_busy;
+    if (m->type & mtx_recursive) { m->owner = cur_tid(); m->count = 1; }
+    return thrd_success;
+}
+
+static uint64_t ts_to_ms(const struct timespec *ts) {
+    return (uint64_t)ts->tv_sec * 1000u + (uint64_t)ts->tv_nsec / 1000000u;
+}
+
+int mtx_timedlock(mtx_t *m, const struct timespec *ts) {
+    if (!(m->type & mtx_timed) || !ts) return thrd_error;
+    uint64_t deadline = ts_to_ms(ts);
+    for (;;) {
+        if (mtx_trylock(m) == thrd_success) return thrd_success;
+        uint64_t now = time_ms();
+        if (now >= deadline) return thrd_timedout;
+        /* Mark contended, then sleep until unlocked or the deadline. */
+        int c = __atomic_exchange_n(&m->v, 2, __ATOMIC_ACQUIRE);
+        if (c == 0) {                       /* it was free: we own it now */
+            if (m->type & mtx_recursive) { m->owner = cur_tid(); m->count = 1; }
+            return thrd_success;
+        }
+        futex_wait(&m->v, 2, (unsigned long)(deadline - now));
+    }
+}
+
+int mtx_unlock(mtx_t *m) {
+    if (m->type & mtx_recursive) {
+        if (m->count == 0 || __atomic_load_n(&m->owner, __ATOMIC_RELAXED) != cur_tid())
+            return thrd_error;
+        if (--m->count) return thrd_success;
+        m->owner = 0;
+    }
+    raw_unlock(m);
+    return thrd_success;
+}
+
+/* ---- condition variables (sequence-number futex) ---- */
+
+int cnd_init(cnd_t *c) { if (!c) return thrd_error; c->seq = 0; return thrd_success; }
+void cnd_destroy(cnd_t *c) { (void)c; }
+
+int cnd_signal(cnd_t *c) {
+    __atomic_add_fetch(&c->seq, 1, __ATOMIC_RELEASE);
+    futex_wake_all((int *)&c->seq);          /* wakes all: spurious wake-ups are allowed */
+    return thrd_success;
+}
+int cnd_broadcast(cnd_t *c) { return cnd_signal(c); }
+
+int cnd_wait(cnd_t *c, mtx_t *m) {
+    unsigned s = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+    mtx_unlock(m);
+    futex_wait((int *)&c->seq, (int)s, FUTEX_NET_MS);
+    mtx_lock(m);
+    return thrd_success;
+}
+
+int cnd_timedwait(cnd_t *c, mtx_t *m, const struct timespec *ts) {
+    if (!ts) return thrd_error;
+    uint64_t deadline = ts_to_ms(ts);
+    uint64_t now = time_ms();
+    if (now >= deadline) return thrd_timedout;
+    unsigned s = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+    mtx_unlock(m);
+    long r = futex_wait((int *)&c->seq, (int)s, (unsigned long)(deadline - now));
+    mtx_lock(m);
+    return (r == -ETIMEDOUT && time_ms() >= deadline) ? thrd_timedout : thrd_success;
+}
+
+/* ---- ModuOS SMP queries ---- */
+
+int md_getcpu(unsigned *cpu, unsigned *ncpus) {
+    return (int)sysret(syscall(SYS_GETCPU, (long)cpu, (long)ncpus, 0));
+}
+unsigned md_cpu_count(void) {
+    unsigned n = 1;
+    if (md_getcpu(NULL, &n) != 0 || n == 0) n = 1;
+    return n;
+}
+int sched_getcpu(void) {
+    unsigned c = 0;
+    return md_getcpu(&c, NULL) == 0 ? (int)c : -1;
+}
+int gettid(void) { return cur_tid(); }
+
+long sysconf(int name) {
+    switch (name) {
+    case _SC_PAGESIZE:         return 4096;
+    case _SC_NPROCESSORS_CONF:
+    case _SC_NPROCESSORS_ONLN: return (long)md_cpu_count();
+    default: errno = EINVAL; return -1;
+    }
 }
 
 /* ============================================================
@@ -227,6 +722,93 @@ char *strpbrk(const char *s, const char *accept) {
     return NULL;
 }
 
+double strtod(const char *nptr, char **endptr)
+{
+    const char *p = nptr;
+    
+    /* 1. Skip leading whitespace */
+    while (*p && isspace((unsigned char)*p)) {
+        p++;
+    }
+    
+    /* 2. Handle optional sign */
+    double sign = 1.0;
+    if (*p == '-') {
+        sign = -1.0;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+    
+    /* 3. Parse integer part */
+    double val = 0.0;
+    int has_digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10.0 + (*p - '0');
+        has_digits = 1;
+        p++;
+    }
+    
+    /* 4. Parse fractional part */
+    if (*p == '.') {
+        p++;
+        double factor = 1.0;
+        while (*p >= '0' && *p <= '9') {
+            factor *= 10.0;
+            val += (*p - '0') / factor;
+            has_digits = 1;
+            p++;
+        }
+    }
+    
+    /* 5. Parse exponent part (e.g. 1.23e-4) */
+    if (*p == 'e' || *p == 'E') {
+        const char *e_ptr = p;
+        p++;
+        int exp_sign = 1;
+        if (*p == '-') {
+            exp_sign = -1;
+            p++;
+        } else if (*p == '+') {
+            p++;
+        }
+        
+        int exp_val = 0;
+        int has_exp_digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            exp_val = exp_val * 10 + (*p - '0');
+            has_exp_digits = 1;
+            p++;
+        }
+        
+        if (has_exp_digits) {
+            double pow10 = 1.0;
+            for (int i = 0; i < exp_val; i++) {
+                pow10 *= 10.0;
+            }
+            if (exp_sign < 0) {
+                val /= pow10;
+            } else {
+                val *= pow10;
+            }
+        } else {
+            /* Rollback if 'e' wasn't followed by a valid exponent */
+            p = e_ptr;
+        }
+    }
+    
+    /* 6. Update endptr if provided */
+    if (endptr != NULL) {
+        *endptr = (char *)(has_digits ? p : nptr);
+    }
+    
+    if (!has_digits) {
+        return 0.0;
+    }
+    
+    return val * sign;
+}
+
 char *strstr(const char *hay, const char *needle) {
     if (!*needle) return (char *)hay;
     for (; *hay; hay++) {
@@ -339,7 +921,8 @@ char *strerror(int e) {
 
 /* ============================================================
    Heap: address-ordered free list, coalescing, 16-byte aligned payloads.
-   Not thread-safe (single-threaded userland).
+   Thread-safe once threads exist: malloc/free/realloc take g_heap_lock (see
+   the thread section); before the first thrd_create() the lock is skipped.
    ============================================================ */
 
 typedef struct uheap_hdr {
@@ -424,7 +1007,7 @@ static void uheap_split_if_needed(uheap_hdr_t *h, size_t need) {
     uheap_insert_free(nh);
 }
 
-void *malloc(size_t size) {
+static void *malloc_nl(size_t size) {
     if (size == 0) return NULL;
     if (size > SIZE_MAX / 2) { errno = ENOMEM; return NULL; }
     size = uheap_align(size);
@@ -449,13 +1032,16 @@ void *malloc(size_t size) {
     return h + 1;
 }
 
-void free(void *ptr) {
+static void free_nl(void *ptr) {
     if (!ptr) return;
     uheap_hdr_t *h = (uheap_hdr_t *)ptr - 1;
     if (h->magic != UHEAP_MAGIC || h->free) return;
     uheap_insert_free(h);
     uheap_coalesce();
 }
+
+void *malloc(size_t size) { heap_lock(); void *p = malloc_nl(size); heap_unlock(); return p; }
+void free(void *ptr)      { heap_lock(); free_nl(ptr); heap_unlock(); }
 
 void *calloc(size_t nmemb, size_t size) {
     if (nmemb > 0 && size > SIZE_MAX / nmemb) { errno = ENOMEM; return NULL; }
@@ -465,9 +1051,9 @@ void *calloc(size_t nmemb, size_t size) {
     return p;
 }
 
-void *realloc(void *ptr, size_t size) {
-    if (!ptr) return malloc(size);
-    if (size == 0) { free(ptr); return NULL; }
+static void *realloc_nl(void *ptr, size_t size) {
+    if (!ptr) return malloc_nl(size);
+    if (size == 0) { free_nl(ptr); return NULL; }
     if (size > SIZE_MAX / 2) { errno = ENOMEM; return NULL; }
 
     uheap_hdr_t *h = (uheap_hdr_t *)ptr - 1;
@@ -501,11 +1087,18 @@ void *realloc(void *ptr, size_t size) {
         }
     }
 
-    void *n = malloc(new_sz);
+    void *n = malloc_nl(new_sz);
     if (!n) return NULL;
     memcpy(n, ptr, h->size);
-    free(ptr);
+    free_nl(ptr);
     return n;
+}
+
+void *realloc(void *ptr, size_t size) {
+    heap_lock();
+    void *p = realloc_nl(ptr, size);
+    heap_unlock();
+    return p;
 }
 
 /* ============================================================
@@ -647,6 +1240,11 @@ void itoa(int value, char *str, int base) {
     } else {
         ulltoa((unsigned)value, str, base, 0);
     }
+}
+
+double atof(const char *nptr)
+{
+    return strtod(nptr, NULL);
 }
 
 void *bsearch(const void *key, const void *base, size_t n, size_t size,
@@ -1163,7 +1761,7 @@ FILE *fopen(const char *path, const char *mode) {
     return f;
 }
 
-int fflush(FILE *f) {
+static int fflush_nl(FILE *f) {
     if (!f) {
         int r = 0;
         for (FILE *p = g_files; p; p = p->next) if (flushw(p) < 0) r = EOF;
@@ -1171,6 +1769,8 @@ int fflush(FILE *f) {
     }
     return flushw(f);
 }
+
+int fflush(FILE *f) { stdio_lock(); int r = fflush_nl(f); stdio_unlock(); return r; }
 
 int fclose(FILE *f) {
     if (!f) return EOF;
@@ -1219,7 +1819,10 @@ int remove(const char *path) {
     return rmdir(path);
 }
 
-int rename(const char *from, const char *to) { (void)from; (void)to; errno = ENOSYS; return -1; }
+int rename(const char *from, const char *to) {
+    if (!from || !to) { errno = EINVAL; return -1; }
+    return (int)sysret(syscall(SYS_RENAME, (long)from, (long)to, 0));
+}
 FILE *tmpfile(void) { errno = ENOSYS; return NULL; }
 char *tmpnam(char *s) { (void)s; errno = ENOSYS; return NULL; }
 
@@ -1238,12 +1841,16 @@ int ungetc(int c, FILE *f) {
     return c;
 }
 
-int fputc(int c, FILE *f) { return putbyte(f, c); }
+/* Output functions hold a process-wide recursive lock once threads exist so
+ * concurrent printf/fwrite/puts calls neither corrupt a stream buffer nor
+ * (for unbuffered stdout) interleave inside one call. Input functions are NOT
+ * locked: a thread blocked in getchar() must not stall everyone's output. */
+int fputc(int c, FILE *f) { stdio_lock(); int r = putbyte(f, c); stdio_unlock(); return r; }
 
 int getc(FILE *f)          { return fgetc(f); }
-int putc(int c, FILE *f)   { return putbyte(f, c); }
+int putc(int c, FILE *f)   { return fputc(c, f); }
 int getchar(void)          { return fgetc(stdin); }
-int putchar(int c)         { return putbyte(stdout, c); }
+int putchar(int c)         { return fputc(c, stdout); }
 
 char *fgets(char *s, int n, FILE *f) {
     if (n <= 0) return NULL;
@@ -1277,7 +1884,7 @@ size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
     return got / size;
 }
 
-size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
+static size_t fwrite_nl(const void *ptr, size_t size, size_t n, FILE *f) {
     if (!size || !n) return 0;
     if (n > SIZE_MAX / size) { errno = EINVAL; return 0; }
     size_t total = size * n;
@@ -1294,14 +1901,20 @@ size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
     return n;
 }
 
+size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
+    stdio_lock(); size_t r = fwrite_nl(ptr, size, n, f); stdio_unlock(); return r;
+}
+
 int fputs(const char *s, FILE *f) {
     size_t len = strlen(s);
     return fwrite(s, 1, len, f) == len ? 0 : EOF;
 }
 
 int puts(const char *s) {
-    if (fputs(s, stdout) == EOF) return EOF;
-    return putbyte(stdout, '\n') == EOF ? EOF : 0;
+    stdio_lock();
+    int r = (fputs(s, stdout) == EOF || putbyte(stdout, '\n') == EOF) ? EOF : 0;
+    stdio_unlock();
+    return r;
 }
 
 /* ---- positioning ---- */
@@ -1355,8 +1968,10 @@ static void f_emit(void *c, char ch) {
 
 int vfprintf(FILE *f, const char *fmt, va_list ap) {
     struct f_ctx x = { f, 0, {0} };
+    stdio_lock();                 /* one printf call = one uninterrupted write */
     int n = vformat(f_emit, &x, fmt, ap);
     if (x.n) fwrite(x.buf, 1, x.n, f);
+    stdio_unlock();
     return f->err ? -1 : n;
 }
 
@@ -2032,4 +2647,13 @@ int mount_drive(int vdrive_id, uint32_t partition_lba, int fs_type) {
 int unmount_slot(int slot) { return (int)syscall(SYS_UNMOUNT, slot, 0, 0); }
 int list_mounts(fs_mount_info_t *buf, size_t max_entries) {
     return (int)syscall(SYS_MOUNTS, (long)buf, (long)max_entries, 0);
+}
+
+/* C11 timespec_get (uptime based: ModuOS has no wall-clock syscall yet) */
+int timespec_get(struct timespec *ts, int base) {
+    if (base != TIME_UTC || !ts) return 0;
+    uint64_t ms = time_ms();
+    ts->tv_sec  = (time_t)(ms / 1000u);
+    ts->tv_nsec = (long)(ms % 1000u) * 1000000L;
+    return base;
 }

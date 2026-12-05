@@ -47,6 +47,7 @@ off_t sys_lseek(int fd, off_t offset, int whence);
 int sys_mkdir(const char *path);
 int sys_rmdir(const char *path);
 int sys_unlink(const char *path);
+int sys_rename(const char *old_path, const char *new_path);
 
 int sys_opendir(const char *path);
 int sys_readdir(int fd, char *name_buf, size_t buf_size, int *is_dir, uint32_t *size);

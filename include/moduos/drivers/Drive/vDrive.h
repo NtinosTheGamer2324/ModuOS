@@ -9,7 +9,7 @@
 // Automatically detects and manages all available storage devices
 
 // Maximum number of virtual drives (ATA + SATA combined)
-#define VDRIVE_MAX_DRIVES 32
+#define VDRIVE_MAX_DRIVES 160
 
 // Drive types
 typedef enum {
@@ -41,7 +41,7 @@ typedef enum {
 // Virtual Drive descriptor
 typedef struct {
     uint8_t present;              // Is this drive present?
-    uint8_t vdrive_id;            // Virtual drive ID (0-31)
+    uint8_t vdrive_id;            // Virtual drive ID
     
     vdrive_type_t type;           // Drive type
     vdrive_backend_t backend;     // Which subsystem handles this

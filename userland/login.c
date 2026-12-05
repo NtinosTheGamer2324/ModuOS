@@ -1,8 +1,12 @@
 #include "libc/libc.h"
 #include "libc/string.h"
 #include "userctl_ipc.h"
+#include "lib_cfg.h"
 
-#define LOGIN_SHELL "/Apps/zenith5.1.sqr"
+#define STD_LOGIN_SHELL "/Apps/zenith5.1.sqr"
+
+char shell[128] = STD_LOGIN_SHELL;
+
 /*
  * The session runs in a forked child so this process keeps euid 0 and can
  * authenticate the next user after logout. userctl only reports the ids;
@@ -29,9 +33,9 @@ static void login_run_session(const char *username, int uid, int gid) {
         safe_strcpy(env_logname, sizeof(env_logname), "LOGNAME=");
         safe_strcat(env_logname, sizeof(env_logname), username);
 
-        char *shell_argv[] = { LOGIN_SHELL, NULL };
+        char *shell_argv[] = { shell, NULL };
         char *envp[] = { env_user, env_logname, NULL };
-        execve(LOGIN_SHELL, shell_argv, envp);
+        execve(shell, shell_argv, envp);
         _exit(127);
     }
     int status = 0;
@@ -46,6 +50,12 @@ int md_main(long argc, char **argv) {
     uctl_request_t req;
     uctl_response_t resp;
     uctl_shm_t *shm = NULL;
+
+    config_file_t cfg;
+    if (OpenFile("/ModuOS/System64/system.cfg", &cfg) == 0) {
+        GetStringValue("System", "shell", &cfg, shell, sizeof(shell));
+        CloseFile(&cfg);
+    }
 
 retry:
     memset(&req, 0, sizeof(req));

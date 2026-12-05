@@ -33,6 +33,9 @@ typedef struct {
     char name[32];            /* e.g., "hda", "sb16" */
     uint32_t flags;           /* reserved */
     audio_pcm_config_t preferred;
+    uint32_t rate_min;        /* 0 = only preferred.sample_rate is supported */
+    uint32_t rate_max;
+    uint16_t max_channels;    /* 0 = only preferred.channels is supported */
 } audio_device_info_t;
 
 typedef struct audio_pcm_dev audio_pcm_dev_t;
@@ -46,7 +49,16 @@ typedef struct {
     int (*get_info)(void *ctx, audio_device_info_t *out);
 } audio_pcm_ops_t;
 
-/* Register a PCM output device. Returns 0 on success. */
+/*
+ * Register a PCM output device. The kernel assigns the next free card index
+ * and exposes it as $/dev/sound/cardN (see moduos/drivers/sound/sound.h).
+ * dev_name is the driver name reported by GET_INFO.
+ *
+ * ops->write consumes up to `bytes` of interleaved PCM and returns the number
+ * of bytes taken. It must not block: return 0 when full and the sound core
+ * retries. ops->close is called when a handle is closed and should flush.
+ * Returns 0 on success.
+ */
 int audio_register_pcm(const char *dev_name, const audio_pcm_ops_t *ops, void *ctx);
 
 #ifdef __cplusplus

@@ -217,6 +217,12 @@ typedef struct {
 // ===========================================================================
 
 #define AHCI_MAX_PORTS 32
+#define AHCI_MAX_CONTROLLERS 4
+#define AHCI_MAX_DEVICES (AHCI_MAX_PORTS * AHCI_MAX_CONTROLLERS)
+/* Public device IDs reserve 32 values per controller; controller 0 keeps IDs 0-31. */
+#define AHCI_DEVICE_ID(controller, port) ((controller) * AHCI_MAX_PORTS + (port))
+#define AHCI_DEVICE_CONTROLLER(device_id) ((device_id) / AHCI_MAX_PORTS)
+#define AHCI_DEVICE_PORT(device_id) ((device_id) % AHCI_MAX_PORTS)
 
 typedef enum {
     AHCI_DEV_NULL = 0,
@@ -268,10 +274,10 @@ void ahci_stop_cmd(hba_port_t *port);
 int ahci_find_cmdslot(hba_port_t *port);
 
 // Device operations
-int ahci_read_sectors(uint8_t port, uint64_t start_lba, uint32_t count, void *buffer);
-int ahci_write_sectors(uint8_t port, uint64_t start_lba, uint32_t count, const void *buffer);
-int ahci_flush_cache(uint8_t port);
-int ahci_identify_device(uint8_t port);
+int ahci_read_sectors(uint8_t device_id, uint64_t start_lba, uint32_t count, void *buffer);
+int ahci_write_sectors(uint8_t device_id, uint64_t start_lba, uint32_t count, const void *buffer);
+int ahci_flush_cache(uint8_t device_id);
+int ahci_identify_device(uint8_t device_id);
 
 // Device detection
 ahci_device_type_t ahci_check_type(hba_port_t *port);
@@ -280,5 +286,7 @@ int ahci_probe_ports(void);
 // Utility
 const char* ahci_get_device_type_string(ahci_device_type_t type);
 ahci_controller_t* ahci_get_controller(void);
+ahci_controller_t* ahci_get_controller_by_index(uint8_t index);
+uint8_t ahci_get_controller_count(void);
 
 #endif // AHCI_H

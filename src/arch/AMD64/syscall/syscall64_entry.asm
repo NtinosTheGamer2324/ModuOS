@@ -20,6 +20,7 @@ extern syscall_handler
 extern g_syscall_entry_rbp
 extern g_kernel_cr3
 extern g_syscall_rsp0               ; written by amd64_syscall_set_kernel_stack()
+extern g_syscall_sti                ; 1 = run syscall bodies with IF=1 (syscall64.c)
 
 global syscall64_entry
 global syscall64_entry_return
@@ -32,12 +33,13 @@ syscall64_entry:
 
     swapgs
 
-    ; Save user RSP, then load the kernel stack from g_syscall_rsp0.
-    ; This is the same value amd64_tss_set_rsp0() writes to TSS.rsp0, kept in
-    ; a plain exported global so we can reach it with a RIP-relative load
-    ; without needing g_tss exported from gdt.c.
+    ; Save user RSP, then load the kernel stack from this CPU's per-CPU
+    ; slot.  A single global g_syscall_rsp0 races once APs enter ring 3:
+    ; another CPU's context switch can overwrite it between switch_to()
+    ; and SYSCALL entry.  cpu_local->syscall_rsp0 (GS+24) is per-CPU and
+    ; is kept in sync by amd64_syscall_set_kernel_stack().
     mov [gs:48], rsp                        ; stash user RSP in scratch slot
-    mov rsp, [rel g_syscall_rsp0]           ; kernel RSP0
+    mov rsp, [gs:24]                        ; kernel RSP0 for this CPU
 
     ; Build an iretq-compatible frame so syscall64_entry_return can use iretq
     ; unconditionally, keeping the same contract as syscall_entry.asm.
@@ -66,7 +68,7 @@ syscall64_entry:
     push rax                                ; syscall number at [rsp+0]
 
     mov rbp, rsp
-    mov [rel g_syscall_entry_rbp], rbp
+    mov [gs:72], rbp                        ; per-CPU syscall frame pointer
 
     ; Map saved registers to C arguments.
     ; Frame at rbp: [0]=rax(num) [8]=rbx [16]=rcx [24]=rdx
@@ -90,18 +92,28 @@ syscall64_entry:
     mov r8,  [rbp + 72]     ; arg4         <- saved r10
     mov r9,  [rbp + 56]     ; arg5         <- saved r8
 
-    ; SysV ABI: rsp must be 16-aligned at the call instruction, i.e.
-    ; 16n+8 right before it (call then pushes an 8-byte return address).
-    ; We are about to push exactly one stack argument (arg6), so align
-    ; for that push here.
+    ; Keep the seventh argument on the stack while aligning the call site
+    ; for SysV. The syscall frame is normally 16-byte aligned; pushing arg6
+    ; would misalign the call unless we reserve one slot first.
     test rsp, 0xF
-    jz .push_arg6
+    jnz .push_arg6
     sub rsp, 8
 .push_arg6:
     push rax                ; arg6 (offset), 7th C parameter, on-stack
 
     cld
+    ; Everything that touches per-CPU GS state or the user frame is done.
+    ; Run the syscall body with interrupts ON so timer/input/disk IRQs are
+    ; serviced during long syscalls.  This does NOT make the kernel
+    ; preemptible: the IRQ stubs only call schedule() when they return to
+    ; CPL 3, so a syscall is still switched out only at its own yield /
+    ; sleep points or at the need_resched check below.
+    cmp dword [rel g_syscall_sti], 0
+    je .no_sti
+    sti
+.no_sti:
     call syscall_handler
+    cli                      ; IF must be 0 before swapgs / schedule() / iretq
     add rsp, 8               ; pop the on-stack arg6
 
     mov rsp, rbp
@@ -124,6 +136,10 @@ extern schedule
     ; to restore registers and iretq back to userspace.
 
 syscall64_entry_return:
+    ; Also reached from fork_trampoline / signal return: make sure IRQs are
+    ; off before the GPR pops and swapgs (an IRQ between swapgs and iretq
+    ; would run the kernel IRQ stub on the user GS base).
+    cli
     pop rax
     pop rbx
     pop rcx

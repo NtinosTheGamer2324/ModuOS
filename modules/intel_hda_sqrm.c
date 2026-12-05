@@ -1,666 +1,909 @@
-#include "sqrm_sdk.h"
-#include "moduos/kernel/COM/com.h"
-
 /*
- * Intel HDA (High Definition Audio / Azalia) SQRM audio module.
+ * Intel High Definition Audio (HDA) PCM output driver.
  *
- * Mirrors the structure of the AC97 driver so the ModuOS kernel loader
- * accepts it identically:
- *   - same #include paths
- *   - same const sqrm_module_desc_t definition style (not the macro)
- *   - raw PCI CF8/CFC I/O scan (class 0x04 / subclass 0x03)
- *   - MMIO via api->ioremap (BAR0 is a 64-bit memory BAR for HDA)
- *   - controller reset, CORB/RIRB, codec enumeration, BDL output stream
- *   - same IRQ install pattern
- *   - audio_pcm_ops_t registered as "hda0"
+ * Registers one card with the sound core (audio_register_pcm). Fixed format:
+ * 48 kHz, stereo, S16_LE (same as the AC'97 driver, so the same userland
+ * works against either).
+ *
+ * Structure mirrors ac97.c:
+ *   - 32-entry BDL used as a circular ring, 2 KiB per segment.
+ *   - The stream free-runs while open. HDA wraps from the last BDL entry
+ *     back to entry 0 by itself (no LVI games needed, unlike AC'97).
+ *   - Every retired segment is zeroed, so an underrun plays silence.
+ *   - Retirement runs from the IRQ and from the write path.
+ *
+ * What HDA adds over AC'97:
+ *   - Registers are MMIO (BAR0), not port I/O.
+ *   - The codec is reached through CORB/RIRB command/response rings.
+ *   - The codec is a graph of widgets. We walk it, find output pins, find a
+ *     path pin -> (mixers/selectors) -> DAC, then unmute/power/route it.
+ *   - Current position comes from the stream's LPIB register (bytes)
+ *     instead of CIV.
  */
 
-SQRM_DEFINE_MODULE(SQRM_TYPE_AUDIO, "intel-hda");
+#include "moduos/kernel/sqrm.h"
+
+#ifndef COM1_PORT
+#define COM1_PORT 0x3F8
+#endif
+
+SQRM_DEFINE_MODULE(SQRM_TYPE_AUDIO, "hda");
 
 /* ------------------------------------------------------------------ */
-/* Local helpers (no libc)                                             */
+/* Controller registers                                                */
 /* ------------------------------------------------------------------ */
+#define R_GCAP        0x00   /* 16 */
+#define R_GCTL        0x08   /* 32 */
+#define R_STATESTS    0x0E   /* 16 */
+#define R_INTCTL      0x20   /* 32 */
+#define R_INTSTS      0x24   /* 32 */
+#define R_CORBLBASE   0x40
+#define R_CORBUBASE   0x44
+#define R_CORBWP      0x48   /* 16 */
+#define R_CORBRP      0x4A   /* 16 */
+#define R_CORBCTL     0x4C   /* 8  */
+#define R_CORBSIZE    0x4E   /* 8  */
+#define R_RIRBLBASE   0x50
+#define R_RIRBUBASE   0x54
+#define R_RIRBWP      0x58   /* 16 */
+#define R_RINTCNT     0x5A   /* 16 */
+#define R_RIRBCTL     0x5C   /* 8  */
+#define R_RIRBSTS     0x5D   /* 8, write-1-to-clear */
+#define R_RIRBSIZE    0x5E   /* 8  */
 
-static void *memcpy_local(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
-    return dst;
-}
-static void *memset_local(void *dst, int v, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    for (size_t i = 0; i < n; i++) d[i] = (uint8_t)v;
-    return dst;
-}
+#define GCTL_CRST     (1u << 0)
+#define INTCTL_GIE    (1u << 31)
 
-/* ------------------------------------------------------------------ */
-/* PCI helpers — identical pattern to AC97                             */
-/* ------------------------------------------------------------------ */
-
-static uint32_t pci_read32(const sqrm_kernel_api_t *api,
-                            uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
-    uint32_t addr = 0x80000000u | ((uint32_t)bus<<16) |
-                    ((uint32_t)dev<<11) | ((uint32_t)fn<<8) | (off & 0xFCu);
-    api->outl(0xCF8, addr);
-    return api->inl(0xCFC);
-}
-static void pci_write32(const sqrm_kernel_api_t *api,
-                         uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t val) {
-    uint32_t addr = 0x80000000u | ((uint32_t)bus<<16) |
-                    ((uint32_t)dev<<11) | ((uint32_t)fn<<8) | (off & 0xFCu);
-    api->outl(0xCF8, addr);
-    api->outl(0xCFC, val);
-}
-static uint16_t pci_read16(const sqrm_kernel_api_t *api,
-                            uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
-    return (uint16_t)((pci_read32(api,bus,dev,fn,off) >> ((off&2u)*8u)) & 0xFFFFu);
-}
-static uint8_t pci_read8(const sqrm_kernel_api_t *api,
-                          uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
-    return (uint8_t)((pci_read32(api,bus,dev,fn,off) >> ((off&3u)*8u)) & 0xFFu);
-}
-
-/* Find HDA controller: PCI class 0x04, subclass 0x03 */
-static int hda_find_pci(const sqrm_kernel_api_t *api,
-                         uint8_t *ob, uint8_t *od, uint8_t *of_) {
-    for (uint8_t bus = 0; bus < 0xFF; bus++) {
-        for (uint8_t dev = 0; dev < 32; dev++) {
-            for (uint8_t fn = 0; fn < 8; fn++) {
-                uint16_t vendor = pci_read16(api, bus, dev, fn, 0x00);
-                if (vendor == 0xFFFF) { if (fn == 0) break; continue; }
-                uint8_t class_ = pci_read8(api, bus, dev, fn, 0x0B);
-                uint8_t subcl  = pci_read8(api, bus, dev, fn, 0x0A);
-                if (class_ == 0x04 && subcl == 0x03) {
-                    *ob = bus; *od = dev; *of_ = fn; return 0;
-                }
-            }
-        }
-    }
-    return -1;
-}
-
-/* ------------------------------------------------------------------ */
-/* HDA MMIO register map                                               */
-/* ------------------------------------------------------------------ */
-
-#define HDAC_GCAP       0x00u
-#define HDAC_GCTL       0x08u
-#define HDAC_STATESTS   0x0Eu
-#define HDAC_CORBLBASE  0x40u
-#define HDAC_CORBUBASE  0x44u
-#define HDAC_CORBWP     0x48u
-#define HDAC_CORBRP     0x4Au
-#define HDAC_CORBCTL    0x4Cu
-#define HDAC_CORBSIZE   0x4Eu
-#define HDAC_RIRBLBASE  0x50u
-#define HDAC_RIRBUBASE  0x54u
-#define HDAC_RIRBWP     0x58u
-#define HDAC_RINTCNT    0x5Au
-#define HDAC_RIRBCTL    0x5Cu
-#define HDAC_RIRBSIZE   0x5Eu
-
-#define GCTL_CRST       (1u << 0)
-#define GCTL_UNSOL      (1u << 8)
-#define CORBCTL_RUN     (1u << 1)
-#define RIRBCTL_RUN     (1u << 1)
+#define CORBCTL_RUN   (1u << 1)
 #define RIRBCTL_RINTCTL (1u << 0)
-#define RINGSIZE_256    0x02u
+#define RIRBCTL_DMAEN (1u << 1)
+#define RIRBSTS_CLEAR 0x05u  /* response interrupt + overrun */
+#define RP_RESET      (1u << 15)
 
-/* Stream descriptor registers (offset from sd_base) */
-#define HDAC_SDBASE     0x80u
-#define HDAC_SD_SZ      0x20u
-#define SD_CTL          0x00u
-#define SD_STS          0x03u
-#define SD_CBL          0x08u
-#define SD_LVI          0x0Cu
-#define SD_FMT          0x12u
-#define SD_BDLPL        0x18u
-#define SD_BDLPU        0x1Cu
+/* Stream descriptor registers (offsets from the descriptor base) */
+#define SD_CTL        0x00   /* byte 0: control, byte 2: stream tag << 4 */
+#define SD_TAG        0x02
+#define SD_STS        0x03   /* 8, write-1-to-clear */
+#define SD_LPIB       0x04   /* 32 */
+#define SD_CBL        0x08   /* 32 */
+#define SD_LVI        0x0C   /* 16 */
+#define SD_FMT        0x12   /* 16 */
+#define SD_BDPL       0x18
+#define SD_BDPU       0x1C
 
-#define SDC_SRST        (1u << 0)
-#define SDC_RUN         (1u << 1)
-#define SDC_IOCE        (1u << 2)
-#define SDC_DIR         (1u << 19)
-#define SDC_STRM_SHIFT  20
+#define SDCTL_SRST    (1u << 0)
+#define SDCTL_RUN     (1u << 1)
+#define SDCTL_IOCE    (1u << 2)
+#define SDCTL_FEIE    (1u << 3)
+#define SDCTL_DEIE    (1u << 4)
 
-/* 48 kHz, stereo, 16-bit PCM format word */
-#define HDA_FMT_48K_S16_2CH  ((0u<<14)|(0u<<11)|(0u<<8)|(1u<<4)|1u)
+#define SDSTS_BCIS    (1u << 2)
+#define SDSTS_FIFOE   (1u << 3)
+#define SDSTS_DESE    (1u << 4)
+#define SDSTS_IRQ     (SDSTS_BCIS | SDSTS_FIFOE | SDSTS_DESE)
+
+#define BD_IOC        1u
+
+/* 48 kHz base, x1 mult, /1 div, 16-bit, 2 channels */
+#define HDA_FMT_48K_S16_STEREO 0x0011u
+#define HDA_STREAM_TAG         1u
 
 /* ------------------------------------------------------------------ */
-/* BDL                                                                  */
+/* Codec verbs                                                         */
 /* ------------------------------------------------------------------ */
+#define V12(v, p)  ((((uint32_t)(v)) << 8) | ((uint32_t)(p) & 0xFFu))
+#define V4(v, p)   ((((uint32_t)(v)) << 16) | ((uint32_t)(p) & 0xFFFFu))
 
+#define VERB_GET_PARAM      0xF00
+#define VERB_GET_CONN_LIST  0xF02
+#define VERB_SET_CONN_SEL   0x701
+#define VERB_SET_POWER      0x705
+#define VERB_SET_STREAM_ID  0x706
+#define VERB_SET_PIN_CTL    0x707
+#define VERB_SET_EAPD       0x70C
+#define VERB_GET_PIN_CFG    0xF1C
+#define VERB_SET_FORMAT     0x2     /* 4-bit verb, 16-bit payload */
+#define VERB_SET_AMP        0x3     /* 4-bit verb, 16-bit payload */
+
+#define PAR_VENDOR      0x00
+#define PAR_SUBNODES    0x04
+#define PAR_FG_TYPE     0x05
+#define PAR_WIDGET_CAPS 0x09
+#define PAR_PCM_RATES   0x0A
+#define PAR_PIN_CAPS    0x0C
+#define PAR_AMP_IN_CAPS 0x0D
+#define PAR_CONN_LEN    0x0E
+#define PAR_AMP_OUT_CAPS 0x12
+
+#define WID_OUTPUT  0
+#define WID_MIXER   2
+#define WID_SELECT  3
+#define WID_PIN     4
+
+#define HDA_MAX_CONN 32
+#define HDA_MAX_PATH 8
+#define HDA_MAX_PINS 8
+#define HDA_MAX_DACS 8
+
+/* ------------------------------------------------------------------ */
+/* Ring geometry                                                       */
+/* ------------------------------------------------------------------ */
 #define HDA_BDL_ENTRIES  32u
-#define HDA_SEG_BYTES    4096u
-#define HDA_BUF_BYTES    (HDA_BDL_ENTRIES * HDA_SEG_BYTES)
+#define HDA_SEG_BYTES    2048u
+#define HDA_RING_BYTES   (HDA_BDL_ENTRIES * HDA_SEG_BYTES)
+#define HDA_RESYNC_AHEAD 2u
+
+#define HDA_RIRB_OFF     1024u   /* CORB: 256*4 bytes, RIRB follows */
+#define HDA_CMD_BYTES    (1024u + 2048u)
 
 typedef struct __attribute__((packed)) {
     uint64_t addr;
-    uint32_t length;
-    uint32_t ioc;
-} hda_bdl_entry_t;
+    uint32_t length;    /* bytes */
+    uint32_t flags;     /* bit0 = IOC */
+} hda_bd_t;
 
-/* ------------------------------------------------------------------ */
-/* Verb macros                                                          */
-/* ------------------------------------------------------------------ */
-
-/* 12-bit verb + 8-bit param */
-#define HDA_VERB(cad,nid,verb,param) \
-    (((uint32_t)(cad)<<28)|((uint32_t)(nid)<<20)|((uint32_t)(verb)<<8)|((uint32_t)(param)&0xFFu))
-
-/* 4-bit verb + 16-bit payload (SET_FORMAT=0xA, SET_AMP=0x3) */
-#define HDA_VERB4(cad,nid,v4,pay16) \
-    (((uint32_t)(cad)<<28)|((uint32_t)(nid)<<20)|(((uint32_t)(v4)&0xFu)<<16)|((uint32_t)(pay16)&0xFFFFu))
-
-#define V_GET_PARAM  0xF00u
-#define V_SET_POWER  0x705u
-#define V_SET_STREAM 0x706u
-#define V_SET_PIN    0x707u
-#define V_SET_EAPD   0x70Cu
-#define V4_SET_FMT   0xAu
-#define V4_SET_AMP   0x3u
-#define P_NODE_COUNT 0x04u
-#define P_FUNC_TYPE  0x05u
-#define P_WIDGET_CAP 0x09u
-#define P_PIN_CAPS   0x0Cu
-#define WT_AUDIO_OUT 0x0u
-#define WT_PIN       0x4u
-
-/* ------------------------------------------------------------------ */
-/* Driver state                                                         */
-/* ------------------------------------------------------------------ */
+typedef struct {
+    uint8_t nid;
+    uint8_t conn;       /* index into this widget's connection list */
+} hda_hop_t;
 
 typedef struct {
     const sqrm_kernel_api_t *api;
-    uint8_t  *base;
-    uint8_t   irq_line;
+    volatile uint8_t *mmio;
+    uint8_t  irq;
+    uint8_t  iss, oss;
+    int      ok64;
+    uint32_t sd;                    /* output stream descriptor offset */
 
-    sqrm_dma_buffer_t corb_dma;   /* FIX: was dma_buffer_t (kernel-only type) */
-    uint32_t         *corb;
-    uint16_t          corb_wp;
+    /* codec */
+    uint8_t  cad;
+    uint8_t  afg;
+    int      wstart, wcount;
+    uint32_t wcap[256];
+    uint8_t  dac;
+    uint32_t cmd_err;
 
-    sqrm_dma_buffer_t rirb_dma;   /* FIX: was dma_buffer_t */
-    uint64_t         *rirb;
-    uint16_t          rirb_rp;
+    /* command rings */
+    dma_buffer_t cmd_dma;
+    volatile uint32_t *corb;
+    volatile uint32_t *rirb;
+    uint16_t corb_n, rirb_n;
+    uint16_t corb_wp, rirb_rp;
 
-    uint32_t          sd_base;
-    sqrm_dma_buffer_t bdl_dma;    /* FIX: was dma_buffer_t */
-    hda_bdl_entry_t  *bdl;
-    sqrm_dma_buffer_t buf_dma;    /* FIX: was dma_buffer_t */
-    uint8_t          *buf;
+    /* stream */
+    dma_buffer_t bdl_dma;
+    dma_buffer_t pcm_dma;
+    hda_bd_t *bdl;
+    uint8_t *pcm;
 
-    uint32_t next_fill;
-    uint32_t queued;
-    int      running;
-
-    uint8_t codec_addr;
-    uint8_t afg_nid;
-    uint8_t out_nid;
-    uint8_t pin_nid;
+    volatile uint8_t seg_full[HDA_BDL_ENTRIES];
+    volatile uint32_t queued;
+    volatile uint32_t lock;
+    volatile int running;
+    uint8_t done_idx;
+    uint8_t fill_idx;
+    uint32_t fill_off;
 } hda_state_t;
 
-static hda_state_t  g;
-static hda_state_t *g_state_for_handler = NULL;
-static uint8_t      g_irq_line_for_handler = 0;
+static hda_state_t g;
 
 /* ------------------------------------------------------------------ */
-/* MMIO accessors                                                       */
+/* Helpers                                                             */
 /* ------------------------------------------------------------------ */
-
-static inline uint8_t  hr8 (hda_state_t *h,uint32_t o){return *((volatile uint8_t *)(h->base+o));}
-static inline uint16_t hr16(hda_state_t *h,uint32_t o){return *((volatile uint16_t*)(h->base+o));}
-static inline uint32_t hr32(hda_state_t *h,uint32_t o){return *((volatile uint32_t*)(h->base+o));}
-static inline void hw8 (hda_state_t *h,uint32_t o,uint8_t  v){*((volatile uint8_t *)(h->base+o))=v;}
-static inline void hw16(hda_state_t *h,uint32_t o,uint16_t v){*((volatile uint16_t*)(h->base+o))=v;}
-static inline void hw32(hda_state_t *h,uint32_t o,uint32_t v){*((volatile uint32_t*)(h->base+o))=v;}
-
-static inline uint32_t sd32 (hda_state_t *h,uint32_t r)          {return hr32(h,h->sd_base+r);}
-static inline void     sdw32(hda_state_t *h,uint32_t r,uint32_t v){hw32(h,h->sd_base+r,v);}
-static inline void     sdw16(hda_state_t *h,uint32_t r,uint16_t v){hw16(h,h->sd_base+r,v);}
-
-static inline void hda_sleep(hda_state_t *h, uint64_t ms) {
-    if (h->api->sleep_ms) h->api->sleep_ms(ms);
+static void hda_log(const char *s) {
+    g.api->com_write_string(COM1_PORT, s);
 }
 
-/* ------------------------------------------------------------------ */
-/* CORB / RIRB                                                          */
-/* ------------------------------------------------------------------ */
-
-static int hda_corb_put(hda_state_t *h, uint32_t verb) {
-    uint16_t wp = (uint16_t)((h->corb_wp + 1u) % 256u);
-    h->corb[wp] = verb;
-    h->corb_wp  = wp;
-    hw16(h, HDAC_CORBWP, wp);
-    return 0;
-}
-
-static void hda_log_hex(hda_state_t *h, const char *prefix, uint32_t val) {
-    char buf[80];   /* was 32 — way too small for long prefixes */
-    const char *hex = "0123456789abcdef";
-    int i = 0;
-    const char *p = prefix;
-    while (*p && i < 68) buf[i++] = *p++;   /* leave room for 0x+8hex+\n+\0 */
-    buf[i++] = '0'; buf[i++] = 'x';
-    for (int s = 28; s >= 0; s -= 4)
-        buf[i++] = hex[(val >> s) & 0xFu];
-    buf[i++] = '\n'; buf[i] = '\0';
-    h->api->com_write_string(COM1_PORT, buf);
-}
-
-static void hda_log_nid(hda_state_t *h, uint8_t nid, uint8_t wt,
-                        uint32_t wcap, uint32_t pc) {
-    /* Logs: [hda]   NID XX wtype=Y wcap=ZZZZZZZZ pin_caps=WWWWWWWW */
+static void hda_log_hex(const char *label, uint32_t v) {
     char buf[64];
-    const char *hex = "0123456789abcdef";
-    int i = 0;
-    const char *s = "[hda]   NID ";
-    while (*s) buf[i++] = *s++;
-    buf[i++] = hex[(nid >> 4) & 0xF];
-    buf[i++] = hex[nid & 0xF];
-    s = " wtype=";
-    while (*s) buf[i++] = *s++;
-    buf[i++] = hex[wt & 0xF];
-    s = " wcap=";
-    while (*s) buf[i++] = *s++;
-    for (int sh = 28; sh >= 0; sh -= 4) buf[i++] = hex[(wcap >> sh) & 0xF];
-    if (wt == WT_PIN) {
-        s = " pin_caps=";
-        while (*s) buf[i++] = *s++;
-        for (int sh = 28; sh >= 0; sh -= 4) buf[i++] = hex[(pc >> sh) & 0xF];
-    }
-    buf[i++] = '\n'; buf[i] = '\0';
-    h->api->com_write_string(COM1_PORT, buf);
+    size_t n = 0;
+    while (label[n] && n < 40) { buf[n] = label[n]; n++; }
+    buf[n++] = '0'; buf[n++] = 'x';
+    for (int i = 7; i >= 0; i--) buf[n++] = "0123456789abcdef"[(v >> (i * 4)) & 0xF];
+    buf[n++] = '\n';
+    buf[n] = 0;
+    hda_log(buf);
 }
 
-static int hda_rirb_get(hda_state_t *h, uint32_t *resp) {
-    /* Phase 1: tight spin ~200 µs worth of iterations (no sleep) */
-    for (int i = 0; i < 2000; i++) {
-        uint16_t hw_wp = hr16(h, HDAC_RIRBWP) & 0xFFu;
-        if (hw_wp != h->rirb_rp) {
-            h->rirb_rp = (uint16_t)((h->rirb_rp + 1u) % 256u);
-            if (resp) *resp = (uint32_t)(h->rirb[h->rirb_rp] & 0xFFFFFFFFu);
-            return 0;
-        }
-    }
-    /* Phase 2: yield-then-check, but cap at 50 ms total */
-    for (int i = 0; i < 50; i++) {
-        hda_sleep(h, 1);
-        uint16_t hw_wp = hr16(h, HDAC_RIRBWP) & 0xFFu;
-        if (hw_wp != h->rirb_rp) {
-            h->rirb_rp = (uint16_t)((h->rirb_rp + 1u) % 256u);
-            if (resp) *resp = (uint32_t)(h->rirb[h->rirb_rp] & 0xFFFFFFFFu);
-            return 0;
-        }
-    }
-    return -1; /* timeout in ~50 ms instead of ~3000 ms */
-}
-static int hda_verb(hda_state_t *h, uint8_t cad, uint8_t nid,
-                    uint32_t v12, uint8_t param, uint32_t *resp) {
-    if (hda_corb_put(h, HDA_VERB(cad,nid,v12,param)) < 0) return -1;
-    return hda_rirb_get(h, resp);
-}
-static int hda_verb4(hda_state_t *h, uint8_t cad, uint8_t nid,
-                     uint32_t v4, uint16_t pay, uint32_t *resp) {
-    if (hda_corb_put(h, HDA_VERB4(cad,nid,v4,pay)) < 0) return -1;
-    return hda_rirb_get(h, resp);
+static void hda_zero(void *dst, size_t n) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    for (size_t i = 0; i < n; i++) d[i] = 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Controller reset                                                     */
-/* ------------------------------------------------------------------ */
+static void hda_copy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+}
 
-static int hda_reset_ctrl(hda_state_t *h) {
-    hw32(h, HDAC_GCTL, 0);          hda_sleep(h, 10);
-    hw32(h, HDAC_GCTL, GCTL_CRST);
-    for (int i = 0; i < 200; i++) {
-        if (hr32(h, HDAC_GCTL) & GCTL_CRST) break;
-        hda_sleep(h, 1);
+static inline uint8_t  rd8 (uint32_t o) { return *(volatile uint8_t  *)(g.mmio + o); }
+static inline uint16_t rd16(uint32_t o) { return *(volatile uint16_t *)(g.mmio + o); }
+static inline uint32_t rd32(uint32_t o) { return *(volatile uint32_t *)(g.mmio + o); }
+static inline void wr8 (uint32_t o, uint8_t  v) { *(volatile uint8_t  *)(g.mmio + o) = v; }
+static inline void wr16(uint32_t o, uint16_t v) { *(volatile uint16_t *)(g.mmio + o) = v; }
+static inline void wr32(uint32_t o, uint32_t v) { *(volatile uint32_t *)(g.mmio + o) = v; }
+
+/* Spin until (reg & mask) == want. width is 1, 2 or 4 bytes. */
+static int hda_wait(uint32_t off, int width, uint32_t mask, uint32_t want) {
+    for (int i = 0; i < 200000; i++) {
+        uint32_t v = (width == 1) ? rd8(off) : (width == 2) ? rd16(off) : rd32(off);
+        if ((v & mask) == want) return 1;
     }
-    if (!(hr32(h, HDAC_GCTL) & GCTL_CRST)) return -1;
-    hda_sleep(h, 5);
-    hw32(h, HDAC_GCTL, GCTL_CRST | GCTL_UNSOL);
     return 0;
 }
 
-static void hda_init_corb(hda_state_t *h) {
-    hw8(h, HDAC_CORBCTL, 0);        hda_sleep(h, 2);
-    hw32(h, HDAC_CORBLBASE, (uint32_t)(h->corb_dma.phys & 0xFFFFFFFFu));
-    hw32(h, HDAC_CORBUBASE, (uint32_t)(h->corb_dma.phys >> 32));
-    hw8(h, HDAC_CORBSIZE, RINGSIZE_256);
-    h->corb_wp = 0;
-    hw16(h, HDAC_CORBWP, 0);
-    hw16(h, HDAC_CORBRP, 0x8000u);
-    for (int i = 0; i < 100; i++) { if (hr16(h, HDAC_CORBRP) & 0x8000u) break; hda_sleep(h,1); }
-    hw16(h, HDAC_CORBRP, 0);
-    hw8(h, HDAC_CORBCTL, CORBCTL_RUN);
+static uint8_t *hda_seg(uint32_t idx) {
+    return g.pcm + (size_t)idx * HDA_SEG_BYTES;
 }
 
-static void hda_init_rirb(hda_state_t *h) {
-    hw8(h, HDAC_RIRBCTL, 0);        hda_sleep(h, 2);
-    hw32(h, HDAC_RIRBLBASE, (uint32_t)(h->rirb_dma.phys & 0xFFFFFFFFu));
-    hw32(h, HDAC_RIRBUBASE, (uint32_t)(h->rirb_dma.phys >> 32));
-    hw8(h, HDAC_RIRBSIZE, RINGSIZE_256);
-    hw16(h, HDAC_RINTCNT, 1);
-    hw16(h, HDAC_RIRBWP, 0x8000u);
-    h->rirb_rp = 0;
-    hw8(h, HDAC_RIRBCTL, RIRBCTL_RUN | RIRBCTL_RINTCTL);
+static void hda_lock(void) {
+    while (__sync_lock_test_and_set(&g.lock, 1)) { }
+}
+
+static void hda_unlock(void) {
+    __sync_lock_release(&g.lock);
+}
+
+static int hda_phys_ok(uint64_t phys, size_t n) {
+    return g.ok64 || (phys + n <= 0x100000000ull);
+}
+
+static void hda_state_reset(void) {
+    const sqrm_kernel_api_t *api = g.api;
+    hda_zero(&g, sizeof(g));
+    g.api = api;
 }
 
 /* ------------------------------------------------------------------ */
-/* Codec probe                                                          */
+/* CORB / RIRB                                                         */
 /* ------------------------------------------------------------------ */
+static uint16_t hda_pick_ring_size(uint32_t size_reg) {
+    uint8_t cap = (uint8_t)((rd8(size_reg) >> 4) & 0xF);
+    if (cap & 4) { wr8(size_reg, 2); return 256; }
+    if (cap & 2) { wr8(size_reg, 1); return 16; }
+    wr8(size_reg, 0);
+    return 2;
+}
 
-static int hda_find_codec(hda_state_t *h) {
-    uint16_t st = hr16(h, HDAC_STATESTS);
-    for (int i = 0; i < 15; i++)
-        if (st & (1u << i)) { h->codec_addr = (uint8_t)i; return 0; }
+static int hda_cmd_rings_init(void) {
+    const sqrm_kernel_api_t *api = g.api;
+
+    wr8(R_CORBCTL, 0);
+    wr8(R_RIRBCTL, 0);
+    hda_wait(R_CORBCTL, 1, CORBCTL_RUN, 0);
+
+    g.corb_n = hda_pick_ring_size(R_CORBSIZE);
+    g.rirb_n = hda_pick_ring_size(R_RIRBSIZE);
+
+    if (api->dma_alloc(&g.cmd_dma, HDA_CMD_BYTES, 128) != 0) return -1;
+    if (!hda_phys_ok(g.cmd_dma.phys, HDA_CMD_BYTES)) {
+        hda_log("[hda] command rings above 4 GiB on a 32-bit controller\n");
+        api->dma_free(&g.cmd_dma);
+        return -1;
+    }
+    hda_zero(g.cmd_dma.virt, HDA_CMD_BYTES);
+    g.corb = (volatile uint32_t *)g.cmd_dma.virt;
+    g.rirb = (volatile uint32_t *)((uint8_t *)g.cmd_dma.virt + HDA_RIRB_OFF);
+
+    uint64_t corb_phys = g.cmd_dma.phys;
+    uint64_t rirb_phys = g.cmd_dma.phys + HDA_RIRB_OFF;
+    wr32(R_CORBLBASE, (uint32_t)corb_phys);
+    wr32(R_CORBUBASE, (uint32_t)(corb_phys >> 32));
+    wr32(R_RIRBLBASE, (uint32_t)rirb_phys);
+    wr32(R_RIRBUBASE, (uint32_t)(rirb_phys >> 32));
+
+    /* CORB read pointer reset handshake (best effort: some emulators do not
+     * reflect the bit, so timeouts here are not fatal). */
+    wr16(R_CORBRP, RP_RESET);
+    hda_wait(R_CORBRP, 2, RP_RESET, RP_RESET);
+    wr16(R_CORBRP, 0);
+    hda_wait(R_CORBRP, 2, RP_RESET, 0);
+    wr16(R_CORBWP, 0);
+    g.corb_wp = 0;
+
+    wr16(R_RIRBWP, RP_RESET);
+    g.rirb_rp = 0;
+    wr16(R_RINTCNT, 1);
+    wr8(R_RIRBSTS, RIRBSTS_CLEAR);
+
+    /* Responses are polled. RINTCTL must still be set so the controller
+     * raises RIRBSTS: QEMU stops fetching verbs after RINTCNT responses
+     * until that status bit is acked. No CPU interrupt results, because
+     * INTCTL.CIE stays clear. */
+    wr8(R_RIRBCTL, RIRBCTL_DMAEN | RIRBCTL_RINTCTL);
+    wr8(R_CORBCTL, CORBCTL_RUN);
+    return 0;
+}
+
+/* Sends one verb to the current codec and returns its response (0 on timeout). */
+static uint32_t hda_cmd(uint8_t nid, uint32_t verb20) {
+    const sqrm_kernel_api_t *api = g.api;
+    uint32_t cmd = ((uint32_t)g.cad << 28) | ((uint32_t)nid << 20) | (verb20 & 0xFFFFFu);
+
+    g.corb_wp = (uint16_t)((g.corb_wp + 1u) % g.corb_n);
+    g.corb[g.corb_wp] = cmd;
+    __sync_synchronize();
+    wr16(R_CORBWP, g.corb_wp);
+
+    for (int i = 0; i < 300; i++) {
+        while ((uint16_t)(rd16(R_RIRBWP) & 0xFFu) != g.rirb_rp) {
+            g.rirb_rp = (uint16_t)((g.rirb_rp + 1u) % g.rirb_n);
+            __sync_synchronize();
+            uint32_t resp = g.rirb[g.rirb_rp * 2u];
+            uint32_t ex   = g.rirb[g.rirb_rp * 2u + 1u];
+            wr8(R_RIRBSTS, RIRBSTS_CLEAR);
+            if (ex & (1u << 4)) continue;   /* unsolicited response, skip */
+            return resp;
+        }
+        if (i > 50) api->sleep_ms(1);
+    }
+    g.rirb_rp = (uint16_t)(rd16(R_RIRBWP) & 0xFFu);   /* resync after a lost reply */
+    wr8(R_RIRBSTS, RIRBSTS_CLEAR);
+    g.cmd_err++;
+    hda_log_hex("[hda] verb timeout, cmd=", cmd);
+    return 0;
+}
+
+static uint32_t hda_param(uint8_t nid, uint32_t id) {
+    return hda_cmd(nid, V12(VERB_GET_PARAM, id));
+}
+
+/* ------------------------------------------------------------------ */
+/* Widget graph                                                        */
+/* ------------------------------------------------------------------ */
+static int hda_in_afg(uint32_t nid) {
+    return nid < 256 && (int)nid >= g.wstart && (int)nid < g.wstart + g.wcount;
+}
+
+static int hda_wtype(uint32_t nid) {
+    return (int)((g.wcap[nid] >> 20) & 0xF);
+}
+
+/* Reads a widget's connection list, expanding ranges. Indices into the
+ * returned array are the values used for connection select / input amp. */
+static int hda_conns(uint8_t nid, uint16_t *out, int max) {
+    uint32_t lenp = hda_param(nid, PAR_CONN_LEN);
+    int n = (int)(lenp & 0x7F);
+    int longf = (int)((lenp >> 7) & 1);
+    int per = longf ? 2 : 4;
+    int cnt = 0;
+    uint16_t prev = 0;
+
+    for (int i = 0; i < n; i += per) {
+        uint32_t r = hda_cmd(nid, V12(VERB_GET_CONN_LIST, i));
+        for (int j = 0; j < per && i + j < n; j++) {
+            uint16_t e = longf ? (uint16_t)((r >> (16 * j)) & 0xFFFF)
+                               : (uint16_t)((r >> (8 * j)) & 0xFF);
+            int range = longf ? (e & 0x8000) : (e & 0x80);
+            uint16_t id = longf ? (uint16_t)(e & 0x7FFF) : (uint16_t)(e & 0x7F);
+            if (range && cnt > 0) {
+                for (uint16_t k = (uint16_t)(prev + 1); k <= id && cnt < max; k++)
+                    out[cnt++] = k;
+            } else if (cnt < max) {
+                out[cnt++] = id;
+            }
+            prev = id;
+        }
+    }
+    return cnt;
+}
+
+/* Depth-limited search from an output pin down to a DAC. Fills path[0..n]
+ * (pin first, DAC last) and returns the path length, or -1. */
+static int hda_find(uint8_t nid, int target, int depth, hda_hop_t *path, int n) {
+    uint32_t caps = g.wcap[nid];
+    int type = hda_wtype(nid);
+
+    path[n].nid = nid;
+    path[n].conn = 0;
+
+    if (type == WID_OUTPUT) {
+        if (caps & (1u << 9)) return -1;                   /* digital converter */
+        if (target >= 0 && nid != (uint8_t)target) return -1;
+        return n + 1;
+    }
+    if (depth <= 0 || n + 1 >= HDA_MAX_PATH) return -1;
+    if (type != WID_MIXER && type != WID_SELECT && type != WID_PIN) return -1;
+    if (!(caps & (1u << 8))) return -1;                    /* no connection list */
+
+    uint16_t c[HDA_MAX_CONN];
+    int cnt = hda_conns(nid, c, HDA_MAX_CONN);
+    for (int i = 0; i < cnt; i++) {
+        if (!hda_in_afg(c[i])) continue;
+        if (hda_wtype(c[i]) == WID_PIN) continue;
+        path[n].conn = (uint8_t)i;
+        int r = hda_find((uint8_t)c[i], target, depth - 1, path, n + 1);
+        if (r > 0) return r;
+    }
     return -1;
 }
 
-static int hda_probe_widgets(hda_state_t *h) {
-    uint32_t resp = 0;
-    hda_verb(h, h->codec_addr, 0, V_GET_PARAM, P_NODE_COUNT, &resp);
-    uint8_t rs = (uint8_t)((resp >> 16) & 0xFFu);
-    uint8_t rc = (uint8_t)(resp & 0xFFu);
+/* 0 dB step from the amp caps (widget's own if it overrides, else the AFG's). */
+static uint32_t hda_amp_gain(uint8_t nid, int out) {
+    uint32_t id = out ? PAR_AMP_OUT_CAPS : PAR_AMP_IN_CAPS;
+    uint32_t ac = (g.wcap[nid] & (1u << 3)) ? hda_param(nid, id) : hda_param(g.afg, id);
+    return ac & 0x7Fu;
+}
 
-    h->api->com_write_string(COM1_PORT, "[hda] probe: root start=");
-    hda_log_hex(h, "", (uint32_t)rs);   /* will print 0x.. on its own line — acceptable for debug */
-    /* simpler: just log the combined resp */
-    hda_log_hex(h, "[hda] root NODE_COUNT resp=", resp);
+static void hda_amp_out_on(uint8_t nid) {
+    hda_cmd(nid, V4(VERB_SET_AMP, 0xB000u | hda_amp_gain(nid, 1)));
+}
 
-    for (uint8_t n = rs; n < rs + rc; n++) {
-        hda_verb(h, h->codec_addr, n, V_GET_PARAM, P_FUNC_TYPE, &resp);
-        hda_log_hex(h, "[hda]  func_type resp=", resp);
-        if ((resp & 0xFFu) == 0x01u) { h->afg_nid = n; break; }
-    }
-    if (!h->afg_nid) {
-        h->api->com_write_string(COM1_PORT, "[hda] no AFG found\n");
-        return -1;
-    }
-    hda_log_hex(h, "[hda] AFG NID=", (uint32_t)h->afg_nid);
+static void hda_amp_in_on(uint8_t nid, uint32_t idx) {
+    hda_cmd(nid, V4(VERB_SET_AMP, 0x7000u | ((idx & 0xFu) << 8) | hda_amp_gain(nid, 0)));
+}
 
-    hda_verb(h, h->codec_addr, h->afg_nid, V_SET_POWER, 0x00, NULL);
-    hda_sleep(h, 5);
+static void hda_apply_path(const hda_hop_t *p, int len, int pin_dev) {
+    for (int i = 0; i < len; i++) {
+        uint8_t nid = p[i].nid;
+        uint32_t caps = g.wcap[nid];
+        int type = hda_wtype(nid);
 
-    hda_verb(h, h->codec_addr, h->afg_nid, V_GET_PARAM, P_NODE_COUNT, &resp);
-    hda_log_hex(h, "[hda] widget NODE_COUNT resp=", resp);
-    uint8_t ws = (uint8_t)((resp >> 16) & 0xFFu);
-    uint8_t wc = (uint8_t)(resp & 0xFFu);
+        if (caps & (1u << 10)) hda_cmd(nid, V12(VERB_SET_POWER, 0));   /* D0 */
+        if (caps & (1u << 2))  hda_amp_out_on(nid);
 
-    uint8_t first_pin_nid = 0;
+        if (i < len - 1) {
+            if (type != WID_PIN && (caps & (1u << 1))) hda_amp_in_on(nid, p[i].conn);
+            if (type == WID_SELECT || type == WID_PIN)
+                hda_cmd(nid, V12(VERB_SET_CONN_SEL, p[i].conn));
+        }
 
-    for (uint8_t n = ws; n < ws + wc; n++) {
-        uint32_t wcap = 0, pc = 0;
-        hda_verb(h, h->codec_addr, n, V_GET_PARAM, P_WIDGET_CAP, &wcap);
-        uint8_t wt = (uint8_t)((wcap >> 20) & 0xFu);
-        if (wt == WT_PIN)
-            hda_verb(h, h->codec_addr, n, V_GET_PARAM, P_PIN_CAPS, &pc);
-        hda_log_nid(h, n, wt, wcap, pc);
-
-        if (wt == WT_AUDIO_OUT && !h->out_nid)  h->out_nid = n;
-        if (wt == WT_PIN) {
-            if (!first_pin_nid) first_pin_nid = n;
-            if (!h->pin_nid && (pc & ((1u<<4)|(1u<<5)))) h->pin_nid = n;
+        if (type == WID_PIN) {
+            uint32_t ctl = 0x40u;                  /* OUT_EN */
+            if (pin_dev == 2) ctl |= 0x80u;        /* HP_EN for headphone jacks */
+            hda_cmd(nid, V12(VERB_SET_PIN_CTL, ctl));
+            if (hda_param(nid, PAR_PIN_CAPS) & (1u << 16))
+                hda_cmd(nid, V12(VERB_SET_EAPD, 0x02));
         }
     }
-
-    if (!h->pin_nid && first_pin_nid) {
-        h->api->com_write_string(COM1_PORT, "[hda] fallback pin\n");
-        h->pin_nid = first_pin_nid;
-    }
-
-    hda_log_hex(h, "[hda] out_nid=", (uint32_t)h->out_nid);
-    hda_log_hex(h, "[hda] pin_nid=", (uint32_t)h->pin_nid);
-
-    return (h->out_nid && h->pin_nid) ? 0 : -2;
-}
-
-static void hda_configure_widgets(hda_state_t *h, uint8_t stream_tag) {
-    hda_verb(h, h->codec_addr, h->out_nid, V_SET_POWER, 0x00, NULL);
-    hda_verb(h, h->codec_addr, h->pin_nid, V_SET_POWER, 0x00, NULL);
-    hda_sleep(h, 5);
-    hda_verb4(h, h->codec_addr, h->out_nid, V4_SET_FMT, HDA_FMT_48K_S16_2CH, NULL);
-    hda_verb(h, h->codec_addr, h->out_nid, V_SET_STREAM,
-             (uint8_t)((stream_tag << 4) | 0u), NULL);
-    hda_verb4(h, h->codec_addr, h->out_nid, V4_SET_AMP, 0xB07Fu, NULL);
-    hda_verb(h, h->codec_addr, h->pin_nid, V_SET_PIN, 0xC0u, NULL);
-    hda_verb(h, h->codec_addr, h->pin_nid, V_SET_EAPD, 0x02u, NULL);
-    hda_verb4(h, h->codec_addr, h->pin_nid, V4_SET_AMP, 0xB07Fu, NULL);
 }
 
 /* ------------------------------------------------------------------ */
-/* Output stream                                                        */
+/* Codec bring-up                                                      */
 /* ------------------------------------------------------------------ */
+static int hda_codec_setup(void) {
+    const sqrm_kernel_api_t *api = g.api;
 
-static int hda_setup_stream(hda_state_t *h) {
-    uint16_t gcap = hr16(h, HDAC_GCAP);
-    uint8_t  iss  = (uint8_t)((gcap >> 8) & 0xFu);
-    h->sd_base    = HDAC_SDBASE + (uint32_t)iss * HDAC_SD_SZ;
+    if (hda_param(0, PAR_VENDOR) == 0) return -1;
 
-    sdw32(h, SD_CTL, SDC_SRST);
-    for (int i=0;i<100;i++){if (sd32(h,SD_CTL)&SDC_SRST) break; hda_sleep(h,1);}
-    sdw32(h, SD_CTL, 0);
-    for (int i=0;i<100;i++){if (!(sd32(h,SD_CTL)&SDC_SRST)) break; hda_sleep(h,1);}
+    /* Find the audio function group. */
+    uint32_t r = hda_param(0, PAR_SUBNODES);
+    int fg_start = (int)((r >> 16) & 0xFF), fg_n = (int)(r & 0xFF);
+    int afg = -1;
+    for (int i = 0; i < fg_n; i++) {
+        if ((hda_param((uint8_t)(fg_start + i), PAR_FG_TYPE) & 0xFF) == 1) {
+            afg = fg_start + i;
+            break;
+        }
+    }
+    if (afg < 0) { hda_log("[hda] no audio function group\n"); return -1; }
+    g.afg = (uint8_t)afg;
 
-    for (uint32_t i = 0; i < HDA_BDL_ENTRIES; i++) {
-        h->bdl[i].addr   = h->buf_dma.phys + (uint64_t)i * HDA_SEG_BYTES;
-        h->bdl[i].length = HDA_SEG_BYTES;
-        h->bdl[i].ioc    = 1u;
+    hda_cmd(g.afg, V12(VERB_SET_POWER, 0));
+    api->sleep_ms(10);
+
+    r = hda_param(g.afg, PAR_SUBNODES);
+    g.wstart = (int)((r >> 16) & 0xFF);
+    g.wcount = (int)(r & 0xFF);
+    if (g.wstart + g.wcount > 256) g.wcount = 256 - g.wstart;
+    if (g.wcount <= 0) return -1;
+
+    for (int i = 0; i < g.wcount; i++) {
+        uint8_t nid = (uint8_t)(g.wstart + i);
+        g.wcap[nid] = hda_param(nid, PAR_WIDGET_CAPS);
+        if (g.wcap[nid] & (1u << 10)) hda_cmd(nid, V12(VERB_SET_POWER, 0));
     }
 
-    sdw16(h, SD_FMT,  HDA_FMT_48K_S16_2CH);
-    sdw32(h, SD_CBL,  HDA_BUF_BYTES);
-    sdw16(h, SD_LVI,  (uint16_t)(HDA_BDL_ENTRIES - 1u));
-    sdw32(h, SD_BDLPL,(uint32_t)(h->bdl_dma.phys & 0xFFFFFFFFu));
-    sdw32(h, SD_BDLPU,(uint32_t)(h->bdl_dma.phys >> 32));
+    /* Collect usable output pins (line out / speaker / headphone). */
+    uint8_t pins[HDA_MAX_PINS];
+    uint8_t pin_dev[HDA_MAX_PINS];
+    int npins = 0;
+    uint8_t dacs[HDA_MAX_DACS];
+    int ndacs = 0;
 
-    uint32_t ctl = (1u << SDC_STRM_SHIFT) | SDC_DIR | SDC_IOCE;
-    sdw32(h, SD_CTL, ctl);
-    sdw32(h, SD_CTL, ctl | SDC_RUN);
+    for (int i = 0; i < g.wcount; i++) {
+        uint8_t nid = (uint8_t)(g.wstart + i);
+        int type = hda_wtype(nid);
 
-    h->next_fill = 0;
-    h->queued    = 0;
-    h->running   = 1;
+        if (type == WID_OUTPUT && !(g.wcap[nid] & (1u << 9)) && ndacs < HDA_MAX_DACS)
+            dacs[ndacs++] = nid;
 
-    com_printf(COM1_PORT, "[hda] stream started: sd_base=0x%x ISS=%u LVI=%u FMT=0x%04x\n",
-               (unsigned)h->sd_base, (unsigned)iss,
-               (unsigned)(HDA_BDL_ENTRIES-1u), (unsigned)HDA_FMT_48K_S16_2CH);
+        if (type == WID_PIN && npins < HDA_MAX_PINS) {
+            if (!(hda_param(nid, PAR_PIN_CAPS) & (1u << 4))) continue;   /* not output capable */
+            uint32_t cfg = hda_cmd(nid, V12(VERB_GET_PIN_CFG, 0));
+            if (((cfg >> 30) & 3u) == 1u) continue;                      /* no physical connection */
+            int dev = (int)((cfg >> 20) & 0xF);
+            if (dev > 2) continue;                                       /* 0=line out 1=speaker 2=HP */
+            pins[npins] = nid;
+            pin_dev[npins] = (uint8_t)dev;
+            npins++;
+        }
+    }
+    if (npins == 0 || ndacs == 0) {
+        hda_log("[hda] no usable output pins/DACs\n");
+        return -1;
+    }
+
+    /* Pick the DAC that can serve the most pins, so speaker + headphone
+     * jacks share one stream when the codec allows it. */
+    hda_hop_t path[HDA_MAX_PATH];
+    int best = -1, best_cnt = 0;
+    for (int d = 0; d < ndacs; d++) {
+        int cnt = 0;
+        for (int p = 0; p < npins; p++)
+            if (hda_find(pins[p], dacs[d], 6, path, 0) > 0) cnt++;
+        if (cnt > best_cnt) { best_cnt = cnt; best = d; }
+    }
+    if (best < 0) { hda_log("[hda] no pin->DAC path\n"); return -1; }
+    g.dac = dacs[best];
+
+    for (int p = 0; p < npins; p++) {
+        int len = hda_find(pins[p], g.dac, 6, path, 0);
+        if (len > 0) hda_apply_path(path, len, pin_dev[p]);
+    }
+
+    /* Check the DAC can do 48 kHz / 16-bit; warn only, hardware often lies. */
+    uint32_t rates = (g.wcap[g.dac] & (1u << 4)) ? hda_param(g.dac, PAR_PCM_RATES)
+                                                 : hda_param(g.afg, PAR_PCM_RATES);
+    if (!(rates & (1u << 6)) || !(rates & (1u << 17)))
+        hda_log_hex("[hda] DAC may not support 48k/S16, caps=", rates);
+
+    /* Bind the converter to our stream tag and format. */
+    hda_cmd(g.dac, V12(VERB_SET_STREAM_ID, (HDA_STREAM_TAG << 4) | 0u));
+    hda_cmd(g.dac, V4(VERB_SET_FORMAT, HDA_FMT_48K_S16_STEREO));
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* IRQ handler                                                          */
-/* ------------------------------------------------------------------ */
-
-static void hda_irq_handler(void) {
-    if (!g_state_for_handler) return;
-    hda_state_t *h = g_state_for_handler;
-    uint8_t sts = *((volatile uint8_t *)(h->base + h->sd_base + SD_STS));
-    *((volatile uint8_t *)(h->base + h->sd_base + SD_STS)) = sts;
-    if ((sts & 0x04u) && h->queued > 0) h->queued--;
-    if (h->api->pic_send_eoi) h->api->pic_send_eoi(g_irq_line_for_handler);
+static int hda_codec_probe(void) {
+    uint16_t sts = rd16(R_STATESTS);
+    for (uint8_t cad = 0; cad < 15; cad++) {
+        if (!(sts & (1u << cad))) continue;
+        g.cad = cad;
+        if (hda_codec_setup() == 0) return 0;
+    }
+    return -1;
 }
 
 /* ------------------------------------------------------------------ */
-/* PCM ops                                                              */
+/* Controller bring-up                                                 */
 /* ------------------------------------------------------------------ */
+static int hda_ctrl_reset(void) {
+    const sqrm_kernel_api_t *api = g.api;
 
-static int hda_pcm_open(void *ctx) { (void)ctx; return 0; }
+    wr32(R_GCTL, rd32(R_GCTL) & ~GCTL_CRST);
+    if (!hda_wait(R_GCTL, 4, GCTL_CRST, 0)) return -1;
+    api->sleep_ms(2);
 
+    wr32(R_GCTL, rd32(R_GCTL) | GCTL_CRST);
+    if (!hda_wait(R_GCTL, 4, GCTL_CRST, GCTL_CRST)) return -1;
+
+    /* Codecs need >= 521 us after CRST to announce themselves. */
+    for (int i = 0; i < 50; i++) {
+        api->sleep_ms(2);
+        if (rd16(R_STATESTS) & 0x7FFF) return 0;
+    }
+    return -1;
+}
+
+static int hda_bring_up(pci_device_t *dev) {
+    const sqrm_kernel_api_t *api = g.api;
+
+    api->pci_enable_memory_space(dev);
+    api->pci_enable_bus_mastering(dev);
+
+    if (dev->bar_type[0] == PCI_BAR_IO) {
+        hda_log("[hda] BAR0 is not a memory BAR\n");
+        return -1;
+    }
+    uint64_t phys = (uint64_t)(dev->bar[0] & ~0xFu);
+    if ((dev->bar[0] & 0x6u) == 0x4u) phys |= (uint64_t)dev->bar[1] << 32;   /* 64-bit BAR */
+    if (!phys) return -1;
+
+    g.irq = dev->interrupt_line;
+    if (g.irq == 0 || g.irq == 0xFF) {
+        hda_log("[hda] no IRQ routed to the controller\n");
+        return -1;
+    }
+
+    g.mmio = (volatile uint8_t *)api->ioremap(phys, 0x4000);
+    if (!g.mmio) { hda_log("[hda] ioremap failed\n"); return -1; }
+
+    uint16_t gcap = rd16(R_GCAP);
+    g.iss = (uint8_t)((gcap >> 8) & 0xF);
+    g.oss = (uint8_t)((gcap >> 12) & 0xF);
+    g.ok64 = gcap & 1;
+    if (g.oss == 0) { hda_log("[hda] controller has no output streams\n"); return -1; }
+    g.sd = 0x80u + 0x20u * g.iss;          /* first output stream descriptor */
+
+    if (hda_ctrl_reset() != 0) { hda_log("[hda] controller reset / no codec\n"); return -1; }
+    if (hda_cmd_rings_init() != 0) return -1;
+
+    if (hda_codec_probe() != 0) {
+        hda_log("[hda] codec setup failed\n");
+        api->dma_free(&g.cmd_dma);
+        return -1;
+    }
+    return 0;
+}
+
+static int hda_pci_probe(void) {
+    const sqrm_kernel_api_t *api = g.api;
+    int found = 0;
+
+    for (int i = 0; i < api->pci_get_device_count(); i++) {
+        pci_device_t *d = api->pci_get_device(i);
+        if (!d || d->class_code != 0x04 || d->subclass != 0x03) continue;
+        found = 1;
+        hda_state_reset();
+        if (hda_bring_up(d) == 0) return 0;
+    }
+    if (!found) hda_log("[hda] no HD audio controller found\n");
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Output stream                                                       */
+/* ------------------------------------------------------------------ */
+static uint8_t hda_cur_seg(void) {
+    uint32_t lpib = rd32(g.sd + SD_LPIB);
+    return (uint8_t)((lpib / HDA_SEG_BYTES) & (HDA_BDL_ENTRIES - 1u));
+}
+
+static void hda_stream_reset(void) {
+    wr8(g.sd + SD_CTL, 0);
+    hda_wait(g.sd + SD_CTL, 1, SDCTL_RUN, 0);
+    wr8(g.sd + SD_CTL, SDCTL_SRST);
+    hda_wait(g.sd + SD_CTL, 1, SDCTL_SRST, SDCTL_SRST);
+    wr8(g.sd + SD_CTL, 0);
+    hda_wait(g.sd + SD_CTL, 1, SDCTL_SRST, 0);
+    wr8(g.sd + SD_STS, SDSTS_IRQ);
+}
+
+/* Caller holds the lock and the stream is running. */
+static void hda_reap(void) {
+    uint8_t cur = hda_cur_seg();
+
+    while (g.done_idx != cur) {
+        /* The hardware has played past a segment the writer only part-filled
+         * (underrun or end of stream). It is never committed, so it would not
+         * be zeroed and would replay every ring turn. Retire it now. */
+        if (g.done_idx == g.fill_idx && g.fill_off > 0 && !g.seg_full[g.done_idx]) {
+            hda_zero(hda_seg(g.done_idx), HDA_SEG_BYTES);
+            g.fill_off = 0;
+        }
+        if (g.seg_full[g.done_idx]) {
+            hda_zero(hda_seg(g.done_idx), HDA_SEG_BYTES);
+            g.seg_full[g.done_idx] = 0;
+            g.queued--;
+        }
+        g.done_idx = (uint8_t)((g.done_idx + 1u) & (HDA_BDL_ENTRIES - 1u));
+    }
+}
+
+static void hda_reap_locked(void) {
+    hda_lock();
+    if (g.running) hda_reap();
+    hda_unlock();
+}
+
+static int hda_irq_shared(void) {
+    uint32_t is = rd32(R_INTSTS);
+    if (!(is & (1u << g.iss))) return -1;          /* not our stream */
+
+    /* Ack unconditionally: the line is level-triggered, so skipping the ack
+     * while the writer holds the lock would re-enter this handler forever. */
+    uint8_t sts = rd8(g.sd + SD_STS);
+    wr8(g.sd + SD_STS, (uint8_t)(sts & SDSTS_IRQ));
+
+    if (__sync_lock_test_and_set(&g.lock, 1)) return 0;
+    if (g.running) hda_reap();
+    hda_unlock();
+    return 0;
+}
+
+static void hda_irq_handler(void) {
+    (void)hda_irq_shared();
+}
+
+/* Called with segment 0 committed and the ring otherwise silent. */
+static void hda_stream_start(void) {
+    g.done_idx = 0;
+    hda_stream_reset();
+
+    wr8(g.sd + SD_TAG, (uint8_t)(HDA_STREAM_TAG << 4));
+    wr32(g.sd + SD_BDPL, (uint32_t)g.bdl_dma.phys);
+    wr32(g.sd + SD_BDPU, (uint32_t)(g.bdl_dma.phys >> 32));
+    wr32(g.sd + SD_CBL, HDA_RING_BYTES);
+    wr16(g.sd + SD_LVI, (uint16_t)(HDA_BDL_ENTRIES - 1u));
+    wr16(g.sd + SD_FMT, HDA_FMT_48K_S16_STEREO);
+    __sync_synchronize();
+
+    g.running = 1;
+    wr8(g.sd + SD_CTL, SDCTL_RUN | SDCTL_IOCE | SDCTL_FEIE | SDCTL_DEIE);
+    (void)rd8(g.sd + SD_CTL);
+}
+
+static void hda_stream_stop(void) {
+    hda_stream_reset();
+    g.running = 0;
+    g.done_idx = 0;
+    g.fill_idx = 0;
+    g.fill_off = 0;
+    g.queued = 0;
+    for (uint32_t i = 0; i < HDA_BDL_ENTRIES; i++) g.seg_full[i] = 0;
+    hda_zero(g.pcm, HDA_RING_BYTES);
+}
+
+/* Caller holds the lock. */
+static void hda_commit_segment_locked(void) {
+    g.queued++;
+    g.seg_full[g.fill_idx] = 1;
+    g.fill_idx = (uint8_t)((g.fill_idx + 1u) & (HDA_BDL_ENTRIES - 1u));
+    g.fill_off = 0;
+
+    if (!g.running) hda_stream_start();
+}
+
+/* ------------------------------------------------------------------ */
+/* PCM ops                                                             */
+/* ------------------------------------------------------------------ */
 static int hda_pcm_set_config(void *ctx, const audio_pcm_config_t *cfg) {
     (void)ctx;
     if (!cfg) return -1;
-    if (cfg->sample_rate != 48000 || cfg->channels != 2 ||
+    if (cfg->sample_rate != 48000u || cfg->channels != 2 ||
         cfg->format != AUDIO_FMT_S16_LE) return -2;
     return 0;
 }
 
-static long hda_pcm_write(void *ctx, const void *buf, size_t bytes) {
-    hda_state_t *h = (hda_state_t *)ctx;
-    if (!h || !buf || !bytes) return 0;
-
-    static int logged_once = 0;
-    if (!logged_once) {
-        logged_once = 1;
-        h->api->com_write_string(COM1_PORT, "[hda] first write() received\n");
-    }
-
+static ssize_t hda_pcm_write(void *ctx, const void *buf, size_t bytes) {
+    (void)ctx;
     const uint8_t *src = (const uint8_t *)buf;
-    size_t written = 0;
+    size_t taken = 0;
 
-    while (written < bytes) {
-        if (h->queued >= (HDA_BDL_ENTRIES - 1u)) break;
+    /* The whole copy runs under the lock: the IRQ handler's reap also touches
+     * fill_off, seg_full and queued. It only try-locks, so it just skips. */
+    hda_lock();
+    if (g.running) hda_reap();
 
-        size_t chunk = HDA_SEG_BYTES;
-        if (chunk > (bytes - written)) chunk = bytes - written;
+    while (taken < bytes) {
+        if (g.seg_full[g.fill_idx]) break;
 
-        uint8_t *dst = h->buf + (size_t)h->next_fill * HDA_SEG_BYTES;
-        memcpy_local(dst, src + written, chunk);
-        if (chunk < HDA_SEG_BYTES)
-            memset_local(dst + chunk, 0, HDA_SEG_BYTES - chunk);
+        /* Underrun: every committed segment has been played, so the hardware
+         * is at or past the segment being filled. Restart just ahead of it
+         * instead of waiting a full ring turn, carrying over any bytes already
+         * in the part-filled segment (otherwise they play late, or twice). */
+        if (g.running && g.queued == 0) {
+            uint8_t target = (uint8_t)((hda_cur_seg() + HDA_RESYNC_AHEAD) & (HDA_BDL_ENTRIES - 1u));
+            if (target != g.fill_idx) {
+                if (g.fill_off > 0) {
+                    hda_copy(hda_seg(target), hda_seg(g.fill_idx), g.fill_off);
+                    hda_zero(hda_seg(g.fill_idx), HDA_SEG_BYTES);
+                }
+                g.fill_idx = target;
+            }
+        }
 
-        h->next_fill = (h->next_fill + 1u) % HDA_BDL_ENTRIES;
-        h->queued++;
-        written += chunk;
+        size_t chunk = HDA_SEG_BYTES - g.fill_off;
+        if (chunk > bytes - taken) chunk = bytes - taken;
 
-        uint16_t new_lvi = (uint16_t)((h->next_fill == 0u)
-                           ? HDA_BDL_ENTRIES - 1u : h->next_fill - 1u);
-        sdw16(h, SD_LVI, new_lvi);
+        hda_copy(hda_seg(g.fill_idx) + g.fill_off, src + taken, chunk);
+        g.fill_off += (uint32_t)chunk;
+        taken += chunk;
+
+        if (g.fill_off == HDA_SEG_BYTES) hda_commit_segment_locked();
     }
-    return (long)written;
+    hda_unlock();
+    return (ssize_t)taken;
 }
 
-static int hda_pcm_drain(void *ctx) {
-    hda_state_t *h = (hda_state_t *)ctx;
-    if (!h) return -1;
-    uint64_t ms = (uint64_t)HDA_BUF_BYTES * 1000ULL / (48000ULL * 2ULL * 2ULL);
-    if (h->api->sleep_ms) h->api->sleep_ms(ms);
+static int hda_pcm_close(void *ctx) {
+    (void)ctx;
+    const sqrm_kernel_api_t *api = g.api;
+
+    /* The tail of a partial segment is already silent. */
+    hda_lock();
+    if (g.fill_off > 0) hda_commit_segment_locked();
+    int running = g.running;
+    hda_unlock();
+    if (!running) return 0;
+
+    uint64_t deadline = api->get_system_ticks() + api->ms_to_ticks(1500);
+    while (g.queued > 0 && api->get_system_ticks() < deadline) {
+        hda_reap_locked();
+        api->sleep_ms(1);
+    }
+    api->sleep_ms(10);
+
+    hda_lock();
+    hda_stream_stop();
+    hda_unlock();
     return 0;
 }
-
-static int hda_pcm_close(void *ctx) { (void)ctx; return 0; }
 
 static int hda_pcm_get_info(void *ctx, audio_device_info_t *out) {
     (void)ctx;
     if (!out) return -1;
-    memset_local(out, 0, sizeof(*out));
-    const char *nm = "hda0";
-    for (size_t i = 0; i < sizeof(out->name)-1u && nm[i]; i++) out->name[i] = nm[i];
-    out->preferred.sample_rate = 48000;
-    out->preferred.channels    = 2;
-    out->preferred.format      = AUDIO_FMT_S16_LE;
+    hda_zero(out, sizeof(*out));
+    const char *nm = "HD Audio";
+    for (size_t i = 0; nm[i] && i + 1 < sizeof(out->name); i++) out->name[i] = nm[i];
+    out->preferred.sample_rate = 48000u;
+    out->preferred.channels = 2;
+    out->preferred.format = AUDIO_FMT_S16_LE;
+    out->rate_min = 48000u;
+    out->rate_max = 48000u;
+    out->max_channels = 2;
     return 0;
 }
 
-/* FIX: removed bogus (ssize_t(*)(void*,const void*,size_t)) cast —
- * ssize_t is a POSIX type unavailable in freestanding builds, and
- * hda_pcm_write already returns long which matches audio_pcm_ops_t.write. */
 static const audio_pcm_ops_t g_ops = {
-    .open       = hda_pcm_open,
     .set_config = hda_pcm_set_config,
-    .write      = hda_pcm_write,
-    .drain      = hda_pcm_drain,
-    .close      = hda_pcm_close,
-    .get_info   = hda_pcm_get_info,
+    .write = hda_pcm_write,
+    .close = hda_pcm_close,
+    .get_info = hda_pcm_get_info,
 };
 
 /* ------------------------------------------------------------------ */
-/* Module entry point                                                   */
+/* Stream DMA + init                                                   */
 /* ------------------------------------------------------------------ */
+static int hda_dma_init(void) {
+    const sqrm_kernel_api_t *api = g.api;
+
+    if (api->dma_alloc(&g.pcm_dma, HDA_RING_BYTES, 128) != 0) return -1;
+    if (api->dma_alloc(&g.bdl_dma, HDA_BDL_ENTRIES * sizeof(hda_bd_t), 128) != 0) {
+        api->dma_free(&g.pcm_dma);
+        return -1;
+    }
+    if (!hda_phys_ok(g.pcm_dma.phys, HDA_RING_BYTES) ||
+        !hda_phys_ok(g.bdl_dma.phys, HDA_BDL_ENTRIES * sizeof(hda_bd_t))) {
+        hda_log("[hda] DMA buffers above 4 GiB on a 32-bit controller\n");
+        api->dma_free(&g.bdl_dma);
+        api->dma_free(&g.pcm_dma);
+        return -1;
+    }
+
+    g.pcm = (uint8_t *)g.pcm_dma.virt;
+    g.bdl = (hda_bd_t *)g.bdl_dma.virt;
+    hda_zero(g.pcm, HDA_RING_BYTES);
+
+    for (uint32_t i = 0; i < HDA_BDL_ENTRIES; i++) {
+        g.bdl[i].addr = g.pcm_dma.phys + (uint64_t)i * HDA_SEG_BYTES;
+        g.bdl[i].length = HDA_SEG_BYTES;
+        g.bdl[i].flags = BD_IOC;
+    }
+    return 0;
+}
 
 int sqrm_module_init(const sqrm_kernel_api_t *api) {
-    if (!api) return -1;
+    if (!api || !api->audio_register_pcm || !api->dma_alloc || !api->ioremap ||
+        !api->pci_get_device_count || !api->pci_get_device ||
+        !api->pci_enable_memory_space || !api->pci_enable_bus_mastering ||
+        !api->irq_install_handler || !api->sleep_ms) return -1;
+    g.api = api;
 
-#define LOG(s) do { if (api->com_write_string) api->com_write_string(COM1_PORT, s); } while(0)
+    if (hda_pci_probe() != 0) return -2;
+    if (hda_dma_init() != 0) return -4;
 
-    LOG("[hda] init\n");
+    /* Stream quiet, stream interrupts still masked before the handler goes in. */
+    hda_stream_reset();
 
-    if (!api->audio_register_pcm || !api->dma_alloc ||
-        !api->ioremap || !api->outl || !api->inl) {
-        LOG("[hda] missing required kernel APIs\n");
-        return -2;
+    int irq_ok = -1;
+    if (api->register_shared_irq)
+        irq_ok = api->register_shared_irq(g.irq, hda_irq_shared, 0x3u /* level, active low */);
+    if (irq_ok != 0 && api->irq_install_handler_flags)
+        irq_ok = api->irq_install_handler_flags(g.irq, hda_irq_handler, 0x3u);
+    if (irq_ok != 0)
+        irq_ok = api->irq_install_handler(g.irq, hda_irq_handler);
+    if (irq_ok != 0) {
+        hda_log("[hda] could not claim IRQ (continuing; write path still reaps)\n");
     }
 
-    /* PCI scan — raw CF8/CFC, same as AC97 */
-    uint8_t bus = 0, dev = 0, fn = 0;
-    if (hda_find_pci(api, &bus, &dev, &fn) != 0) {
-        LOG("[hda] no HDA controller found (class 0x04 subclass 0x03)\n");
-        return -3;
+    wr8(g.sd + SD_STS, SDSTS_IRQ);
+    wr32(R_INTCTL, INTCTL_GIE | (1u << g.iss));
+
+    if (api->audio_register_pcm("hda", &g_ops, &g) != 0) {
+        hda_log("[hda] audio_register_pcm failed\n");
+        return -5;
     }
-    LOG("[hda] found HDA PCI device (class 0x0403)\n");
-
-    /* Enable memory space + bus mastering */
-    uint16_t cmd = pci_read16(api, bus, dev, fn, 0x04);
-    cmd |= 0x0002u | 0x0004u;
-    pci_write32(api, bus, dev, fn, 0x04, (uint32_t)cmd);
-
-    uint8_t  irq_line = pci_read8 (api, bus, dev, fn, 0x3C);
-    uint32_t bar0_lo  = pci_read32(api, bus, dev, fn, 0x10);
-    uint32_t bar0_hi  = pci_read32(api, bus, dev, fn, 0x14);
-    uint64_t bar0     = ((uint64_t)bar0_hi << 32) | (bar0_lo & ~0xFu);
-
-    if (!bar0) {
-        LOG("[hda] BAR0 not assigned\n");
-        return -4;
-    }
-
-    memset_local(&g, 0, sizeof(g));
-    g.api      = api;
-    g.irq_line = irq_line;
-
-    g.base = (uint8_t *)api->ioremap(bar0, 0x4000u);
-    if (!g.base) { LOG("[hda] ioremap failed\n"); return -5; }
-
-    if (api->dma_alloc(&g.corb_dma, 256u*4u,  128u) != 0) { LOG("[hda] CORB alloc\n");    return -6; }
-    if (api->dma_alloc(&g.rirb_dma, 256u*8u,  128u) != 0) { LOG("[hda] RIRB alloc\n");    return -7; }
-    if (api->dma_alloc(&g.bdl_dma,  HDA_BDL_ENTRIES*sizeof(hda_bdl_entry_t), 128u) != 0)
-                                                           { LOG("[hda] BDL alloc\n");     return -8; }
-    if (api->dma_alloc(&g.buf_dma,  HDA_BUF_BYTES, 128u) != 0)
-                                                           { LOG("[hda] buf alloc\n");     return -9; }
-
-    g.corb = (uint32_t *)g.corb_dma.virt;
-    g.rirb = (uint64_t *)g.rirb_dma.virt;
-    g.bdl  = (hda_bdl_entry_t *)g.bdl_dma.virt;
-    g.buf  = (uint8_t *)g.buf_dma.virt;
-
-    memset_local(g.corb, 0, 256u*4u);
-    memset_local(g.rirb, 0, 256u*8u);
-    memset_local(g.bdl,  0, HDA_BDL_ENTRIES*sizeof(hda_bdl_entry_t));
-    memset_local(g.buf,  0, HDA_BUF_BYTES);
-
-    if (hda_reset_ctrl(&g) != 0)   { LOG("[hda] reset failed\n");          return -10; }
-    LOG("[hda] controller reset OK\n");
-
-    hda_init_corb(&g);
-    hda_init_rirb(&g);
-    LOG("[hda] CORB/RIRB ready\n");
-
-    if (hda_find_codec(&g) != 0)   { LOG("[hda] no codec\n");              return -11; }
-    LOG("[hda] codec found\n");
-
-    if (hda_probe_widgets(&g) != 0){ LOG("[hda] no DAC/pin found\n");       return -12; }
-    LOG("[hda] widgets probed OK\n");
-
-    hda_configure_widgets(&g, 1u);
-    LOG("[hda] codec configured\n");
-
-    if (hda_setup_stream(&g) != 0) { LOG("[hda] stream setup failed\n");   return -13; }
-    LOG("[hda] output stream running\n");
-
-    if (api->irq_install_handler && api->pic_send_eoi && irq_line < 16u) {
-        g_irq_line_for_handler = irq_line;
-        g_state_for_handler    = &g;
-        api->irq_install_handler((int)irq_line, hda_irq_handler);
-        LOG("[hda] IRQ handler installed\n");
-    } else {
-        LOG("[hda] no IRQ; polled mode\n");
-    }
-
-    int r = api->audio_register_pcm("hda0", &g_ops, &g);
-    if (r != 0) { LOG("[hda] audio_register_pcm failed\n"); return -14; }
-
-    LOG("[hda] registered /dev/audio/hda0\n");
+    hda_log("[hda] ready\n");
     return 0;
-
-#undef LOG
 }

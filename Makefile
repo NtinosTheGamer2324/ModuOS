@@ -169,22 +169,27 @@ build-$(ARCH): $(kernel_object_files) $(drivers_object_files) $(fs_object_files)
 .PHONY: iso-$(ARCH)-uefi
 iso-$(ARCH)-uefi: build-$(ARCH)
 	@echo Building UEFI ISO
-	mkdir -p dist/$(ARCH)/iso_grub_uefi/boot/grub/i386-pc
+	rm -rf dist/$(ARCH)/iso_grub_uefi
+	mkdir -p dist/$(ARCH)/iso_grub_uefi/EFI/BOOT
+	mkdir -p dist/$(ARCH)/iso_grub_uefi/boot/grub
 	grub-mkimage \
-		--format=i386-pc-eltorito \
-		--output=dist/$(ARCH)/iso_grub_uefi/boot/grub/i386-pc/eltorito.img \
+		--format=x86_64-efi \
+		--output=dist/$(ARCH)/iso_grub_uefi/EFI/BOOT/BOOTX64.EFI \
 		--prefix=/ModuOS/System64/boot/grub \
-		biosdisk iso9660 normal search search_fs_file configfile \
+		iso9660 normal search search_fs_file configfile \
 		part_msdos part_gpt ext2 fat multiboot2 gfxterm gfxmenu \
-		all_video font png jpeg video_bochs video_cirrus
-	cp /usr/lib/grub/i386-pc/boot.img   dist/$(ARCH)/iso_grub_uefi/boot/grub/i386-pc/
-	cp -r /usr/lib/grub/i386-pc/*.mod   dist/$(ARCH)/iso_grub_uefi/boot/grub/i386-pc/ 2>/dev/null || true
-	cp -r /usr/lib/grub/i386-pc/*.lst   dist/$(ARCH)/iso_grub_uefi/boot/grub/i386-pc/ 2>/dev/null || true
+		all_video font png jpeg efi_gop efi_uga
+	dd if=/dev/zero of=dist/$(ARCH)/iso_grub_uefi/boot/grub/efi.img \
+		bs=1M count=8 status=none
+	mformat -i dist/$(ARCH)/iso_grub_uefi/boot/grub/efi.img -v MODUOS ::
+	mmd -i dist/$(ARCH)/iso_grub_uefi/boot/grub/efi.img ::/EFI
+	mmd -i dist/$(ARCH)/iso_grub_uefi/boot/grub/efi.img ::/EFI/BOOT
+	mcopy -i dist/$(ARCH)/iso_grub_uefi/boot/grub/efi.img \
+		dist/$(ARCH)/iso_grub_uefi/EFI/BOOT/BOOTX64.EFI \
+		::/EFI/BOOT/BOOTX64.EFI
 	xorriso -as mkisofs \
-		-b boot/grub/i386-pc/eltorito.img \
-		-no-emul-boot -boot-load-size 4 -boot-info-table \
-		--grub2-boot-info \
-		--grub2-mbr /usr/lib/grub/i386-pc/boot_hybrid.img \
+		-e boot/grub/efi.img \
+		-no-emul-boot \
 		-r -J \
 		-o dist/$(ARCH)/kernel_uefi.iso \
 		-graft-points \

@@ -2,9 +2,7 @@
 #include <stdint.h>
 #include "moduos/kernel/percpu.h"
 
-#define SMP_MAX_CPUS 256
-
-/* CPU states for AP bring-up (for future APIC integration) */
+/* CPU states for AP bring-up */
 typedef enum {
     CPU_STATE_OFFLINE = 0,      /* Not yet online */
     CPU_STATE_INIT,             /* Initialization in progress */
@@ -20,8 +18,14 @@ typedef enum {
 void smp_init_bsp_early(void);
 
 /*
- * Returns the number of CPUs discovered (online count).
- * For now, returns 1 (BSP only) until APIC AP bring-up is implemented.
+ * Bring every enabled AP listed in the MADT online. APs enter an idle loop
+ * and schedule work from their own per-CPU runqueues once they are online.
+ * Must be called after the APIC, paging, GDT and per-CPU BSP setup are done.
+ */
+void smp_init_aps(void);
+
+/*
+ * Returns the number of online CPUs (BSP plus successfully started APs).
  */
 uint32_t smp_cpu_count(void);
 
@@ -52,4 +56,27 @@ cpu_state_t smp_get_cpu_state(uint32_t cpu_id);
  * Set CPU state. Used by AP bring-up code once APIC is initialized.
  */
 void smp_set_cpu_state(uint32_t cpu_id, cpu_state_t state);
+
+/*
+ * Request a reschedule on another CPU. The target acknowledges by clearing
+ * its per-CPU resched flag; it does not take over scheduling yet.
+ */
+void smp_reschedule_ipi(uint32_t cpu_id);
+
+/* Interrupt handler for APIC_VECTOR_IPI_RESCHEDULE. Called from isr.asm. */
+void smp_resched_dispatch(void);
+
+/*
+ * Scheduler hooks used by AP bring-up.
+ *
+ * scheduler_ap_idle_init(): create the per-AP idle context that schedule()
+ * switches back to when the AP's runqueue drains.  Called by the AP itself
+ * during bring-up.
+ *
+ * scheduler_mark_resched(): flag the CPU's current process as needing a
+ * reschedule.  Called from the reschedule IPI handler.
+ */
+struct process *scheduler_ap_idle_init(uint32_t cpu_id, void *kernel_stack,
+                                       uint64_t stack_size, uint64_t cr3);
+void scheduler_mark_resched(void);
 

@@ -25,6 +25,26 @@
  * Userland accumulates MVC3_CMD_ENQUEUEs in a malloc'd buffer, then
  * write()s the whole buffer in one call followed by MVC3_CMD_FLUSH.
  *
+ * Render targets (ABI v2)
+ * ───────────────────────
+ * Draw ops (FILL_RECT, BLIT, BLIT_BUF) always render into the session's
+ * *current render target*.  A new session targets the screen.  The target
+ * is switched in-band with MVC3_OP_SET_TARGET so that it stays ordered with
+ * the draw ops queued before/after it, on both the ring and copy-batch paths.
+ *
+ *   MVC3_CMD_ALLOC_SURFACE  — allocate a kernel-owned ARGB8888 surface with
+ *                             known geometry (usable as a target and as a
+ *                             BLIT_BUF source).  Map it with MAP_BUF.
+ *   MVC3_OP_SET_TARGET      — handle == MVC3_TARGET_SCREEN selects the
+ *                             screen; otherwise the user VA of a surface.
+ *                             An unknown handle makes the kernel drop draw
+ *                             ops until the next valid SET_TARGET, so a bad
+ *                             handle can never leak drawing onto the screen.
+ *
+ * FLUSH always presents the screen, regardless of the current target.
+ * Surfaces are software-rendered by the module; GPU 2D hooks are only used
+ * when the target is the screen.
+ *
  * Copyright © 2025-2026 New Technologies Software — GPL v2.0
  */
 
@@ -33,7 +53,7 @@
 /* ── Magic & version ─────────────────────────────────────────────────── */
 
 #define MVC3_MAGIC       0x4D564333u   /* 'M','V','C','3' */
-#define MVC3_ABI_VERSION 1u
+#define MVC3_ABI_VERSION 2u
 
 /* ── Command opcodes ─────────────────────────────────────────────────── */
 
@@ -50,6 +70,7 @@ typedef enum {
     /* Buffer management (bidirectional) */
     MVC3_CMD_ALLOC_BUF   = 0x0020u,   /* allocate an off-screen buffer    */
     MVC3_CMD_MAP_BUF     = 0x0021u,   /* map buffer into userspace        */
+    MVC3_CMD_ALLOC_SURFACE = 0x0022u, /* allocate a render-target surface */
 
     /* Cursor (write-only) */
     MVC3_CMD_CURSOR_SET  = 0x0030u,   /* upload cursor bitmap             */
@@ -62,7 +83,8 @@ typedef enum {
 typedef enum {
     MVC3_OP_FILL_RECT = 1u,   /* fill a solid rectangle               */
     MVC3_OP_BLIT      = 2u,   /* screen-to-screen blit                */
-    MVC3_OP_BLIT_BUF  = 3u,   /* off-screen-buffer → screen blit      */
+    MVC3_OP_BLIT_BUF  = 3u,   /* buffer → current-target blit         */
+    MVC3_OP_SET_TARGET = 4u,  /* select the render target (ABI v2)    */
 } mvc3_draw_op_t;
 
 /* ── Common packet header ────────────────────────────────────────────── */
@@ -151,6 +173,14 @@ typedef struct __attribute__((packed)) {
             uint32_t src_fmt;
         } blit_buf;
 
+        /* MVC3_OP_SET_TARGET
+         * handle is MVC3_TARGET_SCREEN or the 64-bit USER VA of a surface
+         * created with MVC3_CMD_ALLOC_SURFACE (same handle space as
+         * blit_buf.handle). */
+        struct {
+            uint64_t handle;
+        } set_target;
+
         uint8_t _raw[64];   /* pad union to 64 bytes (slot total = 72) */
     } u;
 } mvc3_ring_slot_t;
@@ -197,6 +227,28 @@ typedef struct __attribute__((packed)) {
     uint32_t   pitch;
     uint32_t   _pad;      /* keep total size 8-byte aligned             */
 } mvc3_alloc_buf_resp_t;
+
+/* ── ALLOC_SURFACE ───────────────────────────────────────────────────── */
+
+/* Render targets are always 32bpp, 0xAARRGGBB in memory (little-endian
+ * word), tightly packed: pitch == width * 4. */
+#define MVC3_SURFACE_FMT_ARGB8888 2u
+#define MVC3_TARGET_SCREEN        0ULL
+
+typedef struct __attribute__((packed)) {
+    mvc3_hdr_t hdr;
+    uint32_t   width;
+    uint32_t   height;
+    uint32_t   fmt;           /* MVC3_SURFACE_FMT_ARGB8888 only          */
+} mvc3_alloc_surface_req_t;
+
+typedef struct __attribute__((packed)) {
+    mvc3_hdr_t hdr;
+    uint64_t   handle;        /* 64-bit KVA; 0 = allocation failed.
+                                 Pass to MAP_BUF exactly like ALLOC_BUF.  */
+    uint32_t   pitch;         /* bytes per row                           */
+    uint32_t   size_bytes;    /* page-rounded allocation size            */
+} mvc3_alloc_surface_resp_t;
 
 /* ── MAP_BUF ─────────────────────────────────────────────────────────── */
 

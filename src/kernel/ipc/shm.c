@@ -11,6 +11,7 @@
 #include "moduos/kernel/errno.h"
 #include "moduos/fs/fd.h"   /* O_CREAT / O_EXCL / O_RDONLY / O_RDWR */
 #include "moduos/kernel/process/process.h"
+#include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/user_identity.h"
 
 typedef struct {
@@ -20,6 +21,8 @@ typedef struct {
     size_t    frame_count;
     uint64_t *frames;               /* kmalloc'd, frame_count entries */
     uint32_t  owner_euid;           /* creator; only it (or root) may unlink */
+    uint32_t  creator_pid;          /* thread-group id of the creating process;
+                                      * the name is unlinked when it exits */
     uint32_t  refcount;             /* metadata refs: 1 while named +
                                       * 1 per outstanding un-mmap'd handle */
 } shm_object_t;
@@ -28,6 +31,8 @@ typedef struct {
     int in_use;
     int object_index;
     int can_write;
+    uint32_t owner_pid;             /* handle is dropped if this process exits
+                                      * before mmap()ing it */
 } shm_handle_t;
 
 static shm_object_t g_shm_objects[SHM_MAX_OBJECTS];
@@ -61,12 +66,22 @@ static int shm_alloc_object_locked(void) {
     return -1;
 }
 
+/* Pid that owns shm state for the caller: the thread-group leader, matching
+ * what process teardown passes to shm_process_exit(). */
+static uint32_t shm_current_pid(void) {
+    process_t *cur = process_get_current();
+    if (!cur) return 0;
+    process_t *leader = process_group_leader(cur);
+    return (leader ? leader : cur)->pid;
+}
+
 static int shm_alloc_handle_locked(int object_index, int can_write) {
     for (int i = 0; i < SHM_MAX_HANDLES; i++) {
         if (!g_shm_handles[i].in_use) {
             g_shm_handles[i].in_use       = 1;
             g_shm_handles[i].object_index = object_index;
             g_shm_handles[i].can_write    = can_write;
+            g_shm_handles[i].owner_pid    = shm_current_pid();
             return i;
         }
     }
@@ -162,6 +177,7 @@ int shm_open(const char *name, int oflags, uint32_t mode, uint64_t size) {
          * to unlink and re-create their name. */
         process_t *cur = process_get_current();
         g_shm_objects[new_idx].owner_euid = cur ? cur->euid : 0;
+        g_shm_objects[new_idx].creator_pid = shm_current_pid();
     }
     g_shm_objects[new_idx].size        = page_sz_size;
     g_shm_objects[new_idx].frame_count = frame_count;
@@ -272,4 +288,66 @@ int shm_handle_take(int handle, uint64_t **out_frames, size_t *out_frame_count,
     }
 
     return 0;
+}
+
+/* Drop one metadata reference. If it was the last, retire the object under
+ * the lock and hand its frame list back so the caller can free it unlocked.
+ * Caller holds g_shm_lock. */
+static void shm_obj_unref_locked(int idx, uint64_t **frames, size_t *count) {
+    if (--g_shm_objects[idx].refcount != 0) return;
+    *frames = g_shm_objects[idx].frames;
+    *count  = g_shm_objects[idx].frame_count;
+    g_shm_objects[idx].in_use      = 0;
+    g_shm_objects[idx].frames      = NULL;
+    g_shm_objects[idx].frame_count = 0;
+    g_shm_objects[idx].name[0]     = 0;
+}
+
+/* Called from process teardown, every exit path (exit, signal, fault).
+ *
+ * A segment nobody can reach by name is useless once its creator is gone, and
+ * leaving the name registered makes the next start of a service that creates
+ * it with O_EXCL fail with EEXIST. So drop the dead process's unmapped
+ * handles and unlink what it created. Other processes' existing mappings are
+ * unaffected: pages are freed only when the last mapper is gone (phys.c
+ * refcounts), same as an explicit shm_unlink(). */
+void shm_process_exit(uint32_t pid) {
+    if (!g_shm_inited || pid == 0) return;
+
+    uint64_t *dead_frames[SHM_MAX_OBJECTS];
+    size_t    dead_counts[SHM_MAX_OBJECTS];
+    int       dead = 0;
+
+    spinlock_lock(&g_shm_lock);
+
+    for (int h = 0; h < SHM_MAX_HANDLES; h++) {
+        if (!g_shm_handles[h].in_use || g_shm_handles[h].owner_pid != pid) continue;
+
+        int idx = g_shm_handles[h].object_index;
+        g_shm_handles[h].in_use = 0;
+        if (idx < 0 || idx >= SHM_MAX_OBJECTS || !g_shm_objects[idx].in_use) continue;
+
+        uint64_t *f = NULL;
+        size_t    n = 0;
+        shm_obj_unref_locked(idx, &f, &n);
+        if (f) { dead_frames[dead] = f; dead_counts[dead] = n; dead++; }
+    }
+
+    for (int i = 0; i < SHM_MAX_OBJECTS; i++) {
+        if (!g_shm_objects[i].in_use || !g_shm_objects[i].name[0] ||
+            g_shm_objects[i].creator_pid != pid) continue;
+
+        g_shm_objects[i].name[0] = 0; /* the namespace's own reference */
+        uint64_t *f = NULL;
+        size_t    n = 0;
+        shm_obj_unref_locked(i, &f, &n);
+        if (f) { dead_frames[dead] = f; dead_counts[dead] = n; dead++; }
+    }
+
+    spinlock_unlock(&g_shm_lock);
+
+    for (int i = 0; i < dead; i++) {
+        for (size_t j = 0; j < dead_counts[i]; j++) phys_free_frame(dead_frames[i][j]);
+        kfree(dead_frames[i]);
+    }
 }

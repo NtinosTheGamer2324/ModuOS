@@ -2012,9 +2012,11 @@ int md_main(long argc, char **argv) {
                g_gateway_ip[0], g_gateway_ip[1], g_gateway_ip[2], g_gateway_ip[3]);
     }
 
-    // Create (or re-attach to) the client mailbox. SHM_O_CREAT without
-    // SHM_O_EXCL tolerates a segment left behind by a previous netd.
-    int shm_handle = shm_open(NETD_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT, 0644, sizeof(netd_shm_t));
+    // Create the mailbox exclusively so a second daemon cannot reset or
+    // consume the first daemon's client requests.
+    int shm_handle = shm_open(NETD_IPC_SHM_NAME,
+                              O_RDWR | SHM_O_CREAT | SHM_O_EXCL,
+                              0644, sizeof(netd_shm_t));
     if (shm_handle < 0) {
         printf("netd: shm_open(%s) failed (errno=%d)\n", NETD_IPC_SHM_NAME, -shm_handle);
         close(g_net_fd);
@@ -2029,9 +2031,8 @@ int md_main(long argc, char **argv) {
         return 1;
     }
 
-    // Only one netd instance owns the mailbox, so resetting it to idle on
-    // startup is safe.
-    memset(shm, 0, sizeof(*shm));
+    // O_EXCL gives this process sole ownership. Newly allocated SHM pages
+    // are already zeroed by the kernel; never reset an existing endpoint.
 
     printf("netd: mailbox '%s' ready, owns net0 exclusively.\n", NETD_IPC_SHM_NAME);
     printf("netd: mac=");
@@ -2050,9 +2051,20 @@ int md_main(long argc, char **argv) {
         tcp_tick_all();
         dhcp_tick();
 
-        if (netd_ipc_get_state(shm) == NETD_SLOT_REQUEST_PENDING) {
-            netd_process_request(&shm->req, &shm->resp);
-            netd_ipc_set_state(shm, NETD_SLOT_RESPONSE_READY);
+        if (netd_ipc_transition(shm, NETD_SLOT_REQUEST_PENDING,
+                                NETD_SLOT_PROCESSING)) {
+            netd_request_t req;
+            netd_response_t resp;
+            memcpy(&req, &shm->req, sizeof(req));
+            memset(&shm->req, 0, sizeof(shm->req));
+            memset(&resp, 0, sizeof(resp));
+            netd_process_request(&req, &resp);
+            memcpy(&shm->resp, &resp, sizeof(resp));
+            if (!netd_ipc_transition(shm, NETD_SLOT_PROCESSING,
+                                     NETD_SLOT_RESPONSE_READY)) {
+                memset(&shm->resp, 0, sizeof(shm->resp));
+                netd_ipc_transition(shm, NETD_SLOT_ABANDONED, NETD_SLOT_IDLE);
+            }
         }
 
         yield();

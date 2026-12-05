@@ -4,5 +4,6 @@
 #include <stdint.h>
 
 void amd64_syscall_init(void);
+void amd64_syscall_init_percpu(void);
 
 #endif

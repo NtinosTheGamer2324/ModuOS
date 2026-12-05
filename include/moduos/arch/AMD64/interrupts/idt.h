@@ -24,6 +24,7 @@ struct idt_ptr {
 extern struct idt_entry idt[IDT_ENTRIES];
 
 void idt_set_entry(int vector, void (*isr)(), uint8_t flags);
+void idt_set_ist(int vector, uint8_t ist);   /* ist = 1..7, 0 = none */
 void idt_load();
 
 #endif

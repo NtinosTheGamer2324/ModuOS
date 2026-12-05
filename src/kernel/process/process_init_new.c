@@ -33,8 +33,13 @@ static void process_idle_entry(void) {
     com_write_string(COM1_PORT, "[IDLE] Idle process running\n");
     for (;;) {
         /* sti must immediately precede hlt so a wakeup IRQ cannot be lost
-         * between enabling interrupts and halting. */
+         * between enabling interrupts and halting.  Work enqueued on this
+         * CPU - by a wakeup, fork or another CPU's IPI - only sets
+         * need_resched on the idle context; no IRQ return path schedules
+         * from ring 0, so the idle loop has to consume it. */
         __asm__ volatile("sti; hlt" ::: "memory");
+        if (should_reschedule())
+            schedule();
     }
 }
 

@@ -11,6 +11,8 @@
 #include "moduos/kernel/panic.h"
 #include "moduos/kernel/memory/phys.h"
 #include "moduos/kernel/memory/paging.h"
+#include "moduos/kernel/percpu.h"
+#include "moduos/arch/AMD64/cpu.h"
 
 // Debug: last syscall info (from syscall.c)
 extern volatile uint64_t g_last_syscall_num;
@@ -113,6 +115,46 @@ static void format_hex64(uint64_t value, char* buffer) {
         buffer[2 + i] = hex[(value >> ((15 - i) * 4)) & 0xF];
     }
     buffer[18] = '\0';
+}
+
+static void fault_append_text(char *buffer, size_t capacity, size_t *position,
+                              const char *text) {
+    while (*text && *position + 1 < capacity) {
+        buffer[(*position)++] = *text++;
+    }
+    buffer[*position] = '\0';
+}
+
+static void fault_append_hex(char *buffer, size_t capacity, size_t *position,
+                             uint64_t value) {
+    char value_text[19];
+    format_hex64(value, value_text);
+    fault_append_text(buffer, capacity, position, value_text);
+}
+
+static void fault_append_byte(char *buffer, size_t capacity, size_t *position,
+                              uint8_t value) {
+    const char hex[] = "0123456789ABCDEF";
+    char value_text[3] = {
+        hex[(value >> 4) & 0x0F],
+        hex[value & 0x0F],
+        '\0'
+    };
+    fault_append_text(buffer, capacity, position, value_text);
+}
+
+static void fault_append_u32(char *buffer, size_t capacity, size_t *position,
+                             uint32_t value) {
+    char digits[11];
+    size_t count = 0;
+    do {
+        digits[count++] = (char)('0' + (value % 10));
+        value /= 10;
+    } while (value && count < sizeof(digits));
+    while (count && *position + 1 < capacity) {
+        buffer[(*position)++] = digits[--count];
+    }
+    buffer[*position] = '\0';
 }
 
 // Helper: Log to COM port
@@ -243,6 +285,7 @@ void fault_init(void) {
     idt_set_entry(6, fault_stub_6, 0x8E);
     idt_set_entry(7, fault_stub_7, 0x8E);
     idt_set_entry(8, fault_stub_8, 0x8E);
+    idt_set_ist(8, 1);   /* #DF runs on its own stack (TSS IST1) */
     idt_set_entry(10, fault_stub_10, 0x8E);
     idt_set_entry(11, fault_stub_11, 0x8E);
     idt_set_entry(12, fault_stub_12, 0x8E);
@@ -796,6 +839,13 @@ after_heap_demand: ;
     }
 
     com_write_string(COM1_PORT, "\n[FAULT] ===== PAGE FAULT =====\n");
+    {
+        cpu_local_t *lc = cpu_local_get();
+        process_t *dp = process_get_current();
+        com_printf(COM1_PORT, "[FAULT] cpu=%u cs=0x%x pid=%u\n",
+                   lc ? (unsigned)lc->cpu_num : 0xFFFFu,
+                   (unsigned)frame->cs, dp ? (unsigned)dp->pid : 0u);
+    }
     com_write_string(COM1_PORT, "[FAULT] Faulting address (CR2): 0x");
     char fault_h[32];
     format_hex64(faulting_address, fault_h);
@@ -839,119 +889,190 @@ after_heap_demand: ;
    }
    com_write_string(COM1_PORT, "\n");
 
-   /* Page-table walk for CR2 (debug): helps identify which level is missing */
+   uint64_t cr3_value;
+   uint64_t pt_entries[4] = {0, 0, 0, 0};
+   uint8_t pt_levels = 0;
+   unsigned pt_indices[4] = {
+       (unsigned)((faulting_address >> 39) & 0x1FF),
+       (unsigned)((faulting_address >> 30) & 0x1FF),
+       (unsigned)((faulting_address >> 21) & 0x1FF),
+       (unsigned)((faulting_address >> 12) & 0x1FF)
+   };
+
+   /* Retain the walk so the same mapping diagnosis appears on the panic screen. */
    {
-       uint64_t cr3;
-       __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-       uint64_t pml4_phys = cr3 & 0xFFFFFFFFFFFFF000ULL;
+       __asm__ volatile("mov %%cr3, %0" : "=r"(cr3_value));
+       uint64_t pml4_phys = cr3_value & 0xFFFFFFFFFFFFF000ULL;
        uint64_t *pml4v = (uint64_t*)phys_to_virt_kernel(pml4_phys);
 
-       unsigned i4 = (faulting_address >> 39) & 0x1FF;
-       unsigned i3 = (faulting_address >> 30) & 0x1FF;
-       unsigned i2 = (faulting_address >> 21) & 0x1FF;
-       unsigned i1 = (faulting_address >> 12) & 0x1FF;
-
-       uint64_t e4 = pml4v ? pml4v[i4] : 0;
-       com_printf(COM1_PORT, "[FAULT] PTW i4=%u e4=0x%08x%08x\n", (unsigned)i4,
+       uint64_t e4 = pml4v ? pml4v[pt_indices[0]] : 0;
+       if (pml4v) { pt_entries[0] = e4; pt_levels = 1; }
+       com_printf(COM1_PORT, "[FAULT] PTW i4=%u e4=0x%08x%08x\n", pt_indices[0],
                   (uint32_t)(e4 >> 32), (uint32_t)(e4 & 0xFFFFFFFFu));
        if (e4 & 1ULL) {
            uint64_t *pdpt = (uint64_t*)phys_to_virt_kernel(e4 & 0xFFFFFFFFFFFFF000ULL);
            if (!pdpt) goto after_ptw;
-           uint64_t e3 = pdpt[i3];
-           com_printf(COM1_PORT, "[FAULT] PTW i3=%u e3=0x%08x%08x\n", (unsigned)i3,
+           uint64_t e3 = pdpt[pt_indices[1]];
+           pt_entries[1] = e3; pt_levels = 2;
+           com_printf(COM1_PORT, "[FAULT] PTW i3=%u e3=0x%08x%08x\n", pt_indices[1],
                       (uint32_t)(e3 >> 32), (uint32_t)(e3 & 0xFFFFFFFFu));
            if ((e3 & 1ULL) && !(e3 & (1ULL<<7))) {
                uint64_t *pd = (uint64_t*)phys_to_virt_kernel(e3 & 0xFFFFFFFFFFFFF000ULL);
                if (!pd) goto after_ptw;
-               uint64_t e2 = pd[i2];
-               com_printf(COM1_PORT, "[FAULT] PTW i2=%u e2=0x%08x%08x\n", (unsigned)i2,
+               uint64_t e2 = pd[pt_indices[2]];
+               pt_entries[2] = e2; pt_levels = 3;
+               com_printf(COM1_PORT, "[FAULT] PTW i2=%u e2=0x%08x%08x\n", pt_indices[2],
                           (uint32_t)(e2 >> 32), (uint32_t)(e2 & 0xFFFFFFFFu));
                if ((e2 & 1ULL) && !(e2 & (1ULL<<7))) {
                    uint64_t *pt = (uint64_t*)phys_to_virt_kernel(e2 & 0xFFFFFFFFFFFFF000ULL);
                    if (!pt) goto after_ptw;
-                   uint64_t e1 = pt[i1];
-                   com_printf(COM1_PORT, "[FAULT] PTW i1=%u e1=0x%08x%08x\n", (unsigned)i1,
+                   uint64_t e1 = pt[pt_indices[3]];
+                   pt_entries[3] = e1; pt_levels = 4;
+                   com_printf(COM1_PORT, "[FAULT] PTW i1=%u e1=0x%08x%08x\n", pt_indices[3],
                               (uint32_t)(e1 >> 32), (uint32_t)(e1 & 0xFFFFFFFFu));
                }
            }
        }
    }
 after_ptw:
-    
-    char message[512];
-    char addr_str[19];
-    format_hex64(faulting_address, addr_str);
-    
-    int pos = 0;
-    const char *msg = "Invalid memory access detected.\n\nCR2 (Faulting Address): ";
-    while (*msg && pos < 100) {
-        message[pos++] = *msg++;
-    }
-    for (int i = 0; addr_str[i] && pos < 150; i++) {
-        message[pos++] = addr_str[i];
-    }
-    
-    const char *flags = "\n\nAccess Type: ";
-    while (*flags && pos < 200) {
-        message[pos++] = *flags++;
-    }
-    
-    if (error_code & PF_PRESENT) {
-        const char *p = "Protection violation";
-        while (*p && pos < 250) {
-            message[pos++] = *p++;
+
+    char message[1024] = {0};
+    size_t pos = 0;
+    process_t *fault_process = process_get_current();
+    cpu_local_t *fault_cpu = cpu_local_get();
+    uint64_t rip_entry = paging_get_pte(frame->rip);
+    uint8_t rip_bytes[8];
+    uint8_t rip_byte_count = 0;
+    if (rip_entry & PFLAG_PRESENT) {
+        uint64_t bytes_left = PAGE_SIZE - (frame->rip & (PAGE_SIZE - 1));
+        rip_byte_count = (bytes_left < sizeof(rip_bytes)) ?
+                         (uint8_t)bytes_left : (uint8_t)sizeof(rip_bytes);
+        const volatile uint8_t *instruction =
+            (const volatile uint8_t*)(uintptr_t)frame->rip;
+        for (uint8_t i = 0; i < rip_byte_count; i++) {
+            rip_bytes[i] = instruction[i];
         }
+    }
+    uint64_t fault_rsp = rsp_now;
+    if (saved_regs) {
+        if (frame->cs & 3) {
+            fault_rsp = ((fault_user_iret_frame_t*)frame)->rsp;
+        } else {
+            fault_rsp = (uint64_t)(uintptr_t)saved_regs +
+                        sizeof(*saved_regs) + 32;
+        }
+    }
+
+    fault_append_text(message, sizeof(message), &pos, "CR2: ");
+    fault_append_hex(message, sizeof(message), &pos, faulting_address);
+    fault_append_text(message, sizeof(message), &pos, "  RIP: ");
+    fault_append_hex(message, sizeof(message), &pos, frame->rip);
+    fault_append_text(message, sizeof(message), &pos, "\nFault RSP: ");
+    fault_append_hex(message, sizeof(message), &pos, fault_rsp);
+    fault_append_text(message, sizeof(message), &pos, "  RFLAGS: ");
+    fault_append_hex(message, sizeof(message), &pos, frame->rflags);
+    fault_append_text(message, sizeof(message), &pos, "\nCS: ");
+    fault_append_hex(message, sizeof(message), &pos, frame->cs);
+    fault_append_text(message, sizeof(message), &pos, "  CPU: ");
+    fault_append_u32(message, sizeof(message), &pos,
+                     fault_cpu ? (uint32_t)fault_cpu->cpu_num : UINT32_MAX);
+    fault_append_text(message, sizeof(message), &pos, "  PID: ");
+    fault_append_u32(message, sizeof(message), &pos,
+                     fault_process ? fault_process->pid : 0);
+    fault_append_text(message, sizeof(message), &pos, "\nERR: ");
+    fault_append_hex(message, sizeof(message), &pos, error_code);
+    fault_append_text(message, sizeof(message), &pos, " [");
+    fault_append_text(message, sizeof(message), &pos,
+                      (error_code & PF_PRESENT) ? "protection" : "not-present");
+    fault_append_text(message, sizeof(message), &pos,
+                      (error_code & PF_WRITE) ? ",write" : ",read");
+    fault_append_text(message, sizeof(message), &pos,
+                      (error_code & PF_USER) ? ",user" : ",kernel");
+    if (error_code & PF_RESERVED)
+        fault_append_text(message, sizeof(message), &pos, ",reserved-bit");
+    if (error_code & PF_INSTRUCTION)
+        fault_append_text(message, sizeof(message), &pos, ",instruction-fetch");
+    if (error_code & (1ULL << 5))
+        fault_append_text(message, sizeof(message), &pos, ",protection-key");
+    if (error_code & (1ULL << 6))
+        fault_append_text(message, sizeof(message), &pos, ",shadow-stack");
+    if (error_code & (1ULL << 15))
+        fault_append_text(message, sizeof(message), &pos, ",sgx");
+    fault_append_text(message, sizeof(message), &pos, "]\nCR3: ");
+    fault_append_hex(message, sizeof(message), &pos, cr3_value);
+    fault_append_text(message, sizeof(message), &pos, "  PT indices: ");
+    for (int i = 0; i < 4; i++) {
+        fault_append_u32(message, sizeof(message), &pos, pt_indices[i]);
+        fault_append_text(message, sizeof(message), &pos, i == 3 ? "\n" : "/");
+    }
+    fault_append_text(message, sizeof(message), &pos, "PML4E: ");
+    fault_append_hex(message, sizeof(message), &pos, pt_entries[0]);
+    fault_append_text(message, sizeof(message), &pos, "  PDPTE: ");
+    fault_append_hex(message, sizeof(message), &pos, pt_entries[1]);
+    fault_append_text(message, sizeof(message), &pos, "\nPDE:   ");
+    fault_append_hex(message, sizeof(message), &pos, pt_entries[2]);
+    fault_append_text(message, sizeof(message), &pos, "  PTE:   ");
+    fault_append_hex(message, sizeof(message), &pos, pt_entries[3]);
+    fault_append_text(message, sizeof(message), &pos, "\nWalk reached level ");
+    fault_append_u32(message, sizeof(message), &pos, pt_levels);
+    fault_append_text(message, sizeof(message), &pos, "\nRIP map: ");
+    fault_append_hex(message, sizeof(message), &pos, rip_entry);
+    fault_append_text(message, sizeof(message), &pos, "  Code:");
+    if (rip_byte_count == 0) {
+        fault_append_text(message, sizeof(message), &pos, " unmapped");
     } else {
-        const char *p = "Page not present";
-        while (*p && pos < 250) {
-            message[pos++] = *p++;
+        for (uint8_t i = 0; i < rip_byte_count; i++) {
+            fault_append_text(message, sizeof(message), &pos, " ");
+            fault_append_byte(message, sizeof(message), &pos, rip_bytes[i]);
         }
     }
-    
-    if (error_code & PF_WRITE) {
-        const char *w = " (Write)";
-        while (*w && pos < 280) {
-            message[pos++] = *w++;
-        }
-    } else {
-        const char *r = " (Read)";
-        while (*r && pos < 280) {
-            message[pos++] = *r++;
+
+    if (saved_regs) {
+        fault_append_text(message, sizeof(message), &pos, "\nRAX: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rax);
+        fault_append_text(message, sizeof(message), &pos, "  RBX: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rbx);
+        fault_append_text(message, sizeof(message), &pos, "\nRCX: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rcx);
+        fault_append_text(message, sizeof(message), &pos, "  RDX: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rdx);
+        fault_append_text(message, sizeof(message), &pos, "\nRSI: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rsi);
+        fault_append_text(message, sizeof(message), &pos, "  RDI: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rdi);
+        fault_append_text(message, sizeof(message), &pos, "\nRBP: ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->rbp);
+        fault_append_text(message, sizeof(message), &pos, "  R8:  ");
+        fault_append_hex(message, sizeof(message), &pos, saved_regs->r8);
+    }
+
+    uint64_t frame_pointer = saved_regs ? saved_regs->rbp : 0;
+    if (frame_pointer) {
+        fault_append_text(message, sizeof(message), &pos, "\nStack return addresses:");
+        for (uint32_t depth = 0; depth < 4; depth++) {
+            if ((frame_pointer & 7) != 0 || frame_pointer < fault_rsp ||
+                frame_pointer - fault_rsp > 0x10000ULL ||
+                !(paging_get_pte(frame_pointer) & PFLAG_PRESENT) ||
+                !(paging_get_pte(frame_pointer + sizeof(uint64_t)) & PFLAG_PRESENT)) {
+                fault_append_text(message, sizeof(message), &pos, "\n<end>");
+                break;
+            }
+
+            const volatile uint64_t *frame_words =
+                (const volatile uint64_t*)(uintptr_t)frame_pointer;
+            uint64_t previous_frame = frame_words[0];
+            uint64_t return_address = frame_words[1];
+            fault_append_text(message, sizeof(message), &pos, "\n#");
+            fault_append_u32(message, sizeof(message), &pos, depth);
+            fault_append_text(message, sizeof(message), &pos, " FP:");
+            fault_append_hex(message, sizeof(message), &pos, frame_pointer);
+            fault_append_text(message, sizeof(message), &pos, " RET:");
+            fault_append_hex(message, sizeof(message), &pos, return_address);
+
+            if (previous_frame <= frame_pointer) break;
+            frame_pointer = previous_frame;
         }
     }
-    
-    const char *mode = "\nPrivilege Level: ";
-    while (*mode && pos < 320) {
-        message[pos++] = *mode++;
-    }
-    
-    if (error_code & PF_USER) {
-        const char *u = "User mode";
-        while (*u && pos < 350) {
-            message[pos++] = *u++;
-        }
-    } else {
-        const char *k = "Kernel mode";
-        while (*k && pos < 350) {
-            message[pos++] = *k++;
-        }
-    }
-    
-    if (error_code & PF_RESERVED) {
-        const char *res = "\nReserved bit violation detected";
-        while (*res && pos < 400) {
-            message[pos++] = *res++;
-        }
-    }
-    
-    if (error_code & PF_INSTRUCTION) {
-        const char *inst = "\nCaused by instruction fetch";
-        while (*inst && pos < 450) {
-            message[pos++] = *inst++;
-        }
-    }
-    
-    message[pos] = '\0';
     
     com_write_string(COM1_PORT, "\n[FAULT] PAGE FAULT at 0x");
     for (int i = 15; i >= 0; i--) {
@@ -1001,9 +1122,9 @@ after_ptw:
         for (;;) { __asm__ volatile("hlt"); }
     }
     
-    /* Now behave like all other fatal faults: route through the unified panic UI. */
+    /* Show the full fault context on-screen; COM1 remains an additional copy. */
     in_pf = 0;
-    fault_panic("Page Fault", message, frame, "PAGE_FAULT");
+    panic("Page Fault", message, NULL, "CPU", "PAGE_FAULT", 30);
 }
 
 void fault_handler_x87_fpu(interrupt_frame_t *frame) {

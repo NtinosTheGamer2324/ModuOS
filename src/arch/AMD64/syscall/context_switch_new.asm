@@ -2,7 +2,7 @@
 ;
 ; void context_switch_asm(cpu_context_t *old_ctx, cpu_context_t *new_ctx,
 ;                         void *old_fpu,           void *new_fpu,
-;                         uint64_t new_cr3)
+;                         uint64_t new_cr3,        volatile int *old_on_cpu)
 ;
 ; cpu_context_t layout:
 ;   0   r15
@@ -28,6 +28,9 @@ context_switch_asm:
     ; RDX = old_fpu  (unused; lazy FPU)
     ; RCX = new_fpu  (unused; lazy FPU)
     ; R8  = new_cr3  (0 = no address-space switch)
+    ; R9  = &old_task->on_cpu (NULL = nothing to release). Cleared only after
+    ;       the old context is saved AND we are off the old kernel stack, so
+    ;       another CPU may then safely run or free the old task.
 
     test rdi, rdi
     jz .restore
@@ -59,7 +62,7 @@ context_switch_asm:
     mov rbp, [rsi + 40]
 
     mov rax, [rsi + 48]     ; new RIP
-    mov r9,  [rsi + 56]     ; new RSP (free to use; RDX/RCX already consumed)
+    mov r11, [rsi + 56]     ; new RSP (R9 holds the on_cpu pointer; keep it)
     mov r10, [rsi + 64]     ; new RFLAGS
 
     ; Hold interrupts closed for the CR3 switch and stack swap.  popfq
@@ -71,7 +74,15 @@ context_switch_asm:
     ; a CR3 write and the matching popfq would run the handler in the new
     ; address space with the old stack pointer — avoid that by doing the
     ; stack swap first, then CR3, then popfq as one uninterruptible sequence.
-    mov rsp, r9
+    mov rsp, r11
+
+    ; Old context is saved and we are off the old stack: release the old task.
+    ; Done BEFORE the CR3 write so the store never runs under the new address
+    ; space (which might not map the old task's heap page).
+    test r9, r9
+    jz .no_release
+    mov dword [r9], 0
+.no_release:
 
     test r8, r8
     jz .no_cr3

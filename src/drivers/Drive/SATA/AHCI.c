@@ -23,7 +23,6 @@
 #include "moduos/kernel/memory/paging.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/macros.h"
-#include "moduos/arch/AMD64/interrupts/pic.h"
 #include "moduos/arch/AMD64/interrupts/irq.h"
 #include "moduos/arch/AMD64/interrupts/timer.h"
 #include "moduos/kernel/interrupts/hlt_wait.h"
@@ -32,9 +31,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
-static ahci_controller_t ahci_controller;
+static ahci_controller_t ahci_controllers[AHCI_MAX_CONTROLLERS];
+static ahci_controller_t *ahci_active_controller = &ahci_controllers[0];
+static uint8_t ahci_controller_count;
+#define ahci_controller (*ahci_active_controller)
 static int ahci_irq_line = -1;
 static int ahci_force_poll = 0;
+
+static ahci_controller_t *ahci_controller_for_device(uint8_t device_id) {
+    uint8_t controller = AHCI_DEVICE_CONTROLLER(device_id);
+    if (controller >= ahci_controller_count) return NULL;
+    return &ahci_controllers[controller];
+}
 
 static void ahci_irq_handler(void);
 
@@ -126,7 +134,11 @@ static int ahci_wait_tfd_clear(hba_port_t *port, uint32_t mask, uint32_t timeout
  * or error/timeout. Used in the read/write hot path.
  */
 static int ahci_wait_cmd_done(uint8_t port_num, int slot, uint32_t timeout_ms) {
-    ahci_port_info_t *pi = &ahci_controller.ports[port_num];
+    ahci_controller_t *ctrl = ahci_controller_for_device(port_num);
+    if (!ctrl) return -1;
+    ahci_active_controller = ctrl;
+    port_num = AHCI_DEVICE_PORT(port_num);
+    ahci_port_info_t *pi = &ctrl->ports[port_num];
     hba_port_t *port = pi->port;
 
     const uint64_t start = get_system_ticks();
@@ -357,7 +369,6 @@ static void ahci_irq_handler(void) {
     uint32_t is = ahci_controller.abar->is;
     if (is == 0) {
         /* Spurious */
-        if (ahci_irq_line >= 0) pic_send_eoi((uint8_t)ahci_irq_line);
         return;
     }
 
@@ -396,8 +407,6 @@ static void ahci_irq_handler(void) {
     
     /* Posted read to ensure the write completes */
     (void)ahci_controller.abar->is;
-
-    if (ahci_irq_line >= 0) pic_send_eoi((uint8_t)ahci_irq_line);
 }
 
 int ahci_find_cmdslot(hba_port_t *port) {
@@ -458,8 +467,11 @@ const char* ahci_get_device_type_string(ahci_device_type_t type) {
 // ===========================================================================
 
 int ahci_identify_device(uint8_t port_num) {
-    if (port_num >= AHCI_MAX_PORTS)
-        return -1;
+    uint8_t device_id = port_num;
+    ahci_controller_t *ctrl = ahci_controller_for_device(port_num);
+    if (!ctrl) return -1;
+    ahci_active_controller = ctrl;
+    port_num = AHCI_DEVICE_PORT(port_num);
     
     ahci_port_info_t *port_info = &ahci_controller.ports[port_num];
     hba_port_t *port = port_info->port;
@@ -568,7 +580,7 @@ int ahci_identify_device(uint8_t port_num) {
         // Wait for completion (prefer fast polling with a real timeout; IRQs may not fire on some hypervisors)
         port_info->completed_slots &= ~(1u << slot);
         port_info->error_slots &= ~(1u << slot);
-        if (ahci_wait_cmd_done(port_num, slot, 5000 /*ms*/) != 0) {
+        if (ahci_wait_cmd_done(device_id, slot, 5000 /*ms*/) != 0) {
             com_write_string(COM1_PORT, "[AHCI] SATAPI IDENTIFY PACKET timeout\n");
             kfree(identify_buf);
             return 0; // Return success with default model
@@ -672,7 +684,7 @@ int ahci_identify_device(uint8_t port_num) {
     // Wait for completion (prefer fast polling with a real timeout; IRQs may not fire on some hypervisors)
     port_info->completed_slots &= ~(1u << slot);
     port_info->error_slots &= ~(1u << slot);
-    if (ahci_wait_cmd_done(port_num, slot, 5000 /*ms*/) != 0) {
+    if (ahci_wait_cmd_done(device_id, slot, 5000 /*ms*/) != 0) {
         COM_LOG_ERROR(COM1_PORT, "IDENTIFY command timeout");
         com_printf(COM1_PORT, "[AHCI] Port %d CI=0x%08x TFD=0x%08x IS=0x%08x SERR=0x%08x\n",
                    port_num, port->ci, port->tfd, port->is, port->serr);
@@ -723,10 +735,13 @@ int ahci_identify_device(uint8_t port_num) {
 // ===========================================================================
 
 int ahci_read_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, void *buffer) {
-    if (port_num >= AHCI_MAX_PORTS || count == 0 || !buffer)
+    uint8_t device_id = port_num;
+    ahci_controller_t *ctrl = ahci_controller_for_device(port_num);
+    if (!ctrl || count == 0 || !buffer)
         return -1;
-    
-    ahci_port_info_t *port_info = &ahci_controller.ports[port_num];
+    ahci_active_controller = ctrl;
+    port_num = AHCI_DEVICE_PORT(port_num);
+    ahci_port_info_t *port_info = &ctrl->ports[port_num];
     hba_port_t *port = port_info->port;
     
     if (!port || port_info->type != AHCI_DEV_SATA)
@@ -808,7 +823,7 @@ int ahci_read_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, void
     // Wait for completion
     ahci_controller.ports[port_num].completed_slots &= ~(1u << slot);
     ahci_controller.ports[port_num].error_slots &= ~(1u << slot);
-    if (ahci_wait_cmd_done(port_num, slot, 5000 /*ms*/) != 0) {
+    if (ahci_wait_cmd_done(device_id, slot, 5000 /*ms*/) != 0) {
         COM_LOG_ERROR(COM1_PORT, "Read command timeout/error");
         return -1;
     }
@@ -817,11 +832,7 @@ int ahci_read_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, void
      * Without this, the CPU might read stale cached data instead of the DMA-transferred data. */
     __asm__ volatile("mfence" ::: "memory");
     
-    /* Invalidate cache lines for the DMA buffer to force CPU to read from RAM */
-    for (uint32_t i = 0; i < this_count * 512u; i += 64) {
-        __asm__ volatile("clflush (%0)" :: "r"(buf8 + i) : "memory");
-    }
-    __asm__ volatile("mfence" ::: "memory");
+    /* x86 DMA is cache-coherent; the per-line clflush loop was pure overhead. */
 
     /* Advance */
     buf8 += (this_count * 512u);
@@ -833,10 +844,13 @@ int ahci_read_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, void
 }
 
 int ahci_write_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, const void *buffer) {
-    if (port_num >= AHCI_MAX_PORTS || count == 0 || !buffer)
+    uint8_t device_id = port_num;
+    ahci_controller_t *ctrl = ahci_controller_for_device(port_num);
+    if (!ctrl || count == 0 || !buffer)
         return -1;
-
-    ahci_port_info_t *port_info = &ahci_controller.ports[port_num];
+    ahci_active_controller = ctrl;
+    port_num = AHCI_DEVICE_PORT(port_num);
+    ahci_port_info_t *port_info = &ctrl->ports[port_num];
     hba_port_t *port = port_info->port;
 
     if (!port || port_info->type != AHCI_DEV_SATA)
@@ -940,7 +954,7 @@ int ahci_write_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, con
     // Wait for completion
     ahci_controller.ports[port_num].completed_slots &= ~(1u << slot);
     ahci_controller.ports[port_num].error_slots &= ~(1u << slot);
-    if (ahci_wait_cmd_done(port_num, slot, 5000 /*ms*/) != 0) {
+    if (ahci_wait_cmd_done(device_id, slot, 5000 /*ms*/) != 0) {
         COM_LOG_ERROR(COM1_PORT, "Write command timeout/error");
         com_printf(COM1_PORT, "[AHCI] write fail: port %u CI=0x%08x TFD=0x%08x IS=0x%08x SERR=0x%08x\n",
                    port_num, port->ci, port->tfd, port->is, port->serr);
@@ -959,9 +973,12 @@ int ahci_write_sectors(uint8_t port_num, uint64_t start_lba, uint32_t count, con
 }
 
 int ahci_flush_cache(uint8_t port_num) {
-    if (port_num >= AHCI_MAX_PORTS) return -1;
-
-    ahci_port_info_t *port_info = &ahci_controller.ports[port_num];
+    uint8_t device_id = port_num;
+    ahci_controller_t *ctrl = ahci_controller_for_device(port_num);
+    if (!ctrl) return -1;
+    ahci_active_controller = ctrl;
+    port_num = AHCI_DEVICE_PORT(port_num);
+    ahci_port_info_t *port_info = &ctrl->ports[port_num];
     hba_port_t *port = port_info->port;
 
     if (!port || port_info->type != AHCI_DEV_SATA) return -1;
@@ -1012,7 +1029,7 @@ int ahci_flush_cache(uint8_t port_num) {
 
     ahci_controller.ports[port_num].completed_slots &= ~(1u << slot);
     ahci_controller.ports[port_num].error_slots &= ~(1u << slot);
-    if (ahci_wait_cmd_done(port_num, slot, 5000 /*ms*/) != 0) {
+    if (ahci_wait_cmd_done(device_id, slot, 5000 /*ms*/) != 0) {
         COM_LOG_ERROR(COM1_PORT, "Flush cache timeout/error");
         return -1;
     }
@@ -1124,7 +1141,9 @@ int ahci_probe_ports(void) {
                 // Rebase port
                 if (ahci_port_rebase(port, i) == 0) {
                     // Try to identify device
-                    if (ahci_identify_device(i) == 0) {
+                    uint8_t device_id = AHCI_DEVICE_ID(
+                        (uint8_t)(ahci_active_controller - ahci_controllers), i);
+                    if (ahci_identify_device(device_id) == 0) {
                         com_write_string(COM1_PORT, "[AHCI]   Model: ");
                         com_write_string(COM1_PORT, ahci_controller.ports[i].model);
                         com_write_string(COM1_PORT, "\n");
@@ -1152,17 +1171,9 @@ int ahci_probe_ports(void) {
 // Initialization
 // ===========================================================================
 
-int ahci_init(void) {
+static int ahci_init_controller(pci_device_t *pci_dev, uint8_t controller_index) {
+    ahci_active_controller = &ahci_controllers[controller_index];
     com_write_string(COM1_PORT, "[AHCI] Initializing AHCI driver...\n");
-    
-    // Find AHCI controller via PCI
-    pci_device_t *pci_dev = pci_find_class(AHCI_CLASS_STORAGE, AHCI_SUBCLASS_SATA);
-    
-    if (!pci_dev) {
-        com_write_string(COM1_PORT, "[AHCI] No AHCI controller found\n");
-        ahci_controller.pci_found = 0;
-        return -1;
-    }
     
     ahci_controller.pci_found = 1;
     
@@ -1170,8 +1181,11 @@ int ahci_init(void) {
     com_write_string(COM1_PORT, pci_vendor_name(pci_dev->vendor_id));
     com_write_string(COM1_PORT, "\n");
     
-    // Enable PCI bus mastering and memory space  
-    pci_enable_bus_mastering(pci_dev);
+    /* Firmware may leave this controller running with stale DMA addresses.
+     * Quiesce bus mastering before taking ownership of its registers. */
+    pci_disable_bus_mastering(pci_dev);
+    (void)pci_config_read_word(pci_dev->bus, pci_dev->device,
+                               pci_dev->function, PCI_COMMAND);
     pci_enable_memory_space(pci_dev);
     
     // Get ABAR (BAR5)
@@ -1288,9 +1302,15 @@ int ahci_init(void) {
     // Enable AHCI mode
     com_write_string(COM1_PORT, "[AHCI] Enabling AHCI mode...\n");
     ahci_controller.abar->ghc |= HBA_GHC_AHCI_ENABLE;
+    (void)ahci_controller.abar->ghc;
+
+    /* Enable DMA only after reset discarded firmware-owned command pointers. */
+    pci_enable_bus_mastering(pci_dev);
+    (void)pci_config_read_word(pci_dev->bus, pci_dev->device,
+                               pci_dev->function, PCI_COMMAND);
 
     // Optional boot arg: "ahci-poll" forces polling mode (do not enable GHC.IE, do not install IRQ handler).
-    ahci_force_poll = 0;
+    ahci_force_poll = 1;
     {
         uint64_t mb2 = mdinit_get_mb2_ptr();
         if (mb2) {
@@ -1334,14 +1354,16 @@ int ahci_init(void) {
     
     // Now that all ports are initialized, enable interrupts
     if (ahci_force_poll) {
-        com_write_string(COM1_PORT, "[AHCI] Boot arg ahci-poll set: forcing polling mode (interrupts disabled)\n");
+        com_write_string(COM1_PORT, "[AHCI] Using polling mode (interrupts disabled)\n");
         ahci_irq_line = -1;
         ahci_controller.abar->ghc &= ~HBA_GHC_IE;
     } else {
-        // Install INTx IRQ handler (PIC) before enabling interrupts
-        if (pci_dev && pci_dev->interrupt_line < 16) {
+        // Install INTx IRQ handler before enabling interrupts. interrupt_line
+        // is used as the IRQ/GSI number, which holds on PIIX-style routing.
+        if (pci_dev && pci_dev->interrupt_line < 16 &&
+            irq_install_handler_flags((int)pci_dev->interrupt_line,
+                                      ahci_irq_handler, IRQ_FLAG_PCI) == 0) {
             ahci_irq_line = (int)pci_dev->interrupt_line;
-            irq_install_handler(ahci_irq_line, ahci_irq_handler);
             com_printf(COM1_PORT, "[AHCI] Installed INTx handler on IRQ %d\n", ahci_irq_line);
         } else {
             com_write_string(COM1_PORT, "[AHCI] WARNING: No valid PCI interrupt line; staying in polling mode\n");
@@ -1361,15 +1383,72 @@ int ahci_init(void) {
     return 0;
 }
 
-void ahci_shutdown(void) {
-    // Stop all ports
-    for (int i = 0; i < AHCI_MAX_PORTS; i++) {
-        if (ahci_controller.ports[i].type != AHCI_DEV_NULL) {
-            ahci_stop_cmd(ahci_controller.ports[i].port);
+int ahci_init(void) {
+    ahci_controller_count = 0;
+    int initialized = 0;
+    int device_count = pci_get_device_count();
+
+    /* Quiesce every AHCI HBA first. Resetting them one at a time would leave
+     * later firmware-owned controllers able to DMA during earlier probing. */
+    for (int i = 0; i < device_count; i++) {
+        pci_device_t *dev = pci_get_device(i);
+        if (!dev || dev->class_code != AHCI_CLASS_STORAGE ||
+            dev->subclass != AHCI_SUBCLASS_SATA ||
+            dev->prog_if != AHCI_PROG_IF_AHCI) {
+            continue;
+        }
+
+        pci_disable_bus_mastering(dev);
+        (void)pci_config_read_word(dev->bus, dev->device, dev->function,
+                                   PCI_COMMAND);
+    }
+
+    for (int i = 0; i < device_count &&
+         ahci_controller_count < AHCI_MAX_CONTROLLERS; i++) {
+        pci_device_t *dev = pci_get_device(i);
+        if (!dev || dev->class_code != AHCI_CLASS_STORAGE ||
+            dev->subclass != AHCI_SUBCLASS_SATA ||
+            dev->prog_if != AHCI_PROG_IF_AHCI) {
+            continue;
+        }
+
+        uint8_t index = ahci_controller_count++;
+        if (ahci_init_controller(dev, index) == 0) {
+            initialized++;
+        } else {
+            ahci_controller_count--;
         }
     }
+
+    ahci_active_controller = &ahci_controllers[0];
+    if (initialized == 0) {
+        com_write_string(COM1_PORT, "[AHCI] No usable AHCI controllers found\n");
+        return -1;
+    }
+    com_printf(COM1_PORT, "[AHCI] Initialized %d controller(s)\n", initialized);
+    return 0;
+}
+
+void ahci_shutdown(void) {
+    for (uint8_t c = 0; c < ahci_controller_count; c++) {
+        ahci_active_controller = &ahci_controllers[c];
+        for (int i = 0; i < AHCI_MAX_PORTS; i++) {
+            if (ahci_controller.ports[i].type != AHCI_DEV_NULL) {
+                ahci_stop_cmd(ahci_controller.ports[i].port);
+            }
+        }
+    }
+    ahci_active_controller = &ahci_controllers[0];
 }
 
 ahci_controller_t* ahci_get_controller(void) {
-    return &ahci_controller;
+    return ahci_controller_count ? &ahci_controllers[0] : NULL;
+}
+
+ahci_controller_t* ahci_get_controller_by_index(uint8_t index) {
+    return index < ahci_controller_count ? &ahci_controllers[index] : NULL;
+}
+
+uint8_t ahci_get_controller_count(void) {
+    return ahci_controller_count;
 }

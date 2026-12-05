@@ -490,6 +490,11 @@ void memory_init(void *mb2_ptr) {
     
     log_msg("[MEM] Initializing physical allocator...\n");
     
+    /* The allocator metadata must not be placed over these. */
+    phys_protect_early((uint64_t)(uintptr_t)mb2_ptr, (uint64_t)total_size);
+    if (initmod_len)
+        phys_protect_early(initmod_phys, initmod_len);
+
     phys_init(total_usable, regions, rcount);
 
     // Reserve Multiboot2 info structure so it cannot be overwritten by the allocator.

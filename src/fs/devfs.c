@@ -550,8 +550,8 @@ void *devfs_mmap_region(uint64_t phys_or_virt, size_t size, int prot, int is_phy
         if (phys == 0) return (void*)-1;
     }
 
-    /* Get current process */
-    process_t *p = process_get_current();
+    /* Get current process (mm bookkeeping lives in the thread-group leader) */
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return (void*)-1;
 
     /* Pick user VA from mmap bump pointer */

@@ -123,6 +123,11 @@ typedef struct fs_ext_driver_ops {
     // Optional write support (NULL => read-only)
     int (*write_file)(fs_mount_t *mount, const char *path, const void *buffer, size_t size);
 
+    // Create `path` as an empty file. If it already exists, truncate it when
+    // `truncate` is non-zero and leave its contents alone otherwise.
+    // Returns 0 on success.
+    int (*create_file)(fs_mount_t *mount, const char *path, int truncate);
+
     int (*stat)(fs_mount_t *mount, const char *path, fs_file_info_t *info);
     int (*file_exists)(fs_mount_t *mount, const char *path);
     int (*directory_exists)(fs_mount_t *mount, const char *path);
@@ -134,6 +139,8 @@ typedef struct fs_ext_driver_ops {
 
     // Optional file mutation
     int (*unlink)(fs_mount_t *mount, const char *path);
+    int (*rename)(fs_mount_t *mount, const char *old_path,
+                  const char *new_path);
 
     // Directory iteration
     fs_dir_t* (*opendir)(fs_mount_t *mount, const char *path);
@@ -209,6 +216,14 @@ int fs_get_mount_count(void);
  * @param bytes_read: Optional - actual bytes read (can be NULL)
  * @return: 0 on success, negative on error
  */
+/* FS serialization + cooperative yield (see fs.c). All filesystem-driver calls
+ * made through fs.c run under one lock, so a process can safely give up the
+ * CPU in the middle of one (while the disk works) without another process
+ * re-entering a driver's static scratch buffers. */
+int  fs_lock(void);               /* returns a token for fs_unlock(); 0 = not locked (boot/idle ctx) */
+void fs_unlock(int token);
+void fs_yield_point(void);        /* yields iff the current user process holds the FS lock */
+
 int fs_read_file(fs_mount_t* mount, const char* path, void* buffer, 
                  size_t buffer_size, size_t* bytes_read);
 
@@ -294,6 +309,9 @@ int fs_rmdir(fs_mount_t* mount, const char* path);
 
 // Remove a file at path (absolute within mount). Returns 0 on success.
 int fs_unlink(fs_mount_t* mount, const char* path);
+
+// Rename old_path to new_path within one mount. Returns 0 on success.
+int fs_rename(fs_mount_t* mount, const char* old_path, const char* new_path);
 
 /**
  * Open directory for iteration

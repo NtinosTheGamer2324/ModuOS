@@ -19,7 +19,7 @@ int md_main(long argc, char** argv) {
 
     printf("Mounted filesystems (%d):\n", count);
     for (int i = 0; i < count && i < 16; i++) {
-        printf("slot=%d vdrive=%d lba=%u type=%d label=%s\n",
+        printf("Slot:%d, vDrive:%d, LBA:%u, Type:%d, Label=%s\n",
                mounts[i].slot,
                mounts[i].vdrive_id,
                mounts[i].partition_lba,

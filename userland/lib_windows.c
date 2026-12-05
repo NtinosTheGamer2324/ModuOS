@@ -24,6 +24,7 @@ struct win {
     uint64_t        last_check;
     win_event_t     q[EVQ];   /* small overflow queue (resize events) */
     int             qh, qt;
+    uint32_t        seen_gen; /* mouse ring's buffer-realloc counter as of our last remap */
 };
 
 /* one shared mailbox connection + font per process */
@@ -76,23 +77,33 @@ static void copy_str(char *dst, const char *src, size_t n) {
     dst[i] = 0;
 }
 
-win_t *win_open_flags(const char *title, int w, int h, unsigned flags) {
-    if (w <= 0 || h <= 0) return NULL;
+/* A failure after a LOCK was granted must release it, or the screen would stay
+ * locked with nobody holding the token. */
+static void lock_abort(const wm_request_t *r, int win_id) {
+    if (!(r->flags & WM_FLAG_LOCK)) return;
+    uint32_t t[4] = { (uint32_t)r->x, (uint32_t)r->y, r->w, r->h };
+    wm_unlock(g_mb, win_id, t);
+}
+
+static win_t *win_open_req(const wm_request_t *req, int w, int h) {
     if (!g_mb) g_mb = wm_ipc_connect(3000);
     if (!g_mb) return NULL;
 
-    wm_request_t req; memset(&req, 0, sizeof(req));
-    req.cmd = WM_CMD_CREATE;
-    req.w = (uint32_t)w; req.h = (uint32_t)h;
-    req.flags = flags;
-    req.pid = (uint32_t)getpid();
-    copy_str(req.title, title ? title : "Window", sizeof(req.title));
-
     wm_response_t resp;
-    if (wm_ipc_call(g_mb, &req, &resp, 3000) != 0 || !resp.success) return NULL;
+    if (wm_ipc_call(g_mb, req, &resp, 3000) != 0 || !resp.success) return NULL;
+
+    /* Lock surfaces are always screen-sized; ask mdw how big that is. */
+    if (req->flags & WM_FLAG_LOCK) {
+        wm_win_info_t info[WM_MAX_WINDOWS];
+        int n = wm_list_windows(g_mb, info);
+        w = h = 0;
+        for (int i = 0; i < n; i++)
+            if (info[i].win_id == resp.win_id) { w = info[i].w; h = info[i].h; break; }
+        if (w <= 0 || h <= 0) { lock_abort(req, resp.win_id); return NULL; }
+    }
 
     win_t *win = (win_t *)malloc(sizeof(win_t));
-    if (!win) return NULL;
+    if (!win) { lock_abort(req, resp.win_id); return NULL; }
     memset(win, 0, sizeof(*win));
     win->mb = g_mb;
     win->id = resp.win_id;
@@ -102,15 +113,50 @@ win_t *win_open_flags(const char *title, int w, int h, unsigned flags) {
     win->px   = (uint32_t *)map_shm(resp.shm_name, (size_t)resp.shm_size);
     win->keys = (wm_key_ring_t *)map_shm(resp.key_shm_name, (size_t)resp.key_shm_size);
     win->mice = (wm_mouse_ring_t *)map_shm(resp.mouse_shm_name, (size_t)resp.mouse_shm_size);
-    if (!win->px) { free(win); return NULL; }
+    if (!win->px) { free(win); lock_abort(req, resp.win_id); return NULL; }
     win->alive = 1;
+    win->seen_gen = win->mice ? __atomic_load_n(&win->mice->gen, __ATOMIC_ACQUIRE) : 0;
     win->last_check = time_ms();
     for (size_t i = 0; i < (size_t)w * h; i++) win->px[i] = 0xFF000000u;
     win_present(win);
     return win;
 }
 
+win_t *win_open_flags(const char *title, int w, int h, unsigned flags) {
+    if (w <= 0 || h <= 0) return NULL;
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_CREATE;
+    req.w = (uint32_t)w; req.h = (uint32_t)h;
+    req.flags = flags & ~WM_FLAG_LOCK; /* a lock needs a token: use win_open_lock() */
+    req.pid = (uint32_t)getpid();
+    copy_str(req.title, title ? title : "Window", sizeof(req.title));
+    return win_open_req(&req, w, h);
+}
+
+win_t *win_open_lock(const char *title, const uint32_t token[4]) {
+    if (!token) return NULL;
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_CREATE;
+    req.flags = WM_FLAG_LOCK;
+    req.x = (int32_t)token[0]; req.y = (int32_t)token[1];
+    req.w = token[2];          req.h = token[3];
+    req.pid = (uint32_t)getpid();
+    copy_str(req.title, title ? title : "Locked", sizeof(req.title));
+    win_t *win = win_open_req(&req, 0, 0);
+    volatile unsigned char *v = (volatile unsigned char *)&req;
+    for (size_t i = 0; i < sizeof(req); i++) v[i] = 0;
+    return win;
+}
+
+int win_unlock(win_t *w, const uint32_t token[4]) {
+    if (!w || !w->alive || !token) return -1;
+    if (wm_unlock(w->mb, w->id, token) != 0) return -1;
+    w->alive = 0; /* mdw already removed it: do NOT send CLOSE for a stale id */
+    return 0;
+}
+
 win_t *win_open(const char *title, int w, int h) { return win_open_flags(title, w, h, 0); }
+win_t *win_open_dialog(const char *title, int w, int h) { return win_open_flags(title, w, h, WIN_FLAG_DIALOG); }
 
 void win_close(win_t *w) {
     if (!w || !w->alive) return;
@@ -153,6 +199,7 @@ static void check_remap(win_t *w) {
         if (strcmp(info[i].shm_name, w->shm_name) != 0 || info[i].w != w->w || info[i].h != w->h) {
             uint32_t *np = (uint32_t *)map_shm(info[i].shm_name, (size_t)info[i].shm_size);
             if (np) {
+                if (w->px) munmap(w->px, w->px_size); /* old segment: don't leak one mapping per resize */
                 w->px = np;
                 w->px_size = (size_t)info[i].shm_size;
                 w->w = info[i].w; w->h = info[i].h;
@@ -195,6 +242,12 @@ int win_poll(win_t *w, win_event_t *ev) {
             ev->x = m.x; ev->y = m.y; ev->buttons = m.buttons; ev->button = m.changed;
             return 1;
         }
+    }
+    /* mdw bumps the ring's gen on every buffer realloc: react at once (no
+     * 150ms wait) without polling the mailbox when nothing changed. */
+    if (w->mice) {
+        uint32_t gen = __atomic_load_n(&w->mice->gen, __ATOMIC_ACQUIRE);
+        if (gen != w->seen_gen) { w->seen_gen = gen; w->last_check = 0; }
     }
     check_remap(w); /* rate-limited; may queue a RESIZE or kill alive */
     if (w->qh != w->qt) { *ev = w->q[w->qh]; w->qh = (w->qh + 1) % EVQ; return 1; }
@@ -312,6 +365,7 @@ static void apply_resp(win_t *w, wm_response_t *r, int ok) {
     if (ok != 0 || !r->success) return;
     uint32_t *np = (uint32_t *)map_shm(r->shm_name, (size_t)r->shm_size);
     if (!np) return;
+    if (w->px) munmap(w->px, w->px_size);
     w->px = np; w->px_size = (size_t)r->shm_size;
     copy_str(w->shm_name, r->shm_name, sizeof(w->shm_name));
     /* dimensions: ask mdw on next remap check */

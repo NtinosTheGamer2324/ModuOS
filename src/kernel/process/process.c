@@ -88,8 +88,11 @@ extern void process_return_trampoline(void);
 extern volatile process_t *current;
 
 void set_curproc(process_t *p) {
-    // Single write — the scheduler and all process subsystem callers share
-    // this one pointer.  No secondary static copy to drift out of sync.
+    // Keep the per-CPU slot and the BSP's global pointer in sync.  APs never
+    // call this: their scheduler writes cpu_local->current_process directly.
+    cpu_local_t *pcpu = cpu_local_get();
+    if (pcpu)
+        pcpu->current_process = (uint64_t)(uintptr_t)p;
     current = p;
 }
 
@@ -129,8 +132,9 @@ static void free_argv(int argc, char **argv) {
 // ---------------------------------------------------------------------------
 
 uint64_t process_get_current_cr3(void) {
-    if (!current) return 0;
-    return current->cr3;
+    process_t *p = get_current();
+    if (!p) return 0;
+    return p->cr3;
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +143,13 @@ uint64_t process_get_current_cr3(void) {
 
 void process_destroy(process_t *proc) {
     if (!proc) return;
+
+    /* A zombie may still be executing do_exit() -> schedule() on its own
+     * kernel stack on another CPU (the parent can be woken and reap before
+     * that CPU has switched away).  Never free the stack or the struct until
+     * context_switch_asm has released it. */
+    while (__atomic_load_n(&proc->on_cpu, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause" ::: "memory");
 
     if (proc->page_table) {
         com_write_string(COM1_PORT, "[PROC] BUG: destroy called with live page_table PID=");
@@ -178,16 +189,24 @@ static inline uint64_t stack_top(void *stack_base) {
     return (uint64_t)stack_base + KERNEL_STACK_SIZE;
 }
 
-static uint64_t *g_build_pml4      = NULL;
-static uint64_t  g_build_pml4_phys = 0;
+static uint64_t *g_build_pml4[SMP_MAX_CPUS];
+static uint64_t  g_build_pml4_phys[SMP_MAX_CPUS];
+
+static uint32_t process_build_cpu(void) {
+    cpu_local_t *cpu = cpu_local_get();
+    if (!cpu || cpu->cpu_num >= SMP_MAX_CPUS)
+        return 0;
+    return (uint32_t)cpu->cpu_num;
+}
 
 void process_set_build_pml4(uint64_t *pml4_virt, uint64_t pml4_phys) {
-    g_build_pml4      = pml4_virt;
-    g_build_pml4_phys = pml4_phys;
+    uint32_t cpu = process_build_cpu();
+    g_build_pml4[cpu] = pml4_virt;
+    g_build_pml4_phys[cpu] = pml4_phys;
 }
 
 uint64_t *process_get_build_pml4(void) {
-    return g_build_pml4;
+    return g_build_pml4[process_build_cpu()];
 }
 
 static void free_user_range(uint64_t start, uint64_t end) {
@@ -253,7 +272,7 @@ void process_free_user_memory(process_t *p) {
  * gives fault-killed processes the exact same teardown as any other exit.
  */
 void process_exit(int exit_code) {
-    process_t *cp = (process_t *)current;
+    process_t *cp = process_get_current();
     if (!cp) {
         com_write_string(COM1_PORT, "[PROC] process_exit: no current process!\n");
         for (;;) { __asm__ volatile("hlt"); }
@@ -268,6 +287,12 @@ void process_exit(int exit_code) {
         itoa(exit_code, pidbuf, 10);
         com_write_string(COM1_PORT, pidbuf);
         com_write_string(COM1_PORT, "\n");
+    }
+
+    /* A fatal fault in any thread kills the whole thread group. */
+    if (cp->group_leader) {
+        extern void thread_begin_group_exit(process_t *self, int status);
+        thread_begin_group_exit(cp, exit_code);
     }
 
     __asm__ volatile("sti" ::: "memory");
@@ -302,7 +327,7 @@ extern void amd64_enter_user_trampoline(void);
 process_t *process_create_with_args(const char *name, void (*entry_point)(void),
                                     int priority, int argc, char **argv) {
     uint32_t pid = process_alloc_pid();
-    if (pid >= MAX_PROCESSES) {
+    if (pid == 0 || pid >= MAX_PROCESSES) {
         COM_LOG_ERROR(COM1_PORT, "Process table full");
         return NULL;
     }
@@ -310,34 +335,37 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
     process_t *proc = (process_t *)kzalloc(sizeof(process_t));
     if (!proc) {
         COM_LOG_ERROR(COM1_PORT, "Failed to allocate process structure");
+        process_release_pid(pid);
         return NULL;
     }
 
+    process_t *cur = process_get_current();
+
     proc->pid  = pid;
-    // Use the single authoritative 'current' pointer for ppid — no local copy.
-    proc->ppid = current ? current->pid : 0;
+    proc->ppid = cur ? cur->pid : 0;
     strncpy(proc->name, name, PROCESS_NAME_MAX - 1);
     proc->state    = PROCESS_STATE_READY;
     proc->priority = priority;
 
     /* Children carry the parent's complete credential set; the kernel
      * identity is never propagated to user-visible processes. */
-    if (!current || uid_is_kernel(current->uid)) {
+    if (!cur || uid_is_kernel(cur->uid)) {
         proc->uid  = proc->euid = proc->suid = 0;
         proc->gid  = proc->egid = proc->sgid = 0;
     } else {
-        proc->uid  = current->uid;
-        proc->euid = current->euid;
-        proc->suid = current->suid;
-        proc->gid  = current->gid;
-        proc->egid = current->egid;
-        proc->sgid = current->sgid;
+        proc->uid  = cur->uid;
+        proc->euid = cur->euid;
+        proc->suid = cur->suid;
+        proc->gid  = cur->gid;
+        proc->egid = cur->egid;
+        proc->sgid = cur->sgid;
     }
 
     if (argc > 0 && argv) {
         proc->argv = copy_argv(argc, argv);
         if (!proc->argv) {
             COM_LOG_ERROR(COM1_PORT, "Failed to copy arguments");
+            process_release_pid(pid);
             kfree(proc);
             return NULL;
         }
@@ -359,6 +387,7 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
     if (!proc->kernel_stack) {
         COM_LOG_ERROR(COM1_PORT, "Failed to allocate kernel stack");
         if (proc->argv) free_argv(proc->argc, proc->argv);
+        process_release_pid(pid);
         kfree(proc);
         return NULL;
     }
@@ -387,15 +416,17 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
         proc->is_user  = 1;
         proc->user_rip = ep;
 
-        if (g_build_pml4_phys) {
-            proc->page_table = g_build_pml4_phys;
-            proc->cr3        = g_build_pml4_phys;
+        uint64_t build_pml4_phys = g_build_pml4_phys[process_build_cpu()];
+        if (build_pml4_phys) {
+            proc->page_table = build_pml4_phys;
+            proc->cr3        = build_pml4_phys;
         } else {
             uint64_t new_pml4_phys = paging_create_process_pml4();
             if (!new_pml4_phys) {
                 COM_LOG_ERROR(COM1_PORT, "Failed to create process page table");
                 if (proc->argv) free_argv(proc->argc, proc->argv);
                 kfree(proc->kernel_stack);
+                process_release_pid(pid);
                 kfree(proc);
                 return NULL;
             }
@@ -414,6 +445,7 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
             COM_LOG_ERROR(COM1_PORT, "Failed to allocate user stack");
             if (proc->argv) free_argv(proc->argc, proc->argv);
             kfree(proc->kernel_stack);
+            process_release_pid(pid);
             kfree(proc);
             return NULL;
         }
@@ -434,6 +466,7 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
             for (size_t p = 0; p < pages; p++) phys_free_frame(phys_base + p * PAGE_SIZE);
             if (proc->argv) free_argv(proc->argc, proc->argv);
             kfree(proc->kernel_stack);
+            process_release_pid(pid);
             kfree(proc);
             return NULL;
         }
@@ -449,6 +482,7 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
             for (size_t p = 0; p < pages; p++) phys_free_frame(phys_base + p * PAGE_SIZE);
             if (proc->argv) free_argv(proc->argc, proc->argv);
             kfree(proc->kernel_stack);
+            process_release_pid(pid);
             kfree(proc);
             return NULL;
         }
@@ -538,6 +572,7 @@ argv_stack_done:;
         COM_LOG_ERROR(COM1_PORT, "Failed to allocate FPU state");
         if (proc->argv) free_argv(proc->argc, proc->argv);
         kfree(proc->kernel_stack);
+        process_release_pid(pid);
         kfree(proc);
         return NULL;
     }
@@ -557,9 +592,10 @@ argv_stack_done:;
         proc->context.rbx = 0;
     }
 
-    if (current) {
-        proc->current_slot = current->current_slot;
-        strncpy(proc->cwd, (const char *)current->cwd, sizeof(proc->cwd) - 1);
+    process_t *creator = process_get_current();
+    if (creator) {
+        proc->current_slot = creator->current_slot;
+        strncpy(proc->cwd, (const char *)creator->cwd, sizeof(proc->cwd) - 1);
         proc->cwd[sizeof(proc->cwd) - 1] = 0;
     } else {
         proc->current_slot = -1;
@@ -592,7 +628,7 @@ argv_stack_done:;
 
 #ifdef PROCESS_YIELD_DEBUG
 void process_yield_debug(void) {
-    process_t *cp = (process_t *)current;
+    process_t *cp = process_get_current();
     if (!cp) return;
     if (kernel_debug_is_on()) {
         com_write_string(COM1_PORT, "[YIELD] Process ");

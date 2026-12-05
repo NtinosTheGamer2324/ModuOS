@@ -40,7 +40,7 @@ int   fflush(FILE *f);
 void  setbuf(FILE *f, char *buf);
 int   setvbuf(FILE *f, char *buf, int mode, size_t size);
 int   remove(const char *path);
-int   rename(const char *from, const char *to);   /* ENOSYS on ModuOS for now */
+int   rename(const char *from, const char *to);
 FILE *tmpfile(void);
 char *tmpnam(char *s);
 

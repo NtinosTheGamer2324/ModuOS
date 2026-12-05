@@ -13,6 +13,7 @@
 #include "moduos/kernel/interrupts/irq.h"
 #include "moduos/kernel/interrupts/pic.h"
 #include "moduos/kernel/interrupts/timer.h"
+#include "moduos/arch/AMD64/apic/apic.h"
 #include "moduos/kernel/interrupts/fault.h"
 #include "moduos/drivers/Drive/ATA/ata.h"
 #include "moduos/drivers/Drive/SATA/SATA.h"
@@ -38,6 +39,7 @@
 #include "moduos/kernel/mdinit.h"
 #include <stdint.h>
 #include "moduos/kernel/debug.h"
+#include "moduos/kernel/power/power.h"
 
 int acpi_initialized;
 int boot_drive_index = -1;  // Global to store boot drive
@@ -603,6 +605,10 @@ void kernel_main(uint64_t mb2_ptr)
             pithz_arg += 8; 
             pit_hz = (uint32_t)atoi(pithz_arg);
             if (pit_hz == 0) pit_hz = 100; // safety fallback if parse fails
+        }
+
+        if (cmdline_has_token(cmdline, "noapic")) {
+            apic_set_disabled(1);
         }
 
     } else {

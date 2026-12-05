@@ -339,6 +339,10 @@ typedef struct sqrm_kernel_api {
     /* SQRM services (exports) */
     int (*sqrm_service_register)(const char *service_name, const void *api_ptr, size_t api_size);
     const void* (*sqrm_service_get)(const char *service_name, size_t *out_size);
+
+    /* NET firmware sidecar access, limited to SQRM_MODULE_DIR. */
+    int (*fs_read_module_file)(const char *filename, void *buffer,
+                               size_t capacity, size_t *bytes_read);
 } sqrm_kernel_api_t;
 
 typedef int (*sqrm_module_init_fn)(const sqrm_kernel_api_t *api);

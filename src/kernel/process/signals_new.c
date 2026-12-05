@@ -10,7 +10,7 @@
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/errno.h"
 
-extern volatile uint64_t g_syscall_entry_rbp;
+extern uint64_t syscall_get_entry_rbp(void);
 
 typedef struct {
     uint64_t restorer;
@@ -170,25 +170,31 @@ int fault_try_deliver_user_signal(uint64_t vector, uint64_t error_code,
 
 int send_signal(uint32_t pid, int sig) {
     if (pid == 0 || sig < 0 || sig >= 64) return -EINVAL;
+    if (pid >= MAX_PROCESSES) return -ESRCH;
 
-    process_t *p = process_find(pid);
+    uint64_t table_flags;
+    process_table_lock_irqsave(&table_flags);
+    process_t *p = process_table[pid];
     if (!p || p->state == PROCESS_STATE_UNUSED ||
         p->state == PROCESS_STATE_EMBRYO ||
-        p->state == PROCESS_STATE_ZOMBIE)
+        p->state == PROCESS_STATE_ZOMBIE) {
+        process_table_unlock_irqrestore(table_flags);
         return -ESRCH;
-
-    if (sig == 0) return 0;
-
-    p->pending_signals |= (1ULL << sig);
-    if (p->state == PROCESS_STATE_SLEEPING) {
-        p->state = PROCESS_STATE_RUNNABLE;
-        scheduler_add(p);
     }
+
+    if (sig == 0) {
+        process_table_unlock_irqrestore(table_flags);
+        return 0;
+    }
+
+    __atomic_fetch_or(&p->pending_signals, 1ULL << sig, __ATOMIC_RELEASE);
+    scheduler_wake_process_locked(p);
+    process_table_unlock_irqrestore(table_flags);
     return 0;
 }
 
 uint64_t do_signal(int sig, uint64_t handler) {
-    process_t *p = (process_t *)current;
+    process_t *p = process_get_current();
     if (!p || sig < 1 || sig >= 64 || sig == SIGKILL || sig == SIGSTOP)
         return (uint64_t)-1;
 
@@ -230,7 +236,7 @@ uint64_t sys_rt_sigreturn(void) {
     process_t *p = process_get_current();
     if (!p || !p->signal_in_handler) return (uint64_t)-EINVAL;
 
-    uint64_t *saved = (uint64_t *)(uintptr_t)g_syscall_entry_rbp;
+    uint64_t *saved = (uint64_t *)(uintptr_t)syscall_get_entry_rbp();
     if (!saved || saved[18] < sizeof(uint64_t))
         return (uint64_t)-EINVAL;
     uint64_t user_frame_address = saved[18] - sizeof(uint64_t);
@@ -291,32 +297,36 @@ uint64_t sys_rt_sigreturn(void) {
 }
 
 void check_signals(void) {
-    process_t *p = (process_t *)current;
+    process_t *p = process_get_current();
     if (!p || p->signal_in_handler) return;
 
-    uint64_t pending = p->pending_signals & ~p->blocked_signals;
+    uint64_t pending = __atomic_load_n(&p->pending_signals, __ATOMIC_ACQUIRE) &
+                       ~p->blocked_signals;
     if (!pending) return;
 
     for (int sig = 1; sig < 64; sig++) {
         if (!(pending & (1ULL << sig))) continue;
         uint64_t handler = p->signal_actions[sig].handler;
         if (handler == SIGNAL_IGNORE) {
-            p->pending_signals &= ~(1ULL << sig);
+            __atomic_fetch_and(&p->pending_signals, ~(1ULL << sig),
+                               __ATOMIC_ACQ_REL);
             continue;
         }
 
         if (handler == SIGNAL_DEFAULT && sig == SIGCHLD) {
-            p->pending_signals &= ~(1ULL << sig);
+            __atomic_fetch_and(&p->pending_signals, ~(1ULL << sig),
+                               __ATOMIC_ACQ_REL);
             continue;
         }
         if (handler == SIGNAL_DEFAULT) {
-            p->pending_signals &= ~(1ULL << sig);
+            __atomic_fetch_and(&p->pending_signals, ~(1ULL << sig),
+                               __ATOMIC_ACQ_REL);
             com_write_string(COM1_PORT, "[SIGNAL] Default action - terminating\n");
             do_exit(sig == SIGKILL || sig == SIGTERM ? -sig : 128 + sig);
             return;
         }
 
-        uint64_t *saved = (uint64_t *)(uintptr_t)g_syscall_entry_rbp;
+        uint64_t *saved = (uint64_t *)(uintptr_t)syscall_get_entry_rbp();
         if (!saved) return;
 
         fault_saved_regs_t regs = {
@@ -354,7 +364,8 @@ void check_signals(void) {
         saved[12] = regs.r13;
         saved[13] = regs.r14;
         saved[14] = regs.r15;
-        p->pending_signals &= ~(1ULL << sig);
+        __atomic_fetch_and(&p->pending_signals, ~(1ULL << sig),
+                           __ATOMIC_ACQ_REL);
         return;
     }
 }

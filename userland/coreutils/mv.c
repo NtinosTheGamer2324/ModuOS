@@ -1,6 +1,6 @@
 // mv.c — move (rename) a file
-// Cross-filesystem moves are handled as copy + unlink since the kernel
-// has no dedicated rename/mv syscall.
+// Uses the rename syscall when source and destination share a filesystem;
+// cross-filesystem moves fall back to copy + unlink.
 
 #include "../libc/libc.h"
 
@@ -13,6 +13,13 @@ int md_main(long argc, char **argv)
 
     const char *src = argv[1];
     const char *dst = argv[2];
+
+    if (rename(src, dst) == 0) return 0;
+
+    if (errno != EXDEV) {
+        printf("mv: cannot move '%s' to '%s' (errno=%d)\n", src, dst, errno);
+        return 1;
+    }
 
     int in = open(src, O_RDONLY, 0);
     if (in < 0) {

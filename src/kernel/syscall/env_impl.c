@@ -70,7 +70,7 @@ static int env_set_kv(process_t *p, const char *kv) {
 }
 
 int sys_putenv(const char *user_kv) {
-    process_t *p = process_get_current();
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return -EACCES;
     if (!user_kv) return -EFAULT;
 
@@ -140,7 +140,7 @@ static int envlist_write(process_t *p, size_t start_off, char *user_buf, size_t 
 }
 
 int sys_envlist(char *user_buf, size_t buflen) {
-    process_t *p = process_get_current();
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return -EACCES;
     if (!user_buf || buflen == 0) return -EINVAL;
 
@@ -164,7 +164,7 @@ int sys_envlist(char *user_buf, size_t buflen) {
 }
 
 int sys_envlist2(size_t *user_off_inout, char *user_buf, size_t buflen) {
-    process_t *p = process_get_current();
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return -EACCES;
     if (!user_off_inout || !user_buf || buflen == 0) return -EINVAL;
 
@@ -182,7 +182,7 @@ int sys_envlist2(size_t *user_off_inout, char *user_buf, size_t buflen) {
 int sys_unsetenv(const char *user_key);
 
 int sys_unsetenv(const char *user_key) {
-    process_t *p = process_get_current();
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return -EACCES;
     if (!user_key) return -EFAULT;
 
@@ -208,7 +208,7 @@ int sys_unsetenv(const char *user_key) {
 }
 
 int sys_getenv(const char *user_key, char *user_buf, size_t buflen) {
-    process_t *p = process_get_current();
+    process_t *p = process_group_leader(process_get_current());
     if (!p || !p->is_user) return -EACCES;
     if (!user_key) return -EFAULT;
 

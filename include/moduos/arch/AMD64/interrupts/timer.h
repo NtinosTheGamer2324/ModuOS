@@ -16,6 +16,13 @@ void timer_tick_from_apic(void);
 // Enable/disable APIC-driven tick (disables PIT tick increment to avoid double counting).
 void timer_set_apic_enabled(int enabled);
 
+/*
+ * Moves the system tick from the PIT to the LAPIC timer at the same rate
+ * (pit_hz). Returns 0 on success; on failure the PIT keeps ticking.
+ */
+int timer_apic_init(void);
+int timer_is_apic(void);
+
 /* Helpers */
 uint64_t ticks_to_ms(uint64_t ticks);
 uint64_t ms_to_ticks(uint64_t ms);

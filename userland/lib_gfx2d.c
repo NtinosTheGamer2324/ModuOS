@@ -20,6 +20,16 @@
  *      malloc a local buffer instead.  The kernel can read userspace pages
  *      during write(), so BLIT_BUF still works on the copy-batch path.
  *
+ * Render targets (backbuffers)
+ * ────────────────────────────
+ *   gfx2d_alloc_surface  — MVC3_CMD_ALLOC_SURFACE + MAP_BUF + dev_mmap.
+ *   gfx2d_set_target     — queues MVC3_OP_SET_TARGET through the same
+ *                          ring / copy-batch path as the draw ops, so the
+ *                          kernel switches targets at exactly the right point
+ *                          in the command stream.
+ *   gfx2d_present_surface— SET_TARGET(screen) + BLIT_BUF + SET_TARGET(prev)
+ *                          + flush.
+ *
  * Handle width
  * ────────────
  * All handles exposed in the public API are now uint64_t so that addresses
@@ -309,6 +319,43 @@ int gfx2d_flush(gfx2d_t *g, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 
 /* ── Buffer management ─────────────────────────────────────────────── */
 
+/*
+ * Ask the kernel to map the buffer identified by `kva` and mmap it into this
+ * process.  On success fills b->user_va / b->kva_mapped and returns 0.
+ */
+static int map_kernel_buf(gfx2d_t *g, gfx2d_buf_t *b, uint64_t kva,
+                          uint32_t map_bytes) {
+    mvc3_map_buf_req_t mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    hdr_init(&mreq.hdr, MVC3_CMD_MAP_BUF, sizeof(mreq));
+    mreq.handle = kva;
+
+    mvc3_map_buf_resp_t mresp;
+    memset(&mresp, 0, sizeof(mresp));
+
+    if (write_full(g->fd, &mreq, sizeof(mreq)) != 0 ||
+        read_full(g->fd, &mresp, sizeof(mresp)) != 0 ||
+        mresp.hdr.magic != MVC3_MAGIC || mresp.user_addr == 0)
+        return -1;
+
+    void *va = dev_mmap(g->fd, NULL, map_bytes, 3, 0,
+                        MVC3_OFF_BUF_BASE + kva);
+    if (va == MAP_FAILED) return -1;
+
+    b->user_va    = va;
+    b->kva_mapped = 1;
+    return 0;
+}
+
+static gfx2d_buf_t *find_buf(gfx2d_t *g, uint64_t handle) {
+    void *va = (void *)(uintptr_t)handle;
+    if (!va) return NULL;
+    for (uint32_t i = 0; i < g->n_bufs; i++) {
+        if (g->bufs[i].user_va == va) return &g->bufs[i];
+    }
+    return NULL;
+}
+
 int gfx2d_alloc_buf(gfx2d_t *g, uint32_t size_bytes, uint32_t fmt,
                     uint64_t *out_handle, uint32_t *out_pitch)
 {
@@ -337,28 +384,11 @@ int gfx2d_alloc_buf(gfx2d_t *g, uint32_t size_bytes, uint32_t fmt,
     b->pitch      = resp.pitch ? resp.pitch : size_bytes / 4u;
 
     /* Attempt zero-copy: map the kernel buffer into this process via dev_mmap. */
-    mvc3_map_buf_req_t mreq;
-    memset(&mreq, 0, sizeof(mreq));
-    hdr_init(&mreq.hdr, MVC3_CMD_MAP_BUF, sizeof(mreq));
-    mreq.handle = resp.handle;
+    b->is_surface = 0;
+    b->width      = 0;
+    b->height     = 0;
 
-    mvc3_map_buf_resp_t mresp;
-    memset(&mresp, 0, sizeof(mresp));
-
-    int mapped = 0;
-    if (write_full(g->fd, &mreq, sizeof(mreq)) == 0 &&
-        read_full(g->fd, &mresp, sizeof(mresp)) == 0 &&
-        mresp.hdr.magic == MVC3_MAGIC && mresp.user_addr != 0) {
-        void *va = dev_mmap(g->fd, NULL, size_bytes, 3, 0,
-                            MVC3_OFF_BUF_BASE + resp.handle);
-        if (va != MAP_FAILED) {
-            b->user_va    = va;
-            b->kva_mapped = 1;
-            mapped = 1;
-        }
-    }
-
-    if (!mapped) {
+    if (map_kernel_buf(g, b, resp.handle, size_bytes) != 0) {
         b->user_va    = malloc(size_bytes);
         b->kva_mapped = 0;
         if (!b->user_va) return -ENOMEM;
@@ -401,6 +431,99 @@ int gfx2d_map_buf(gfx2d_t *g, uint64_t handle,
     if (out_pitch) *out_pitch = 0;
     if (out_fmt)   *out_fmt   = 0;
     return -EINVAL;
+}
+
+/* ── Render targets ────────────────────────────────────────────────── */
+
+int gfx2d_alloc_surface(gfx2d_t *g, uint32_t width, uint32_t height,
+                        uint64_t *out_handle, uint32_t *out_pitch)
+{
+    if (!g || !out_handle || !out_pitch || !width || !height) return -EINVAL;
+    if (g->n_bufs >= GFX2D_MAX_BUFS) return -ENOMEM;
+
+    mvc3_alloc_surface_req_t req;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_ALLOC_SURFACE, sizeof(req));
+    req.width  = width;
+    req.height = height;
+    req.fmt    = MVC3_SURFACE_FMT_ARGB8888;
+
+    if (write_full(g->fd, &req, sizeof(req)) != 0) return -EIO;
+
+    mvc3_alloc_surface_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    if (read_full(g->fd, &resp, sizeof(resp)) != 0) return -EIO;
+    if (resp.hdr.magic != MVC3_MAGIC || resp.handle == 0) return -ENOMEM;
+
+    gfx2d_buf_t *b = &g->bufs[g->n_bufs];
+    memset(b, 0, sizeof(*b));
+    b->kva        = resp.handle;
+    b->size_bytes = resp.size_bytes;
+    b->pitch      = resp.pitch;
+    b->fmt        = MVC3_SURFACE_FMT_ARGB8888;
+    b->is_surface = 1;
+    b->width      = width;
+    b->height     = height;
+
+    /* No malloc fallback: only kernel-owned memory can be a render target. */
+    if (map_kernel_buf(g, b, resp.handle, resp.pitch * height) != 0)
+        return -ENOSYS;
+
+    g->n_bufs++;
+    *out_handle = (uint64_t)(uintptr_t)b->user_va;
+    *out_pitch  = b->pitch;
+    return 0;
+}
+
+int gfx2d_set_target(gfx2d_t *g, uint64_t handle) {
+    if (!g) return -EINVAL;
+
+    if (handle != GFX2D_TARGET_SCREEN) {
+        gfx2d_buf_t *b = find_buf(g, handle);
+        if (!b || !b->is_surface) return -EINVAL;
+    }
+
+    mvc3_ring_slot_t slot;
+    memset(&slot, 0, sizeof(slot));
+    slot.op                 = MVC3_OP_SET_TARGET;
+    slot.u.set_target.handle = handle;
+
+    int rc = enqueue_slot(g, &slot);
+    if (rc == 0) g->target = handle;
+    return rc;
+}
+
+uint64_t gfx2d_get_target(const gfx2d_t *g) {
+    return g ? g->target : GFX2D_TARGET_SCREEN;
+}
+
+int gfx2d_present_surface(gfx2d_t *g, uint64_t handle,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    if (!g) return -EINVAL;
+    gfx2d_buf_t *b = find_buf(g, handle);
+    if (!b || !b->is_surface) return -EINVAL;
+
+    if (w == 0 || h == 0) {
+        x = 0; y = 0;
+        w = b->width;
+        h = b->height;
+    }
+
+    const uint64_t prev = g->target;
+
+    int rc = gfx2d_set_target(g, GFX2D_TARGET_SCREEN);
+    if (rc == 0)
+        rc = gfx2d_blit_buf(g, handle, x, y, x, y, w, h, b->pitch, b->fmt);
+
+    /* Restore even when the blit failed so the caller's target is unchanged. */
+    if (prev != GFX2D_TARGET_SCREEN) {
+        int rc2 = gfx2d_set_target(g, prev);
+        if (rc == 0) rc = rc2;
+    }
+    if (rc != 0) return rc;
+
+    return gfx2d_flush(g, x, y, w, h);
 }
 
 /* ── Cursor ────────────────────────────────────────────────────────── */

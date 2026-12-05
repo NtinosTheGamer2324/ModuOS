@@ -25,7 +25,7 @@ typedef enum {
 
 // SATA Device Information
 typedef struct {
-    uint8_t port;                    // AHCI port number
+    uint8_t port;                    // Encoded AHCI controller/port device ID
     uint8_t present;                 // Device present flag
     sata_device_type_t type;         // Device type
     sata_device_status_t status;     // Current status
@@ -59,7 +59,7 @@ typedef struct {
     uint8_t initialized;             // Is SATA subsystem initialized?
     uint8_t ahci_available;          // Is AHCI controller available?
     uint8_t device_count;            // Number of detected devices
-    sata_device_t devices[32];       // Array of SATA devices (max 32)
+    sata_device_t devices[128];      // Up to four AHCI controllers
 } sata_info_t;
 
 // ===========================================================================
@@ -82,7 +82,7 @@ sata_info_t* sata_get_info(void);
 // Device Access
 // ===========================================================================
 
-// Get device by port number
+// Get device by encoded AHCI controller/port device ID
 sata_device_t* sata_get_device(uint8_t port);
 
 // Get first available device
@@ -98,7 +98,7 @@ int sata_device_ready(uint8_t port);
 // Read/Write Operations
 // ===========================================================================
 
-// Read sectors from device (blocking)
+// Read sectors from device ID (blocking)
 // Returns 0 on success, negative on error
 int sata_read(uint8_t port, uint64_t lba, uint32_t count, void *buffer);
 

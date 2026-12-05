@@ -21,7 +21,7 @@
  *   - opendir/readdir/closedir + stat()->is_directory,  same as ls.c/rm.c
  *   - mkdir(),                                          same as mkdir.c
  *   - unlink()/rmdir() (recursive delete),               same as rm.c
- *   - copy-then-unlink for "move" (no rename syscall),   same as mv.c
+ *   - rename() for "move", copy-then-unlink fallback,    same as mv.c
  *
  * Destructive actions (Delete) require a typed "yes" in the same
  * confirm-field flow mdparted_gui.c uses — a stray click can never
@@ -477,8 +477,8 @@ static void set_status(const char *text, uint32_t col) {
 /* -- Filesystem operations --------------------------------------------
  * Same syscall-level semantics as the console tools: opendir/readdir/
  * closedir + stat() (ls.c, rm.c), mkdir() (mkdir.c), unlink()/rmdir()
- * (rm.c's recursive delete), and copy-then-unlink for moves (mv.c) —
- * there is no rename syscall in this kernel.
+ * (rm.c's recursive delete), and rename() with a copy-then-unlink
+ * fallback for moves (mv.c).
  */
 
 static int entry_cmp_dirs_first(const entry_t *a, const entry_t *b) {

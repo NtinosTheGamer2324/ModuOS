@@ -2,7 +2,6 @@
 #include "moduos/drivers/Drive/ATA/atapi.h"
 #include "moduos/kernel/io/io.h"
 #include "moduos/kernel/interrupts/irq.h"
-#include "moduos/kernel/interrupts/pic.h"
 #include "moduos/kernel/memory/string.h"
 #include "moduos/drivers/graphics/VGA.h"
 #include <stdint.h>
@@ -195,18 +194,16 @@ static int ata_identify_drive(int drive_index) {
  *
  * The handler:
  *  - checks if there's a pending request on that channel
- *  - if none: send EOI and return
+ *  - if none: return
  *  - if pending and DRQ: performs ata_insw(...) for 256 words (512 bytes)
  *  - sets pending.completed=1 on success or -1 on error
  *  - marks pending.active = 0 (no longer in-flight)
- *  - sends PIC EOI before returning
  */
-static void ata_irq_handler_common(int channel, int irq) {
+static void ata_irq_handler_common(int channel) {
     uint16_t base = (channel == 0) ? ATA_PRIMARY_BASE : ATA_SECONDARY_BASE;
 
     if (!pending[channel].active) {
-        /* spurious or unexpected interrupt; ack and return */
-        pic_send_eoi(irq);
+        /* spurious or unexpected interrupt */
         return;
     }
 
@@ -216,7 +213,6 @@ static void ata_irq_handler_common(int channel, int irq) {
     if (status & ATA_SR_ERR) {
         pending[channel].completed = -1;
         pending[channel].active = 0;
-        pic_send_eoi(irq);
         return;
     }
 
@@ -225,7 +221,6 @@ static void ata_irq_handler_common(int channel, int irq) {
         ata_insw(base, pending[channel].buffer, 256);
         pending[channel].completed = 1;
         pending[channel].active = 0;
-        pic_send_eoi(irq);
         return;
     }
 
@@ -233,13 +228,12 @@ static void ata_irq_handler_common(int channel, int irq) {
      * mark error after a small fallback. */
     pending[channel].completed = -1;
     pending[channel].active = 0;
-    pic_send_eoi(irq);
     return;
 }
 
 /* Per-channel wrappers installed with irq_install_handler */
-static void ata_irq_primary(void)  { ata_irq_handler_common(0, 14); }
-static void ata_irq_secondary(void){ ata_irq_handler_common(1, 15); }
+static void ata_irq_primary(void)  { ata_irq_handler_common(0); }
+static void ata_irq_secondary(void){ ata_irq_handler_common(1); }
 
 /* Public API: initialization */
 int ata_init(void) {

@@ -29,6 +29,15 @@ extern fault_handler_machine_check
 extern fault_handler_simd_exception
 extern fault_try_deliver_user_signal
 
+; Exceptions can arrive with any kernel stack alignment. C handlers still
+; require a 16-byte aligned call site under the SysV AMD64 ABI.
+%macro CALL_C_ALIGNED 1
+    mov rbx, rsp
+    and rsp, -16
+    call %1
+    mov rsp, rbx
+%endmacro
+
 ; Save/restore all general purpose registers.
 ; (We intentionally do not touch segment registers here.)
 %macro PUSH_GPRS 0
@@ -82,7 +91,7 @@ fault_stub_%1:
     xor esi, esi
     mov edi, %1
     mov rcx, rsp
-    call fault_try_deliver_user_signal
+    CALL_C_ALIGNED fault_try_deliver_user_signal
     test eax, eax
     jnz %%signal_delivered
 
@@ -100,7 +109,7 @@ fault_stub_%1:
     mov qword [rsp + 24], 0
 
     mov rdi, rsp
-    call %2
+    CALL_C_ALIGNED %2
 
     add rsp, 32
     jmp %%restore
@@ -126,7 +135,7 @@ fault_stub_%1:
     lea rdx, [rsp + 128]
     mov edi, %1
     mov rcx, rsp
-    call fault_try_deliver_user_signal
+    CALL_C_ALIGNED fault_try_deliver_user_signal
     test eax, eax
     jnz %%signal_delivered
 
@@ -145,7 +154,7 @@ fault_stub_%1:
     mov qword [rsp + 24], 0
 
     mov rsi, rsp                ; frame* (arg1)
-    call %2
+    CALL_C_ALIGNED %2
 
     add rsp, 32
     jmp %%restore
@@ -176,7 +185,7 @@ fault_stub_14:
     mov [rsp + 16], rsi
     mov qword [rsp + 24], 0
     mov rsi, rsp
-    call fault_handler_page_fault
+    CALL_C_ALIGNED fault_handler_page_fault
     add rsp, 32
     POP_GPRS
     add rsp, 8

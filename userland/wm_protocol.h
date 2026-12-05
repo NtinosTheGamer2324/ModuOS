@@ -164,6 +164,12 @@ typedef struct {
     volatile uint32_t head; /* mdw writes here */
     volatile uint32_t tail; /* client writes here (after consuming) */
     wm_mouse_event_t  events[WM_MOUSE_RING_SIZE];
+    /* Bumped by mdw every time this window's pixel buffer is reallocated
+     * (resize / maximize / restore / fullscreen). Lives at the END of the
+     * struct so the event layout is unchanged. A client compares it with the
+     * value it last saw -- a plain memory read, no mailbox round trip -- and
+     * only then does the (expensive) WM_CMD_LIST_WINDOWS remap. */
+    volatile uint32_t gen;
 } wm_mouse_ring_t;
 
 /* Client side: pop one mouse event. Returns 1 and fills *out, or 0 if
@@ -256,6 +262,11 @@ static inline void wm_mouse_ring_push(wm_mouse_ring_t *ring, const wm_mouse_even
  * fields are ignored entirely for this command. */
 #define WM_CMD_LIST_WINDOWS  13
 
+/* -> req.win_id = the lock window, req.x/y/w/h = the 128-bit token given at
+ * CREATE. Removes the lock surface and hands focus back. Fails (and the
+ * screen stays locked) on a wrong token or if win_id isn't the lock. */
+#define WM_CMD_UNLOCK        15
+
 /* CREATE flags */
 #define WM_FLAG_HAS_ALPHA (1u << 0) /* set if content pixels can have a<255.
                                         Unset (default) lets the compositor
@@ -280,6 +291,73 @@ static inline void wm_mouse_ring_push(wm_mouse_ring_t *ring, const wm_mouse_even
                                         desktop-shell app); mdw does not enforce
                                         single-instance, so a second one will just
                                         stack invisibly behind the first. */
+
+#define WM_FLAG_POPUP     (1u << 3) /* chrome-less, fixed-position popup (Start menu,
+                                        context menu, tooltip-ish things). Placed at the
+                                        exact screen position in req.x/req.y (clamped so it
+                                        stays fully on screen) with req.w/req.h as its size.
+                                        Drawn above every normal window AND above docks, but
+                                        below the cursor. It:
+                                          - takes keyboard focus on creation (the previously
+                                            focused window gets focus back when it closes),
+                                          - never appears in the normal z-order / Tab cycle,
+                                          - can't be moved, resized, minimized, maximized or
+                                            fullscreened,
+                                          - is auto-dismissed by mdw on any mouse press
+                                            outside both the popup and its OWNER, so a click-
+                                            away closes a menu without the client having to
+                                            watch for it. The owner is req.win_id (the win_id
+                                            of the window that opens the popup, e.g. the
+                                            taskbar's dock): presses on the owner are
+                                            delivered to the owner instead of dismissing, so
+                                            the owner can implement "click Start again to
+                                            close" without racing mdw. Closing the owner
+                                            closes its popups too.
+                                        Listed by WM_CMD_LIST_WINDOWS with is_popup=1 (and
+                                        is_dock=0), so a taskbar must skip is_popup entries.
+                                        Use wm_popup_create() below. */
+
+/* Titlebar button flags (normal windows only; ignored for DOCK/DESKTOP/POPUP,
+ * which have no titlebar at all). Each flag removes one titlebar button; the
+ * remaining buttons are packed right-to-left (close, maximize, minimize), so
+ * hiding one never leaves a gap. mdw also REFUSES the matching command for
+ * that window (WM_CMD_MINIMIZE / WM_CMD_MAXIMIZE+WM_CMD_FULLSCREEN), so a
+ * taskbar or another client can't bypass the missing button. The window
+ * keeps its titlebar, so it can still be dragged and shows its title.
+ * WM_CMD_CLOSE issued by the window's own client is never blocked --
+ * WM_FLAG_NO_CLOSE only removes the X button (the app is expected to offer
+ * its own Close/OK/Cancel, like a modal dialog). */
+#define WM_FLAG_NO_MAXIMIZE (1u << 4) /* no maximize button; can't be maximized/fullscreened */
+#define WM_FLAG_NO_MINIMIZE (1u << 5) /* no minimize button; can't be minimized */
+#define WM_FLAG_NO_CLOSE    (1u << 6) /* no close (X) button */
+/* Classic dialog box: titlebar + close button only. */
+#define WM_FLAG_DIALOG      (WM_FLAG_NO_MAXIMIZE | WM_FLAG_NO_MINIMIZE)
+/* Titlebar with no buttons at all (title + drag only). */
+#define WM_FLAG_NO_BUTTONS  (WM_FLAG_NO_MAXIMIZE | WM_FLAG_NO_MINIMIZE | WM_FLAG_NO_CLOSE)
+
+/* -- Screen lock -------------------------------------------------------
+ * WM_FLAG_LOCK creates the lock surface: a chrome-less window that covers the
+ * whole screen (req.w/req.h are NOT a size, see the token below), is drawn
+ * above everything incl. docks/popups, and while it exists mdw
+ *   - sends ALL mouse and keyboard input to it and to nothing else,
+ *   - stops feeding windowless key feeds (hotkey daemons, key loggers),
+ *   - ignores Tab window switching,
+ *   - refuses FOCUS/MOVE/MINIMIZE/MAXIMIZE/RESTORE/FULLSCREEN/RESIZE, new
+ *     popups and a second lock,
+ *   - stops drawing every other window (nothing underneath is composited),
+ *   - never reclaims the lock when its owner dies (fail closed).
+ * It can only be removed with WM_CMD_UNLOCK + the right token; WM_CMD_CLOSE on
+ * it is refused. It is listed by WM_CMD_LIST_WINDOWS with is_popup=1 so
+ * taskbars skip it, and the owner needs that entry for its own remap check.
+ *
+ * TOKEN: a non-zero 128-bit secret chosen by the locker, carried in
+ * req.x, req.y, req.w, req.h of CREATE and again of UNLOCK. mdw scrubs the
+ * mailbox request after handling either. Be honest about what this buys:
+ * the mailbox has no caller identity, so a process that maps the mailbox
+ * and catches the request in the instant before mdw handles it could read
+ * the token. This stops a walk-up user and ordinary apps, not hostile code
+ * already running in the session. */
+#define WM_FLAG_LOCK        (1u << 7)
 
 /* CREATE, WM_FLAG_DOCK only: which screen edge to pin to. The window is
  * stretched to span that whole edge; w (top/bottom) or h (left/right) is
@@ -310,7 +388,8 @@ static inline void wm_mouse_ring_push(wm_mouse_ring_t *ring, const wm_mouse_even
 
 typedef struct {
     int32_t  cmd;
-    int32_t  win_id;   /* ignored for CREATE/LIST_WINDOWS; required for everything else */
+    int32_t  win_id;   /* ignored for CREATE/LIST_WINDOWS (except CREATE with WM_FLAG_POPUP,
+                           where it names the owner window); required for everything else */
     uint32_t w, h;     /* CREATE: window content size (px), or dock thickness (see
                            WM_FLAG_DOCK above).
                            DAMAGE: dirty rect size, content-space.
@@ -356,6 +435,11 @@ typedef struct {
     uint64_t shm_size; /* current content SHM segment size */
     char     shm_name[64]; /* current content SHM segment name */
     char     title[64];
+    int32_t  is_popup; /* 1 if created with WM_FLAG_POPUP. Appended last, like every
+                          other late addition to this struct. */
+    uint32_t chrome_flags; /* the WM_FLAG_NO_MAXIMIZE/NO_MINIMIZE/NO_CLOSE bits the window
+                              was created with (0 for none). A taskbar can use this to
+                              skip minimize-on-click for WM_FLAG_NO_MINIMIZE windows. */
 } wm_win_info_t;
 
 typedef struct {
@@ -644,6 +728,28 @@ static inline int wm_dock_create(wm_shm_t *mb, const char *title, uint32_t edge,
     return wm_ipc_call(mb, &req, out_resp, 3000);
 }
 
+/* Create a WM_FLAG_POPUP window at screen position (x,y) with content size
+ * w x h. owner_win_id is the win_id of the window opening it (your own
+ * dock/window): a mouse press anywhere outside the popup AND outside the
+ * owner makes mdw close the popup for you. Same success/fill-out contract
+ * as a normal CREATE: map resp.shm_name/key_shm_name/mouse_shm_name exactly
+ * as you would for a normal window. The popup's buffer is exactly w*h*4
+ * bytes (row stride = w). pid is your getpid(), so a crashed owner's popup
+ * gets reclaimed. */
+static inline int wm_popup_create(wm_shm_t *mb, const char *title, int x, int y,
+                                   int w, int h, int owner_win_id, uint32_t pid,
+                                   wm_response_t *out_resp) {
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_CREATE;
+    req.flags = WM_FLAG_POPUP;
+    req.x = x; req.y = y;
+    req.w = (uint32_t)w; req.h = (uint32_t)h;
+    req.win_id = owner_win_id;
+    req.pid = pid;
+    if (title) { size_t i = 0; while (title[i] && i + 1 < sizeof(req.title)) { req.title[i] = title[i]; i++; } req.title[i] = 0; }
+    return wm_ipc_call(mb, &req, out_resp, 3000);
+}
+
 /* Create the chrome-less, always-behind-everything, unfocusable full-
  * screen window a desktop-shell app draws its background/icons into. w/h
  * in the request are ignored (mdw always sizes it to the current screen,
@@ -658,4 +764,34 @@ static inline int wm_desktop_create(wm_shm_t *mb, const char *title, wm_response
     req.flags = WM_FLAG_DESKTOP;
     if (title) { size_t i = 0; while (title[i] && i + 1 < sizeof(req.title)) { req.title[i] = title[i]; i++; } req.title[i] = 0; }
     return wm_ipc_call(mb, &req, out_resp, 3000);
+}
+
+/* -- Screen lock helpers ------------------------------------------------
+ * token = 4 random 32-bit words (must not be all zero). */
+static inline int wm_lock_create(wm_shm_t *mb, const char *title, const uint32_t token[4],
+                                  wm_response_t *out_resp) {
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_CREATE;
+    req.flags = WM_FLAG_LOCK;
+    req.x = (int32_t)token[0]; req.y = (int32_t)token[1];
+    req.w = token[2];          req.h = token[3];
+    req.pid = (uint32_t)getpid();
+    if (title) { size_t i = 0; while (title[i] && i + 1 < sizeof(req.title)) { req.title[i] = title[i]; i++; } req.title[i] = 0; }
+    int rc = wm_ipc_call(mb, &req, out_resp, 3000);
+    volatile unsigned char *v = (volatile unsigned char *)&req;
+    for (size_t i = 0; i < sizeof(req); i++) v[i] = 0;
+    return rc;
+}
+
+static inline int wm_unlock(wm_shm_t *mb, int win_id, const uint32_t token[4]) {
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_UNLOCK; req.win_id = win_id;
+    req.x = (int32_t)token[0]; req.y = (int32_t)token[1];
+    req.w = token[2];          req.h = token[3];
+    wm_response_t resp;
+    int rc = wm_ipc_call(mb, &req, &resp, 3000);
+    volatile unsigned char *v = (volatile unsigned char *)&req;
+    for (size_t i = 0; i < sizeof(req); i++) v[i] = 0;
+    if (rc != 0) return -1;
+    return resp.success ? 0 : -1;
 }

@@ -1,19 +1,20 @@
 /*
  * getty.c - attach a login session to a virtual console.
  *
- *   getty <N|/path>      e.g.  getty 2     (runs on $/dev/tty2)
+ * getty <N|/path>      e.g.  getty 2     (runs on $/dev/tty2)
  *
  * Like Linux getty: become a session leader, open the tty, make it the
  * controlling terminal, point fd 0/1/2 at it and exec /Apps/login.sqr.
  * Respawns login when it exits.
  *
  * Autostart (/ModuOS/System64/auto/autostart), one line per extra console:
- *     start /Apps/getty.sqr 2
+ *     start /Apps/getty.sqr 2 --gui
  */
 #include "libc/libc.h"
 #include "libc/tty.h"
 
-#define LOGIN_PATH "/Apps/login.sqr"
+#define LOGIN_PATH     "/Apps/login.sqr"
+#define GUI_LOGIN_PATH "/Apps/mdwlogon.sqr"
 
 static void build_path(char *out, size_t sz, const char *arg) {
     if (arg[0] >= '1' && arg[0] <= '9' && arg[1] == 0) {
@@ -29,7 +30,18 @@ static void build_path(char *out, size_t sz, const char *arg) {
 }
 
 int md_main(long argc, char **argv) {
-    if (argc < 2) { printf("usage: getty <vt-number|device>\n"); return 1; }
+    if (argc < 2) { printf("usage: getty <vt-number|device> [--gui]\n"); return 1; }
+
+    /* Check for --gui flag in arguments */
+    const char *login_path = LOGIN_PATH;
+    for (int i = 2; i < argc; i++) {
+        if (argv[i] && argv[i][0] == '-' && argv[i][1] == '-' && 
+            argv[i][2] == 'g' && argv[i][3] == 'u' && argv[i][4] == 'i' && argv[i][5] == '\0') {
+            login_path = GUI_LOGIN_PATH;
+            break;
+        }
+    }
+
     char path[64];
     build_path(path, sizeof path, argv[1]);
 
@@ -44,9 +56,11 @@ int md_main(long argc, char **argv) {
             if (tty_set_ctty(fd) < 0) _exit(4);
             dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
             if (fd > 2) close(fd);
-            char *av[] = { (char *)LOGIN_PATH, NULL };
+            
+            char *av[] = { (char *)login_path, NULL };
             char *ev[] = { NULL };
-            execve(LOGIN_PATH, av, ev);
+            execve(login_path, av, ev);
+            printf("getty: execve %s failed (errno=%d)\n", login_path, errno);
             _exit(127);
         }
         int st = 0;

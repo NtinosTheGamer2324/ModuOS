@@ -38,7 +38,7 @@
 // ===========================================================================
 
 typedef struct {
-    uint8_t port_num;           // AHCI port number
+    uint8_t port_num;           // Encoded AHCI controller/port device ID
     uint8_t present;            // Device present flag
     uint8_t ready;              // Device ready (media present)
     
@@ -67,7 +67,7 @@ int satapi_init(void);
 // Shutdown SATAPI subsystem
 void satapi_shutdown(void);
 
-// Check if a port has a SATAPI device
+// Check if an encoded AHCI device ID has a SATAPI device
 int satapi_is_device(uint8_t port_num);
 
 // Get SATAPI device information

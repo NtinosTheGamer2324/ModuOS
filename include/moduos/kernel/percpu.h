@@ -8,6 +8,10 @@
  * Field order is intentionally 64-bit only so we can use fixed offsets in asm.
  */
 
+/* Upper bound on logical CPUs. Static per-CPU arrays and the GDT TSS slots
+ * are sized from this; xAPIC IDs must also fit in 8 bits. */
+#define SMP_MAX_CPUS 8
+
 typedef struct cpu_local {
     uint64_t self;            /* +0  : pointer to this struct */
     uint64_t cpu_num;         /* +8  : 0..n-1 */
@@ -18,6 +22,7 @@ typedef struct cpu_local {
     uint64_t user_rsp;        /* +48 : user RSP saved by SYSCALL */
     uint64_t user_rip;        /* +56 : user RIP saved by SYSCALL */
     uint64_t user_rflags;     /* +64 : user RFLAGS saved by SYSCALL */
+    uint64_t syscall_rbp;     /* +72 : syscall frame base (fork/signal) */
 } cpu_local_t;
 
 /* Offsets for assembly (must match struct layout) */
@@ -30,4 +35,5 @@ typedef struct cpu_local {
 #define CPU_LOCAL_OFF_USER_RSP        48
 #define CPU_LOCAL_OFF_USER_RIP        56
 #define CPU_LOCAL_OFF_USER_RFLAGS     64
+#define CPU_LOCAL_OFF_SYSCALL_RBP     72
 

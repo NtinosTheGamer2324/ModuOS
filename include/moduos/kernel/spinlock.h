@@ -33,6 +33,36 @@ static inline void cpu_relax(void) {
     __asm__ volatile("pause");
 }
 
+/*
+ * Deadlock diagnostics.  If a lock is still contended after ~2^27 spins
+ * (seconds, never a legitimate hold time), print its address and the caller
+ * straight to COM1 with raw port I/O (no locks, no allocations) and keep
+ * spinning.  Map the address with `nm kernel.elf | sort` to see which lock is
+ * wedged.  The raw output is unsynchronised, so lines from two CPUs may mix.
+ */
+static __attribute__((noinline, cold, unused)) void spin_stuck_report(const void *lock, const void *ra) {
+    static const char hex[] = "0123456789abcdef";
+    const char *msg = "\n[LOCK-STUCK] lock=0x";
+    uint64_t vals[2] = { (uint64_t)(uintptr_t)lock, (uint64_t)(uintptr_t)ra };
+    for (int pass = 0; pass < 2; pass++) {
+        for (const char *p = msg; *p; p++) {
+            uint8_t st;
+            do { __asm__ volatile("inb %1, %0" : "=a"(st) : "Nd"((uint16_t)0x3FD)); } while (!(st & 0x20));
+            __asm__ volatile("outb %0, %1" :: "a"((uint8_t)*p), "Nd"((uint16_t)0x3F8));
+        }
+        for (int i = 60; i >= 0; i -= 4) {
+            uint8_t st, c = (uint8_t)hex[(vals[pass] >> i) & 0xF];
+            do { __asm__ volatile("inb %1, %0" : "=a"(st) : "Nd"((uint16_t)0x3FD)); } while (!(st & 0x20));
+            __asm__ volatile("outb %0, %1" :: "a"(c), "Nd"((uint16_t)0x3F8));
+        }
+        msg = " caller=0x";
+        if (pass == 1) break;
+    }
+    uint8_t st;
+    do { __asm__ volatile("inb %1, %0" : "=a"(st) : "Nd"((uint16_t)0x3FD)); } while (!(st & 0x20));
+    __asm__ volatile("outb %0, %1" :: "a"((uint8_t)'\n'), "Nd"((uint16_t)0x3F8));
+}
+
 
 /* ===================== */
 /* Basic Locking         */
@@ -57,8 +87,11 @@ static inline void spinlock_lock(spinlock_t *l) {
             break;
 
         /* Contended path (relaxed spin) */
+        uint64_t spins = 0;
         while (__atomic_load_n(&l->v, __ATOMIC_RELAXED)) {
             cpu_relax();
+            if (__builtin_expect(++spins == (1ULL << 27), 0))
+                spin_stuck_report(l, __builtin_return_address(0));
         }
     }
 

@@ -1,431 +1,560 @@
-#include <stdint.h>
-#include <stddef.h> // offsetof
-#include <stddef.h>
-
 #include "moduos/kernel/sqrm.h"
-#include "moduos/kernel/errno.h"
+#include "moduos/kernel/events/events.h"
+#include "usbmaster/usbmaster_api.h"
+#include "usbmaster/usb_ep_lifecycle.h"
 
 /*
- * hid_sqrm.c
+ * Boot-protocol HID driver.
  *
- * Skeleton HID module (keyboard/mouse/etc.).
- * This typically depends on USB core (or could be generic for PS/2 etc.).
+ * Handled: boot keyboards and boot mice, keypad keys with Num Lock,
+ * stuck-input release when an endpoint is terminated, and reaping of
+ * dead interfaces through the optional "usbmaster_ep" stop service.
+ *
+ * Not handled (needs HID report-descriptor parsing and Event fields this
+ * driver does not have): arbitrary report formats and report IDs, mouse
+ * wheel and extra buttons beyond the 5 boot bits, alternative keyboard
+ * layouts (US only), AltGr, LED output reports, and devices that start
+ * after this module loads (USBMaster has no hotplug notification yet).
  */
 
-static const char * const g_hid_deps[] = {
-    "usb",
-};
+static const char *hid_deps[] = { "usbmaster" };
 
-SQRM_DEFINE_MODULE_V2(SQRM_TYPE_HID, "hid", 1, 0, (uint16_t)(sizeof(g_hid_deps)/sizeof(g_hid_deps[0])), g_hid_deps);
+SQRM_DEFINE_MODULE_V2(SQRM_TYPE_HID, "hid", 0, 0, 1, hid_deps);
 
-#include "usb_core_api.h"
-#include "moduos/drivers/input/input.h" // usb_hid_to_keycode, hid_keycode_to_ascii, usb_get_event_modifiers
-#include "moduos/kernel/events/events.h"
-#include "moduos/kernel/memory/string.h" // memset
+#define HID_MAX_INTERFACES 16
+#define USB_HID_SET_IDLE 0x0A
+#define USB_HID_SET_PROTOCOL 0x0B
 
 typedef struct {
-    int (*get_keyboard_present)(void);
-    int (*get_mouse_present)(void);
-    // Poll functions: return 1 if new report read, 0 if no data, negative errno on error.
-    int (*poll_keyboard_boot)(uint8_t out_report[8]);
-    int (*poll_mouse_boot)(uint8_t out_report[4]);
-} sqrm_hid_api_v1_t;
+    uint8_t address;
+    uint8_t interface_number;
+    uint8_t protocol;
+    uint8_t endpoint;
+    uint8_t max_packet;
+    uint8_t interval;
+    uint32_t transfer_handle;
+    uint8_t previous_modifiers;
+    uint8_t previous_keys[6];
+    uint8_t previous_buttons;
+    uint8_t caps_lock;
+    uint8_t num_lock;
+    uint8_t in_use;   /* slot is claimed */
+    uint8_t started;  /* interrupt endpoint is running */
+    volatile uint8_t dead; /* endpoint terminated; input already released */
+} hid_interface_t;
 
 static const sqrm_kernel_api_t *g_api;
-static const usbcore_api_v1_t *g_usb;
-static size_t g_usb_api_size = 0;
+static const usbmaster_api_t *g_usbmaster;
+static const usbmaster_endpoint_api_t *g_usbmaster_ep; /* optional */
+static hid_interface_t g_interfaces[HID_MAX_INTERFACES];
+static int g_keyboard_report_logged;
+static int g_keyboard_key_report_logged;
+static int g_keyboard_event_logged;
+static int g_mouse_report_logged;
+static int g_mouse_motion_logged;
 
-static uint8_t g_last_kbd_report[8];
-
-// Double-buffered async transfers so we never mutate the active xfer from its own callback.
-static uint8_t g_kbd_report_buf_a[8];
-static uint8_t g_kbd_report_buf_b[8];
-static usb_int_in_xfer_v1_t g_kbd_xfer_a;
-static usb_int_in_xfer_v1_t g_kbd_xfer_b;
-static usb_int_in_xfer_v1_t *g_kbd_active_xfer = NULL;
-
-static int g_kbd_present;
-static int g_mouse_present;
-
-// Selected HID endpoints
-static usb_device_info_v1_t g_kbd_dev;
-static uint8_t g_kbd_ep;
-static uint8_t g_kbd_mps;
-
-static usb_device_info_v1_t g_mouse_dev;
-static uint8_t g_mouse_ep;
-static uint8_t g_mouse_mps;
-
-static int hid_get_keyboard_present(void) { return g_kbd_present; }
-static int hid_get_mouse_present(void) { return g_mouse_present; }
-
-// Poll API removed: HID is interrupt-driven only.
-static int hid_poll_keyboard_boot(uint8_t out_report[8]) {
-    (void)out_report;
-    return -ENOSYS;
+static void hid_log(const char *message) {
+    if (g_api->com_write_string) {
+        g_api->com_write_string(0x3F8, message);
+    }
 }
 
-static int hid_poll_mouse_boot(uint8_t out_report[4]) {
-    (void)out_report;
-    return -ENOSYS;
+static int hid_set_interface_protocol(uint8_t address, uint8_t interface,
+                                      uint8_t request, uint16_t value) {
+    usb_setup_packet_t setup = {
+        .RequestType = 0x21,
+        .Request = request,
+        .Value = value,
+        .Index = interface,
+        .Length = 0
+    };
+    return g_usbmaster->control_transfer(address, setup, NULL, 0);
 }
 
-static const sqrm_hid_api_v1_t g_hid_api = {
-    .get_keyboard_present = hid_get_keyboard_present,
-    .get_mouse_present = hid_get_mouse_present,
-    .poll_keyboard_boot = hid_poll_keyboard_boot,
-    .poll_mouse_boot = hid_poll_mouse_boot,
-};
-
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
-
-static void hid_log(const char *s) {
-    if (g_api && g_api->com_write_string) g_api->com_write_string(0x3F8, s);
+static int hid_is_boot_interrupt_in(const usbmaster_endpoint_info_t *endpoint) {
+    return endpoint && endpoint->interface_class == 3 &&
+           endpoint->interface_subclass == 1 &&
+           (endpoint->interface_protocol == 1 ||
+            endpoint->interface_protocol == 2) &&
+           (endpoint->endpoint_address & 0x80) &&
+           (endpoint->attributes & 0x03) == 3;
 }
 
-static int report_contains_key(const uint8_t rep[8], uint8_t key) {
-    for (int i = 2; i < 8; i++) if (rep[i] == key) return 1;
-    return 0;
-}
-
-static void hid_kbd_submit_async(usb_int_in_xfer_v1_t *xfer);
-
-static void hid_kbd_int_done(usb_int_in_xfer_v1_t *xfer, void *user) {
-    (void)user;
-    if (!xfer) return;
-
-    // Mark inactive before we schedule the next one.
-    if (g_kbd_active_xfer == xfer) g_kbd_active_xfer = NULL;
-
-    if (xfer->status == 0 && xfer->actual_length == 8) {
-        uint8_t *rep = (uint8_t*)xfer->data;
-        uint8_t mods = rep[0];
-
-        if (g_api && g_api->input_push_event) {
-            // Pressed keys
-            for (int i = 2; i < 8; i++) {
-                uint8_t key = rep[i];
-                if (key == 0) continue;
-                if (!report_contains_key(g_last_kbd_report, key)) {
-                    KeyCode kc = usb_hid_to_keycode(key);
-                    char ascii = hid_keycode_to_ascii(key, mods);
-                    Event e = event_create_key_pressed(kc, key, ascii, usb_get_event_modifiers(mods), false);
-                    g_api->input_push_event(&e);
-                }
-            }
-
-            // Released keys
-            for (int i = 2; i < 8; i++) {
-                uint8_t key = g_last_kbd_report[i];
-                if (key == 0) continue;
-                if (!report_contains_key(rep, key)) {
-                    KeyCode kc = usb_hid_to_keycode(key);
-                    Event e = event_create_key_released(kc, key, usb_get_event_modifiers(mods), false);
-                    g_api->input_push_event(&e);
-                }
-            }
+/*
+ * Claims a slot for a boot keyboard/mouse endpoint.
+ * Returns esuccess when claimed, 1 if this interface is already claimed,
+ * and a negative value (after logging why) when it cannot be used.
+ */
+static int hid_claim_endpoint(const usbmaster_endpoint_info_t *endpoint) {
+    if (!hid_is_boot_interrupt_in(endpoint)) {
+        return -1;
+    }
+    for (size_t i = 0; i < (size_t)HID_MAX_INTERFACES; i++) {
+        const hid_interface_t *known = &g_interfaces[i];
+        if (known->in_use && !known->dead &&
+            known->address == endpoint->device_address &&
+            known->interface_number == endpoint->interface_number) {
+            return 1;
         }
-
-        memcpy(g_last_kbd_report, rep, 8);
+    }
+    /* Reports are copied into fixed 64-byte queue entries, and the boot
+     * formats need at least 8 (keyboard) / 3 (mouse) bytes. */
+    uint16_t minimum = endpoint->interface_protocol == 1 ? 8 : 3;
+    if (!endpoint->max_packet || endpoint->max_packet > USB_RQ_REPORT_MAX ||
+        endpoint->max_packet < minimum) {
+        hid_log("[HID] Interface ignored: endpoint packet size unsupported.\n");
+        return -1;
+    }
+    if (!endpoint->interval) {
+        hid_log("[HID] Interface ignored: endpoint has no polling interval.\n");
+        return -1;
     }
 
-    // Re-arm using the *other* transfer object.
-    usb_int_in_xfer_v1_t *next = (xfer == &g_kbd_xfer_a) ? &g_kbd_xfer_b : &g_kbd_xfer_a;
-    hid_kbd_submit_async(next);
+    hid_interface_t *interface = NULL;
+    for (size_t i = 0; i < (size_t)HID_MAX_INTERFACES; i++) {
+        if (!g_interfaces[i].in_use) {
+            interface = &g_interfaces[i];
+            break;
+        }
+    }
+    if (!interface) {
+        hid_log("[HID] Interface ignored: HID interface table is full.\n");
+        return -1;
+    }
+
+    *interface = (hid_interface_t){0};
+    interface->address = endpoint->device_address;
+    interface->interface_number = endpoint->interface_number;
+    interface->protocol = endpoint->interface_protocol;
+    interface->endpoint = endpoint->endpoint_address & 0x0F;
+    interface->max_packet = (uint8_t)endpoint->max_packet;
+    interface->interval = endpoint->interval;
+    interface->num_lock = 1; /* no LED sync: assume the keypad is numeric */
+
+    if (hid_set_interface_protocol(
+            interface->address, interface->interface_number,
+            USB_HID_SET_PROTOCOL, 0) != esuccess) {
+        *interface = (hid_interface_t){0};
+        hid_log("[HID] SET_PROTOCOL(boot) failed; interface ignored.\n");
+        return -1;
+    }
+    (void)hid_set_interface_protocol(interface->address,
+                                     interface->interface_number,
+                                     USB_HID_SET_IDLE, 0);
+    interface->in_use = 1;
+    return esuccess;
 }
 
-static int hid_is_canonical_ptr(uintptr_t p) {
-    // Canonical x86_64 addresses have bits 48..63 all 0 or all 1.
-    uint64_t top = ((uint64_t)p) >> 48;
-    return (top == 0x0000u || top == 0xFFFFu);
+static KeyCode hid_usage_keycode(uint8_t usage) {
+    if (usage >= 0x3A && usage <= 0x45) {
+        return (KeyCode)(KEY_F1 + usage - 0x3A);
+    }
+
+    switch (usage) {
+        case 0x28: return KEY_ENTER;
+        case 0x58: return KEY_ENTER; /* keypad enter */
+        case 0x29: return KEY_ESCAPE;
+        case 0x2A: return KEY_BACKSPACE;
+        case 0x2B: return KEY_TAB;
+        case 0x2C: return KEY_SPACE;
+        case 0x39: return KEY_CAPS_LOCK;
+        case 0x49: return KEY_INSERT;
+        case 0x4A: return KEY_HOME;
+        case 0x4B: return KEY_PAGE_UP;
+        case 0x4C: return KEY_DELETE;
+        case 0x4D: return KEY_END;
+        case 0x4E: return KEY_PAGE_DOWN;
+        case 0x4F: return KEY_ARROW_RIGHT;
+        case 0x50: return KEY_ARROW_LEFT;
+        case 0x51: return KEY_ARROW_DOWN;
+        case 0x52: return KEY_ARROW_UP;
+        case 0xE0: return KEY_LEFT_CTRL;
+        case 0xE1: return KEY_LEFT_SHIFT;
+        case 0xE2: return KEY_LEFT_ALT;
+        case 0xE3: return KEY_LEFT_SUPER;
+        case 0xE4: return KEY_RIGHT_CTRL;
+        case 0xE5: return KEY_RIGHT_SHIFT;
+        case 0xE6: return KEY_RIGHT_ALT;
+        case 0xE7: return KEY_RIGHT_SUPER;
+        default: return KEY_UNKNOWN;
+    }
 }
 
-static void hid_kbd_submit_async(usb_int_in_xfer_v1_t *xfer) {
-    if (!g_kbd_present || !g_usb) return;
-    if (!xfer) return;
+static char hid_usage_ascii(uint8_t usage, uint8_t modifiers) {
+    int shift = (modifiers & 0x22) != 0;
+    if (usage >= 0x04 && usage <= 0x1D) {
+        char value = (char)('a' + usage - 0x04);
+        return shift ? (char)(value - 'a' + 'A') : value;
+    }
+    if (usage >= 0x1E && usage <= 0x27) {
+        static const char plain[] = "1234567890";
+        static const char shifted[] = "!@#$%^&*()";
+        size_t index = usage <= 0x26 ? usage - 0x1E : 9;
+        return shift ? shifted[index] : plain[index];
+    }
 
-    // ABI safety: ensure the exported usbcore_api_v1_t is large enough to include interrupt_in_async.
-    size_t need = offsetof(usbcore_api_v1_t, interrupt_in_async) + sizeof(g_usb->interrupt_in_async);
-    if (g_usb_api_size < need) {
-        hid_log("[HID] usb API too small for interrupt_in_async; refusing\n");
+    switch (usage) {
+        case 0x28: return '\n';
+        case 0x29: return 0x1B;
+        case 0x2A: return '\b';
+        case 0x2B: return '\t';
+        case 0x2C: return ' ';
+        case 0x2D: return shift ? '_' : '-';
+        case 0x2E: return shift ? '+' : '=';
+        case 0x2F: return shift ? '{' : '[';
+        case 0x30: return shift ? '}' : ']';
+        case 0x31: return shift ? '|' : '\\';
+        case 0x33: return shift ? ':' : ';';
+        case 0x34: return shift ? '"' : '\'';
+        case 0x35: return shift ? '~' : '`';
+        case 0x36: return shift ? '<' : ',';
+        case 0x37: return shift ? '>' : '.';
+        case 0x38: return shift ? '?' : '/';
+        /* Keypad, Num Lock on. With Num Lock off the caller substitutes
+         * the navigation usage, which has no ASCII. */
+        case 0x54: return '/';
+        case 0x55: return '*';
+        case 0x56: return '-';
+        case 0x57: return '+';
+        case 0x58: return '\n';
+        case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D:
+        case 0x5E: case 0x5F: case 0x60: case 0x61:
+            return (char)('1' + (usage - 0x59));
+        case 0x62: return '0';
+        case 0x63: return '.';
+        default: return 0;
+    }
+}
+
+static uint8_t hid_event_modifiers(uint8_t modifiers, uint8_t caps_lock) {
+    uint8_t result = 0;
+    if (modifiers & 0x11) result |= MOD_CTRL;
+    if (modifiers & 0x22) result |= MOD_SHIFT;
+    if (modifiers & 0x44) result |= MOD_ALT;
+    if (modifiers & 0x88) result |= MOD_SUPER;
+    if (caps_lock) result |= MOD_CAPS;
+    return result;
+}
+
+/* Navigation usage a keypad key produces while Num Lock is off (0 = none). */
+static uint8_t hid_keypad_nav(uint8_t usage) {
+    switch (usage) {
+        case 0x59: return 0x4D; /* End */
+        case 0x5A: return 0x51; /* Down */
+        case 0x5B: return 0x4E; /* Page Down */
+        case 0x5C: return 0x50; /* Left */
+        case 0x5E: return 0x4F; /* Right */
+        case 0x5F: return 0x4A; /* Home */
+        case 0x60: return 0x52; /* Up */
+        case 0x61: return 0x4B; /* Page Up */
+        case 0x62: return 0x49; /* Insert */
+        case 0x63: return 0x4C; /* Delete */
+        default: return 0;
+    }
+}
+
+static void hid_emit_key(hid_interface_t *interface, uint8_t usage,
+                         uint8_t modifiers, int pressed) {
+    if (usage == 0x39 && pressed) {
+        interface->caps_lock ^= 1u;
+    }
+    if (usage == 0x53 && pressed) {
+        interface->num_lock ^= 1u;
+    }
+    if (usage >= 0x59 && usage <= 0x63 && !interface->num_lock) {
+        usage = hid_keypad_nav(usage);
+        if (!usage) {
+            return;
+        }
+    }
+    KeyCode keycode = hid_usage_keycode(usage);
+    char ascii = pressed ? hid_usage_ascii(usage, modifiers) : 0;
+    if ((keycode == KEY_UNKNOWN && !ascii) || !g_api->input_push_event) {
         return;
     }
 
-    uintptr_t fn = (uintptr_t)g_usb->interrupt_in_async;
-    if (fn == 0 || !hid_is_canonical_ptr(fn) || fn < 0x100000u) {
-        hid_log("[HID] interrupt_in_async pointer invalid; refusing\n");
-        return;
+    Event event = {0};
+    event.type = pressed ? EVENT_KEY_PRESSED : EVENT_KEY_RELEASED;
+    event.timestamp = g_api->get_system_ticks ? g_api->get_system_ticks() : 0;
+    event.data.keyboard.keycode = keycode;
+    event.data.keyboard.scancode = usage;
+    event.data.keyboard.ascii = ascii;
+    event.data.keyboard.modifiers =
+        hid_event_modifiers(modifiers, interface->caps_lock);
+    event.data.keyboard.is_extended = usage >= 0x4F;
+    if (pressed && !g_keyboard_event_logged) {
+        g_keyboard_event_logged = 1;
+        hid_log("[HID] Injecting keyboard key event.\n");
     }
-
-    // Debug: log function pointer
-    if (g_api && g_api->com_write_string) {
-        char h[17];
-        static const char *hx = "0123456789abcdef";
-        uint64_t v = (uint64_t)fn;
-        for (int i = 15; i >= 0; i--) { h[i] = hx[v & 0xF]; v >>= 4; }
-        h[16] = 0;
-        g_api->com_write_string(0x3F8, "[HID] interrupt_in_async=0x");
-        g_api->com_write_string(0x3F8, h);
-        g_api->com_write_string(0x3F8, "\n");
-
-        // Dump first 16 bytes at function pointer.
-        g_api->com_write_string(0x3F8, "[HID] fn bytes: ");
-        volatile const uint8_t *p = (volatile const uint8_t*)fn;
-        for (int i = 0; i < 16; i++) {
-            uint8_t b = p[i];
-            char hh[3];
-            hh[0] = hx[(b >> 4) & 0xF];
-            hh[1] = hx[b & 0xF];
-            hh[2] = 0;
-            g_api->com_write_string(0x3F8, hh);
-            g_api->com_write_string(0x3F8, (i == 15) ? "\n" : " ");
-        }
-    }
-
-    // Do not touch the currently active xfer (reentrancy safety).
-    if (g_kbd_active_xfer) return;
-
-    // Debug: confirm we're calling the module's own memset (from sqrmlibc)
-    {
-        static const char *hx = "0123456789abcdef";
-        char h[17];
-        uint64_t v = (uint64_t)(uintptr_t)&memset;
-        for (int i = 15; i >= 0; i--) { h[i] = hx[v & 0xF]; v >>= 4; }
-        h[16] = 0;
-        g_api->com_write_string(0x3F8, "[HID] &memset=0x");
-        g_api->com_write_string(0x3F8, h);
-        g_api->com_write_string(0x3F8, "\n");
-    }
-    hid_log("[HID] before memset\n");
-    memset(xfer, 0, sizeof(*xfer));
-    hid_log("[HID] after memset\n");
-    xfer->controller_index = g_kbd_dev.controller_index;
-    xfer->dev_addr = g_kbd_dev.addr;
-    xfer->endpoint = g_kbd_ep;
-    xfer->speed = g_kbd_dev.speed;
-    xfer->ep_mps = g_kbd_mps; // boot keyboards are typically <= 8
-
-    if (xfer == &g_kbd_xfer_a) xfer->data = g_kbd_report_buf_a;
-    else xfer->data = g_kbd_report_buf_b;
-    xfer->length = 8;
-
-    g_kbd_active_xfer = xfer;
-    hid_log("[HID] calling interrupt_in_async...\n");
-    (void)g_usb->interrupt_in_async(xfer, hid_kbd_int_done, NULL);
-    hid_log("[HID] returned from interrupt_in_async\n");
+    g_api->input_push_event(&event);
 }
 
-static int hid_try_bind_device(int dev_idx) {
-    usb_device_info_v1_t di;
-    if (g_usb->get_device_info(dev_idx, &di) != 0) return -EINVAL;
+static int hid_report_contains(const uint8_t *report, uint8_t usage) {
+    for (size_t index = 2; index < 8; index++) {
+        if (report[index] == usage) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
-    // Fetch configuration descriptor header (first 9 bytes)
-    uint8_t cfg_hdr[9];
-    if (g_usb->control_in(di.controller_index, di.addr, di.speed,
-                          0x80, USB_REQ_GET_DESCRIPTOR,
-                          (uint16_t)((USB_DESC_CONFIGURATION << 8) | 0), 0,
-                          cfg_hdr, sizeof(cfg_hdr)) != 0) {
-        return -EIO;
+static int hid_previous_key_contains(const uint8_t *keys, uint8_t usage) {
+    for (size_t index = 0; index < 6; index++) {
+        if (keys[index] == usage) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hid_keyboard_report(hid_interface_t *interface,
+                                const uint8_t *report, size_t length) {
+    if (length < 8 ||
+        (report[2] >= 1 && report[2] <= 3) ||
+        (report[3] >= 1 && report[3] <= 3) ||
+        (report[4] >= 1 && report[4] <= 3) ||
+        (report[5] >= 1 && report[5] <= 3) ||
+        (report[6] >= 1 && report[6] <= 3) ||
+        (report[7] >= 1 && report[7] <= 3)) {
+        return;
+    }
+    if (!g_keyboard_report_logged) {
+        g_keyboard_report_logged = 1;
+        hid_log("[HID] Keyboard report received.\n");
+    }
+    if (!g_keyboard_key_report_logged && report[0]) {
+        g_keyboard_key_report_logged = 1;
+        hid_log("[HID] Key press report received.\n");
+    }
+    for (size_t index = 2; index < 8; index++) {
+        if (!g_keyboard_key_report_logged && report[index]) {
+            g_keyboard_key_report_logged = 1;
+            hid_log("[HID] Key press report received.\n");
+            break;
+        }
     }
 
-    uint16_t total_len = rd16(&cfg_hdr[2]);
-    if (total_len < 9 || total_len > 512) return -EINVAL;
-
-    uint8_t *cfg = (uint8_t*)g_api->kmalloc(total_len);
-    if (!cfg) return -ENOMEM;
-
-    int rc = g_usb->control_in(di.controller_index, di.addr, di.speed,
-                               0x80, USB_REQ_GET_DESCRIPTOR,
-                               (uint16_t)((USB_DESC_CONFIGURATION << 8) | 0), 0,
-                               cfg, total_len);
-    if (rc != 0) {
-        g_api->kfree(cfg);
-        return rc;
+    for (uint8_t bit = 0; bit < 8; bit++) {
+        uint8_t mask = (uint8_t)(1u << bit);
+        if ((interface->previous_modifiers & mask) !=
+            (report[0] & mask)) {
+            hid_emit_key(interface, (uint8_t)(0xE0 + bit), report[0],
+                         (report[0] & mask) != 0);
+        }
     }
 
-    uint8_t cfg_value = cfg[5];
+    for (size_t index = 0; index < 6; index++) {
+        uint8_t old_usage = interface->previous_keys[index];
+        if (old_usage && !hid_report_contains(report, old_usage)) {
+            hid_emit_key(interface, old_usage, report[0], 0);
+        }
+    }
+    for (size_t index = 2; index < 8; index++) {
+        uint8_t usage = report[index];
+        if (usage &&
+            !hid_previous_key_contains(interface->previous_keys, usage)) {
+            hid_emit_key(interface, usage, report[0], 1);
+        }
+    }
 
-    // Parse descriptors
-    uint8_t cur_iface = 0xFF;
-    uint8_t cur_class = 0, cur_sub = 0, cur_proto = 0;
+    interface->previous_modifiers = report[0];
+    for (size_t index = 0; index < 6; index++) {
+        interface->previous_keys[index] = report[index + 2];
+    }
+}
 
-    for (uint16_t off = 0; off + 2 <= total_len; ) {
-        uint8_t len = cfg[off];
-        uint8_t type = cfg[off + 1];
-        if (len == 0) break;
-        if (off + len > total_len) break;
+static void hid_mouse_report(hid_interface_t *interface,
+                             const uint8_t *report, size_t length) {
+    if (length < 3) {
+        return;
+    }
+    if (!g_mouse_report_logged) {
+        g_mouse_report_logged = 1;
+        hid_log("[HID] Mouse report received.\n");
+    }
 
-        if (type == USB_DESC_INTERFACE && len >= 9) {
-            cur_iface = cfg[off + 2];
-            cur_class = cfg[off + 5];
-            cur_sub   = cfg[off + 6];
-            cur_proto = cfg[off + 7];
-        } else if (type == USB_DESC_ENDPOINT && len >= 7) {
-            if (cur_class == USB_CLASS_HID) {
-                uint8_t ep_addr = cfg[off + 2];
-                uint8_t ep_attr = cfg[off + 3];
-                uint16_t mps = rd16(&cfg[off + 4]);
-                // uint8_t interval = cfg[off + 6];
+    uint8_t buttons = report[0] & 0x1F;
+    int8_t delta_x = (int8_t)report[1];
+    int8_t delta_y = (int8_t)report[2];
 
-                // interrupt IN only
-                if ((ep_addr & 0x80) && ((ep_attr & 0x03) == 0x03)) {
-                    uint8_t ep_num = (uint8_t)(ep_addr & 0x0F);
+    if (delta_x || delta_y) {
+        Event event = {0};
+        event.type = EVENT_MOUSE_MOVE;
+        event.timestamp = g_api->get_system_ticks ?
+                          g_api->get_system_ticks() : 0;
+        event.data.mouse.delta_x = delta_x;
+        event.data.mouse.delta_y = delta_y;
+        event.data.mouse.buttons = buttons;
+        if (!g_mouse_motion_logged) {
+            g_mouse_motion_logged = 1;
+            hid_log("[HID] Injecting mouse movement event.\n");
+        }
+        g_api->input_push_event(&event);
+    }
+    if (buttons != interface->previous_buttons) {
+        Event event = {0};
+        event.type = EVENT_MOUSE_BUTTON;
+        event.timestamp = g_api->get_system_ticks ?
+                          g_api->get_system_ticks() : 0;
+        event.data.mouse.buttons = buttons;
+        g_api->input_push_event(&event);
+        interface->previous_buttons = buttons;
+    }
+}
 
-                    // Boot Interface Subclass = 1
-                    if (cur_sub == 1 && cur_proto == 1 && !g_kbd_present) {
-                        // keyboard
-                        (void)g_usb->set_configuration(di.controller_index, di.addr, di.speed, cfg_value);
-                        // SET_PROTOCOL (boot) to interface
-                        (void)g_usb->control_out(di.controller_index, di.addr, di.speed,
-                                                 0x21, HID_REQ_SET_PROTOCOL,
-                                                 HID_PROTOCOL_BOOT, cur_iface,
-                                                 NULL, 0);
-                        // SET_IDLE (0)
-                        (void)g_usb->control_out(di.controller_index, di.addr, di.speed,
-                                                 0x21, HID_REQ_SET_IDLE,
-                                                 0, cur_iface,
-                                                 NULL, 0);
-
-                        g_kbd_dev = di;
-                        g_kbd_ep = ep_num;
-                        g_kbd_mps = (uint8_t)(mps & 0xFF);
-                        g_kbd_present = 1;
-                        hid_log("[HID] Bound USB boot keyboard\n");
-                    } else if (cur_sub == 1 && cur_proto == 2 && !g_mouse_present) {
-                        // mouse
-                        (void)g_usb->set_configuration(di.controller_index, di.addr, di.speed, cfg_value);
-                        (void)g_usb->control_out(di.controller_index, di.addr, di.speed,
-                                                 0x21, HID_REQ_SET_PROTOCOL,
-                                                 HID_PROTOCOL_BOOT, cur_iface,
-                                                 NULL, 0);
-                        (void)g_usb->control_out(di.controller_index, di.addr, di.speed,
-                                                 0x21, HID_REQ_SET_IDLE,
-                                                 0, cur_iface,
-                                                 NULL, 0);
-
-                        g_mouse_dev = di;
-                        g_mouse_ep = ep_num;
-                        g_mouse_mps = (uint8_t)(mps & 0xFF);
-                        g_mouse_present = 1;
-                        hid_log("[HID] Bound USB boot mouse\n");
-                    }
-                }
+/*
+ * Releases everything an interface still holds down so a removed device
+ * cannot leave a key or button stuck.
+ */
+static void hid_release_input(hid_interface_t *interface) {
+    if (interface->protocol == 1) {
+        for (uint8_t bit = 0; bit < 8; bit++) {
+            if (interface->previous_modifiers & (1u << bit)) {
+                hid_emit_key(interface, (uint8_t)(0xE0 + bit), 0, 0);
             }
         }
+        for (size_t index = 0; index < 6; index++) {
+            if (interface->previous_keys[index]) {
+                hid_emit_key(interface, interface->previous_keys[index], 0, 0);
+            }
+        }
+        interface->previous_modifiers = 0;
+        for (size_t index = 0; index < 6; index++) {
+            interface->previous_keys[index] = 0;
+        }
+    } else if (interface->protocol == 2 && interface->previous_buttons &&
+               g_api->input_push_event) {
+        Event event = {0};
+        event.type = EVENT_MOUSE_BUTTON;
+        event.timestamp = g_api->get_system_ticks ?
+                          g_api->get_system_ticks() : 0;
+        event.data.mouse.buttons = 0;
+        g_api->input_push_event(&event);
+        interface->previous_buttons = 0;
+    }
+}
 
-        off = (uint16_t)(off + len);
+static void hid_interrupt_report(void *context, const uint8_t *report,
+                                 size_t length) {
+    hid_interface_t *interface = (hid_interface_t *)context;
+    if (!report && length == 0) {
+        /* The controller gave up on the endpoint (device removed). This
+         * runs in the controller's callback context, so it only releases
+         * input; the endpoint is stopped later by hid_reap_dead(). */
+        if (!interface->dead) {
+            interface->dead = 1;
+            hid_release_input(interface);
+            hid_log("[HID] Device endpoint terminated; input released.\n");
+        }
+        return;
+    }
+    if (!report || interface->dead || length > interface->max_packet) {
+        return;
+    }
+    if (interface->protocol == 1) {
+        hid_keyboard_report(interface, report, length);
+    } else if (interface->protocol == 2) {
+        hid_mouse_report(interface, report, length);
+    }
+}
+
+/*
+ * Stops and frees interfaces whose endpoint was terminated. Must run in a
+ * normal (non-callback) context because stopping waits for the controller.
+ * An interface whose stop fails keeps its slot so nothing is reused while
+ * the controller may still reference it.
+ */
+static void hid_reap_dead(void) {
+    for (size_t i = 0; i < (size_t)HID_MAX_INTERFACES; i++) {
+        hid_interface_t *interface = &g_interfaces[i];
+        if (!interface->in_use || !interface->dead) {
+            continue;
+        }
+        if (interface->started && interface->transfer_handle) {
+            if (!g_usbmaster_ep) {
+                continue;
+            }
+            /* -enotfound: USBMaster already stopped it when the device
+             * was removed, which is the outcome we want. */
+            int rc = g_usbmaster_ep->interrupt_in_stop(
+                interface->transfer_handle);
+            if (rc != esuccess && rc != -enotfound) {
+                continue;
+            }
+        }
+        *interface = (hid_interface_t){0};
+    }
+}
+
+/*
+ * Claims and starts every boot keyboard/mouse endpoint USBMaster lists
+ * that is not already served. Safe to call again: claimed interfaces are
+ * skipped and dead ones are reaped first.
+ */
+static void hid_scan_endpoints(void) {
+    hid_reap_dead();
+
+    size_t endpoint_count = g_usbmaster->endpoint_count();
+    for (size_t index = 0; index < endpoint_count; index++) {
+        const usbmaster_endpoint_info_t *endpoint =
+            g_usbmaster->endpoint_get(index);
+        if (!hid_is_boot_interrupt_in(endpoint)) {
+            continue;
+        }
+        if (hid_claim_endpoint(endpoint) < 0) {
+            continue;
+        }
     }
 
-    g_api->kfree(cfg);
-    return 0;
+    for (size_t index = 0; index < (size_t)HID_MAX_INTERFACES; index++) {
+        hid_interface_t *interface = &g_interfaces[index];
+        if (!interface->in_use || interface->started || interface->dead) {
+            continue;
+        }
+        int rc = g_usbmaster->interrupt_in_start(
+            interface->address, interface->endpoint, interface->max_packet,
+            interface->interval, hid_interrupt_report, interface,
+            &interface->transfer_handle);
+        if (rc != esuccess) {
+            hid_log("[HID] Could not start interrupt-IN endpoint.\n");
+            *interface = (hid_interface_t){0};
+        } else {
+            interface->started = 1;
+            hid_log(interface->protocol == 1 ?
+                    "[HID] Boot keyboard active.\n" :
+                    "[HID] Boot mouse active.\n");
+        }
+    }
 }
 
 int sqrm_module_init(const sqrm_kernel_api_t *api) {
-    if (!api || api->abi_version != 1) return -1;
+    if (!api || !api->sqrm_service_get || !api->input_push_event) {
+        return -1;
+    }
     g_api = api;
 
-    // bind usbcore
-    if (api->sqrm_service_get) {
-        size_t sz = 0;
-        const void *p = api->sqrm_service_get("usb", &sz);
-        if (p) {
-            g_usb = (const usbcore_api_v1_t*)p;
-            g_usb_api_size = sz;
-
-            // ABI debug
-            if (g_api && g_api->com_write_string) {
-                char h[17];
-                static const char *hx = "0123456789abcdef";
-                uint64_t v;
-
-                // ABI debug: log what we received and how we interpret it.
-                {
-                    char hptr[17];
-                    static const char *hx2 = "0123456789abcdef";
-                    uint64_t pv = (uint64_t)(uintptr_t)p;
-                    for (int i = 15; i >= 0; i--) { hptr[i] = hx2[pv & 0xF]; pv >>= 4; }
-                    hptr[16] = 0;
-                    g_api->com_write_string(0x3F8, "[HID] usb api ptr=0x");
-                    g_api->com_write_string(0x3F8, hptr);
-                    g_api->com_write_string(0x3F8, "\n");
-                }
-
-                g_api->com_write_string(0x3F8, "[HID] usb api sz=0x");
-                {
-                    char hsz[17];
-                    uint64_t vv = (uint64_t)sz;
-                    for (int i = 15; i >= 0; i--) { hsz[i] = hx[vv & 0xF]; vv >>= 4; }
-                    hsz[16] = 0;
-                    g_api->com_write_string(0x3F8, hsz);
-                }
-
-                g_api->com_write_string(0x3F8, " sizeof=0x");
-                {
-                    char hsz2[17];
-                    uint64_t vv = (uint64_t)sizeof(usbcore_api_v1_t);
-                    for (int i = 15; i >= 0; i--) { hsz2[i] = hx[vv & 0xF]; vv >>= 4; }
-                    hsz2[16] = 0;
-                    g_api->com_write_string(0x3F8, hsz2);
-                }
-
-                size_t off = offsetof(usbcore_api_v1_t, interrupt_in_async);
-                g_api->com_write_string(0x3F8, " off_async=0x");
-                {
-                    char hoff[17];
-                    uint64_t vv = (uint64_t)off;
-                    for (int i = 15; i >= 0; i--) { hoff[i] = hx[vv & 0xF]; vv >>= 4; }
-                    hoff[16] = 0;
-                    g_api->com_write_string(0x3F8, hoff);
-                }
-                g_api->com_write_string(0x3F8, "\n");
-
-                // direct read via struct field
-                {
-                    uint64_t fnp2 = (uint64_t)(uintptr_t)g_usb->interrupt_in_async;
-                    v = fnp2;
-                    for (int i = 15; i >= 0; i--) { h[i] = hx[v & 0xF]; v >>= 4; }
-                    h[16] = 0;
-                    g_api->com_write_string(0x3F8, "[HID] async ptr(field)=0x");
-                    g_api->com_write_string(0x3F8, h);
-                    g_api->com_write_string(0x3F8, "\n");
-                }
-
-                // manual read of pointer at that offset
-                const uint8_t *bp = (const uint8_t*)p;
-                uint64_t fnp = *(const uint64_t*)(bp + off);
-                v = fnp;
-                for (int i = 15; i >= 0; i--) { h[i] = hx[v & 0xF]; v >>= 4; }
-                h[16] = 0;
-                g_api->com_write_string(0x3F8, "[HID] async ptr@off=0x");
-                g_api->com_write_string(0x3F8, h);
-                g_api->com_write_string(0x3F8, "\n");
-            }
-        }
+    size_t usb_api_size = 0;
+    g_usbmaster = (const usbmaster_api_t *)api->sqrm_service_get(
+        "usbmaster", &usb_api_size);
+    if (!g_usbmaster || usb_api_size != sizeof(*g_usbmaster) ||
+        !g_usbmaster->control_transfer || !g_usbmaster->endpoint_count ||
+        !g_usbmaster->endpoint_get ||
+        !g_usbmaster->interrupt_in_start) {
+        hid_log("[HID] USBMaster service unavailable or incompatible.\n");
+        return -1;
     }
 
-    hid_log("[HID] HID module init\n");
-
-    if (g_usb) {
-        int n = g_usb->get_device_count();
-        for (int i = 0; i < n; i++) {
-            (void)hid_try_bind_device(i);
-        }
+    /* Optional: lets dead interfaces be stopped and their slots reused. */
+    size_t ep_size = 0;
+    const usbmaster_endpoint_api_t *ep_api =
+        (const usbmaster_endpoint_api_t *)api->sqrm_service_get(
+            "usbmaster_ep", &ep_size);
+    if (ep_api && ep_size == sizeof(*ep_api) && ep_api->interrupt_in_stop) {
+        g_usbmaster_ep = ep_api;
     } else {
-        hid_log("[HID] Missing usbcore service\n");
+        hid_log("[HID] No endpoint-stop service; dead interfaces cannot be reaped.\n");
     }
 
-    // Start interrupt-driven keyboard input (no polling)
-    if (g_kbd_present && g_usb && g_usb->interrupt_in_async) {
-        hid_log("[HID] Starting interrupt-driven keyboard\n");
-        hid_kbd_submit_async(&g_kbd_xfer_a);
-    } else if (g_kbd_present) {
-        hid_log("[HID] Keyboard present but interrupt_in_async unavailable\n");
-    }
-
-    if (api->sqrm_service_register) {
-        int r = api->sqrm_service_register("hid", &g_hid_api, sizeof(g_hid_api));
-        hid_log(r == 0 ? "[HID] exported service: hid\n" : "[HID] failed to export service: hid\n");
-    }
-
-    return 0;
+    hid_scan_endpoints();
+    return esuccess;
 }

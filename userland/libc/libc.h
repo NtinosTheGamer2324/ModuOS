@@ -32,6 +32,7 @@
 #include "fcntl.h"
 #include "sys/types.h"
 #include "sys/wait.h"
+#include "threads.h"
 #include "moduos.h"
 
 #endif /* _LIBC_H */

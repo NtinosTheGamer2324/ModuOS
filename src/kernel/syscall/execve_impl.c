@@ -4,6 +4,7 @@
 // execve_impl.c - Linux-like execve implementation
 // NOTE: this file is included by syscall.c (kept local to syscalls for now)
 
+#include "moduos/kernel/interrupts/irq_lock.h"
 #include "moduos/kernel/errno.h"
 #include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/memory/memory.h"
@@ -399,13 +400,8 @@ static int build_user_stack(process_t *p, int argc, char **kargv, int envc, char
 }
 
 int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *envp_user) {
-    extern volatile process_t *current;
-    com_write_string(COM1_PORT, "[EXECVE] Entry: current=0x");
-    com_write_hex64(COM1_PORT, (uint64_t)(uintptr_t)current);
-    com_write_string(COM1_PORT, "\n");
-
     process_t *p = process_get_current();
-    com_write_string(COM1_PORT, "[EXECVE] process_get_current()=0x");
+    com_write_string(COM1_PORT, "[EXECVE] Entry: current=0x");
     com_write_hex64(COM1_PORT, (uint64_t)(uintptr_t)p);
     com_write_string(COM1_PORT, "\n");
 
@@ -593,6 +589,36 @@ int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *
      * ─────────────────────────────────────────────────────────────────── */
     extern void paging_switch_cr3(uint64_t);
 
+    /* Finish every fallible stack allocation while the old image is intact. */
+    uint64_t old_cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(old_cr3));
+    void *old_user_stack = p->user_stack;
+    uint64_t old_user_stack_top = p->user_stack_top;
+    uint64_t old_user_stack_low = p->user_stack_low;
+    uint64_t old_user_stack_limit = p->user_stack_limit;
+    uint64_t user_rsp = 0, user_argv = 0, user_envp_out = 0;
+    /* Syscalls run with IF=1: no IRQ while a half-built address space is live. */
+    uint64_t exec_irqf = irq_save();
+    paging_switch_cr3(new_cr3);
+    rc = build_user_stack(p, argc, kargv, envc, kenvp,
+                          &user_rsp, &user_argv, &user_envp_out);
+    void *new_user_stack = p->user_stack;
+    uint64_t new_user_stack_top = p->user_stack_top;
+    uint64_t new_user_stack_low = p->user_stack_low;
+    uint64_t new_user_stack_limit = p->user_stack_limit;
+    paging_switch_cr3(old_cr3);
+    irq_restore(exec_irqf);
+    p->user_stack = old_user_stack;
+    p->user_stack_top = old_user_stack_top;
+    p->user_stack_low = old_user_stack_low;
+    p->user_stack_limit = old_user_stack_limit;
+    if (rc != 0) {
+        free_strv(kargv, argc);
+        free_strv(kenvp, envc);
+        paging_free_process_pml4(new_cr3);
+        return rc;
+    }
+
     com_write_string(COM1_PORT, "[EXECVE] PID=");
     char ebuf[16];
     itoa((int)p->pid, ebuf, 10);
@@ -603,6 +629,8 @@ int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *
     com_write_hex64(COM1_PORT, new_cr3);
     com_write_string(COM1_PORT, "\n");
 
+    /* Point of no return: IRQs stay off until amd64_enter_user_now(). */
+    (void)irq_save();
     paging_switch_cr3(p->cr3);
     process_free_user_memory(p);
     p->user_image_base = 0;
@@ -611,7 +639,7 @@ int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *
     p->user_heap_end   = p->user_heap_base;
     p->user_mmap_end   = p->user_mmap_base;
 
-    /* Save old PML4 phys — defer phys_free_frame until after build_user_stack */
+    /* Save the old PML4; all allocations for the new image are complete. */
     uint64_t old_pml4_phys_to_free = 0;
     {
         uint64_t candidate = p->cr3 & ~0xFFFULL;
@@ -633,28 +661,13 @@ int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *
     p->user_image_end  = img_end;
     p->user_interp_end = interp_end;
     p->dl_info         = new_dl;
+    p->user_stack = new_user_stack;
+    p->user_stack_top = new_user_stack_top;
+    p->user_stack_low = new_user_stack_low;
+    p->user_stack_limit = new_user_stack_limit;
 
-    /* ── 9. Build user stack in new address space ─────────────────────── *
-     *                                                                      *
-     *  CR3 is now new_cr3. build_user_stack() reads CR3 directly to find  *
-     *  the PML4 to map the stack into — it will now correctly target      *
-     *  new_cr3 instead of whatever was loaded before.                     *
-     *                                                                      *
-     *  The old PML4 frame is freed AFTER this call returns so that        *
-     *  alloc_pt_page inside build_user_stack cannot reclaim and zero it.  *
-     * ─────────────────────────────────────────────────────────────────── */
-    uint64_t user_rsp = 0, user_argv = 0, user_envp_out = 0;
-    rc = build_user_stack(p, argc, kargv, envc, kenvp,
-                          &user_rsp, &user_argv, &user_envp_out);
-    if (rc != 0) {
-        free_strv(kargv, argc);
-        free_strv(kenvp, envc);
-        /* Safe to free now — no more alloc_pt_page calls will happen */
-        if (old_pml4_phys_to_free)
-            phys_free_frame(old_pml4_phys_to_free);
-        return rc;
-    }
-
+    /* The stack was built in the new address space before replacing the
+     * old image, so no fallible setup remains after this point. */
     /* All alloc_pt_page calls for the new address space are done.
      * Now it is safe to return the old PML4 frame to the allocator. */
     if (old_pml4_phys_to_free)

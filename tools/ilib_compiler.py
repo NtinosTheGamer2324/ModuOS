@@ -2,6 +2,7 @@
 """
 ModuOS ILIB Compiler
 A GUI tool for packing PNG images into the .ilib custom image library format.
+Can also open an existing .ilib, add/remove/reorder images, and re-save it.
 Requires: Pillow (pip install Pillow)
 """
 
@@ -36,6 +37,7 @@ FONT_HEAD    = ("Segoe UI", 9, "bold")
 MAGIC        = b"ILIB"
 HEADER_SIZE  = 6           # magic(4) + count(2)
 ENTRY_SIZE   = 18          # id(2)+w(2)+h(2)+raw_sz(4)+cmp_sz(4)+offset(4)  = 18
+ENTRY_FMT    = "<HHHIII"
 
 
 # ─────────────────────────────────────────────
@@ -50,7 +52,7 @@ class ILibCompiler(tk.Tk):
         self.resizable(True, True)
 
         # State
-        self.images: list[dict] = []   # {path, name, width, height, pil_img, tk_thumb}
+        self.images: list[dict] = []   # {path, name, format, width, height, pil_img}
         self.selected_index: int = -1
         self._preview_pil: Image.Image | None = None
 
@@ -104,6 +106,8 @@ class ILibCompiler(tk.Tk):
         btn_frame = tk.Frame(hdr, bg=BG_CARD)
         btn_frame.pack(side="right", padx=8)
 
+        self._btn(btn_frame, "📂 Open .ilib", self._open_ilib,
+                  ACCENT_GREEN).pack(side="left", padx=2)
         self._btn(btn_frame, "＋ Add Images", self._add_images,
                   ACCENT_BLUE).pack(side="left", padx=2)
         self._btn(btn_frame, "✕ Remove", self._remove_selected,
@@ -261,6 +265,71 @@ class ILibCompiler(tk.Tk):
                          background=BG_CARD, troughcolor=BG_PANEL,
                          borderwidth=0, arrowcolor=TEXT_DIM)
 
+    # ── OPEN EXISTING .ILIB ──────────────────
+
+    def _open_ilib(self):
+        path = filedialog.askopenfilename(
+            title="Open ILIB File",
+            filetypes=[("Image Library", "*.ilib"), ("All Files", "*.*")]
+        )
+        if not path:
+            return
+
+        if self.images and not messagebox.askyesno(
+                "Replace Current List?",
+                "Opening a library replaces the current image list.\n\nContinue?"):
+            return
+
+        try:
+            loaded = self._read_ilib(path)
+        except Exception as e:
+            messagebox.showerror("Open Error", f"Could not read library:\n{path}\n\n{e}")
+            return
+
+        self.images = loaded
+        self.selected_index = -1
+        self._clear_preview()
+        self._refresh_tree(select=0 if loaded else -1)
+        self.output_var.set(path)          # "Compile" now saves back to this file
+        self.compile_status.configure(text="")
+
+    @staticmethod
+    def _read_ilib(path: str) -> list:
+        """Parse an .ilib file and return a list of image dicts (RGBA PIL images)."""
+        with open(path, "rb") as f:
+            data = f.read()
+
+        if len(data) < HEADER_SIZE or data[:4] != MAGIC:
+            raise ValueError("Not a valid ILIB file (bad magic).")
+
+        (count,) = struct.unpack_from("<H", data, 4)
+        table_end = HEADER_SIZE + count * ENTRY_SIZE
+        if table_end > len(data):
+            raise ValueError("File is truncated (resource table incomplete).")
+
+        result = []
+        for i in range(count):
+            img_id, w, h, raw_sz, cmp_sz, offset = struct.unpack_from(
+                ENTRY_FMT, data, HEADER_SIZE + i * ENTRY_SIZE)
+
+            if offset + cmp_sz > len(data):
+                raise ValueError(f"Entry {i}: payload lies outside the file.")
+            raw = zlib.decompress(data[offset:offset + cmp_sz])
+            if len(raw) != raw_sz or raw_sz != w * h * 4:
+                raise ValueError(f"Entry {i}: size mismatch "
+                                 f"({len(raw)} bytes, expected {w}x{h}x4).")
+
+            img = Image.frombytes("RGBA", (w, h), raw)
+            result.append({
+                "path":    path,
+                "name":    f"image_{img_id:04d}",
+                "format":  "ILIB",
+                "width":   w,
+                "height":  h,
+                "pil_img": img,
+            })
+        return result
+
     # ── IMAGE LIST OPERATIONS ────────────────
 
     def _add_images(self):
@@ -284,7 +353,6 @@ class ILibCompiler(tk.Tk):
                     "width":   img.width,
                     "height":  img.height,
                     "pil_img": img,
-                    "tk_thumb": None,
                 })
             except Exception as e:
                 messagebox.showerror("Load Error", f"Could not open:\n{path}\n\n{e}")
@@ -453,45 +521,40 @@ class ILibCompiler(tk.Tk):
           [Container Header]          6 bytes
           [Resource Table]            N × 18 bytes
           [Data Payloads]             variable
+
+        Image IDs are assigned by list position (0..N-1).
         """
         count = len(self.images)
+        if count > 0xFFFF:
+            raise ValueError("Too many images (max 65535).")
 
         # ── Pass 1: compress all images, record sizes ──
         payloads: list[bytes] = []
         for entry in self.images:
             raw = entry["pil_img"].tobytes()          # RGBA top-down
-            compressed = zlib.compress(raw, level=6)
-            payloads.append(compressed)
+            payloads.append(zlib.compress(raw, level=6))
 
         # ── Calculate absolute offsets ──
-        table_offset  = HEADER_SIZE                    # where resource table begins
-        payload_start = table_offset + count * ENTRY_SIZE
+        payload_start = HEADER_SIZE + count * ENTRY_SIZE
         offsets: list[int] = []
         cursor = payload_start
         for cmp in payloads:
             offsets.append(cursor)
             cursor += len(cmp)
 
-        # ── Write file ──
+        # ── Build in memory, then write (safe if out_path is the file we opened) ──
+        out = bytearray()
+        out += MAGIC
+        out += struct.pack("<H", count)
+        for i, (entry, cmp, offset) in enumerate(zip(self.images, payloads, offsets)):
+            raw_sz = entry["width"] * entry["height"] * 4
+            out += struct.pack(ENTRY_FMT, i, entry["width"], entry["height"],
+                               raw_sz, len(cmp), offset)
+        for cmp in payloads:
+            out += cmp
+
         with open(out_path, "wb") as f:
-            # Container Header
-            f.write(MAGIC)                             # 4 bytes
-            f.write(struct.pack("<H", count))          # 2 bytes  uint16_t
-
-            # Resource Table
-            for i, (entry, cmp, offset) in enumerate(
-                    zip(self.images, payloads, offsets)):
-                raw_sz = entry["width"] * entry["height"] * 4
-                f.write(struct.pack("<H", i))                   # Image ID
-                f.write(struct.pack("<H", entry["width"]))      # Width
-                f.write(struct.pack("<H", entry["height"]))     # Height
-                f.write(struct.pack("<I", raw_sz))              # Uncompressed size
-                f.write(struct.pack("<I", len(cmp)))            # Compressed size
-                f.write(struct.pack("<I", offset))              # Abs. file offset
-
-            # Data Payloads
-            for cmp in payloads:
-                f.write(cmp)
+            f.write(out)
 
     # ── UTILITIES ────────────────────────────
 

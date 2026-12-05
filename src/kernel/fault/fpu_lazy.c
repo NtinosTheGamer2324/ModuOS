@@ -1,11 +1,20 @@
 // #include "moduos/kernel/process/process.h"  // OLD
 #include "moduos/kernel/process/process.h"
+#include "moduos/kernel/percpu.h"
 #include <stdint.h>
 
 /* Lazy FPU switching support.
- * We keep track of which process currently owns the live FPU state.
+ * The live FPU state is per-CPU: each CPU owns at most one process's
+ * registers at a time, and CR0.TS is a per-CPU control bit.
  */
-static process_t *g_fpu_owner = NULL;
+static process_t *g_fpu_owner[SMP_MAX_CPUS];
+
+static inline int fpu_cpu(void) {
+    cpu_local_t *pcpu = cpu_local_get();
+    if (!pcpu || pcpu->cpu_num >= SMP_MAX_CPUS)
+        return 0;
+    return (int)pcpu->cpu_num;
+}
 
 static inline void set_ts(void) {
     uint64_t cr0;
@@ -30,7 +39,7 @@ void fpu_lazy_on_context_switch(process_t *next) {
     }
 
     /* If next is the current owner, allow FPU instructions without trapping. */
-    if (next == g_fpu_owner) {
+    if (next == g_fpu_owner[fpu_cpu()]) {
         clear_ts();
     } else {
         set_ts();
@@ -38,13 +47,27 @@ void fpu_lazy_on_context_switch(process_t *next) {
 }
 
 void fpu_lazy_on_process_exit(process_t *p) {
-    if (p && p == g_fpu_owner) {
-        g_fpu_owner = NULL;
-        set_ts();
+    if (!p)
+        return;
+
+    /* The process may have migrated since it last owned a live FPU
+     * context, so clear every CPU's stale owner slot.  Only this CPU's
+     * CR0.TS needs updating: the others will simply reload on their next
+     * #NM instead of saving into a freed process_t. */
+    int cpu = fpu_cpu();
+    int owned_here = (g_fpu_owner[cpu] == p);
+
+    for (int i = 0; i < SMP_MAX_CPUS; i++) {
+        if (g_fpu_owner[i] == p)
+            g_fpu_owner[i] = NULL;
     }
+
+    if (owned_here)
+        set_ts();
 }
 
 void fpu_lazy_handle_nm(void) {
+    int cpu = fpu_cpu();
     process_t *cur = process_get_current();
     if (!cur || !cur->is_user) {
         /* Kernel should not be running with TS set; just clear it and continue. */
@@ -55,16 +78,16 @@ void fpu_lazy_handle_nm(void) {
     /* Enable FPU for this task. */
     clear_ts();
 
-    if (cur == g_fpu_owner) {
+    if (cur == g_fpu_owner[cpu]) {
         return;
     }
 
     /* Save old owner state (if any). */
-    if (g_fpu_owner) {
-        __asm__ volatile("fxsave64 %0" : "=m"(g_fpu_owner->fpu_state));
+    if (g_fpu_owner[cpu]) {
+        __asm__ volatile("fxsave64 %0" : "=m"(g_fpu_owner[cpu]->fpu_state));
     }
 
     /* Restore current. */
     __asm__ volatile("fxrstor64 %0" :: "m"(cur->fpu_state));
-    g_fpu_owner = cur;
+    g_fpu_owner[cpu] = cur;
 }

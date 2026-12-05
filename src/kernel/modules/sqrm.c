@@ -32,6 +32,29 @@ extern sqrm_gpu_device_t *g_active_gpu;
 static char g_sqrm_current_module_name[64];
 const char *sqrm_get_current_module_name(void) { return g_sqrm_current_module_name; }
 
+static int sqrm_read_module_file(const char *filename, void *buffer,
+                                 size_t capacity, size_t *bytes_read) {
+    if (!filename || !buffer || !bytes_read || !filename[0]) return -1;
+    char path[320];
+    size_t prefix = sizeof(SQRM_MODULE_DIR) - 1;
+    size_t i = 0;
+    for (; filename[i] && i < 63; i++) {
+        if (filename[i] == '/' || filename[i] == '\\' || filename[i] == ':')
+            return -1;
+    }
+    if (filename[i] || prefix + 1 + i + 1 > sizeof(path)) return -1;
+    memcpy(path, SQRM_MODULE_DIR, prefix);
+    path[prefix] = '/';
+    memcpy(path + prefix + 1, filename, i + 1);
+
+    fs_mount_t *mount = kernel_get_boot_mount();
+    fs_file_info_t info;
+    if (!mount || !mount->valid || fs_stat(mount, path, &info) != 0 ||
+        info.is_directory || info.size > capacity)
+        return -1;
+    return fs_read_file(mount, path, buffer, capacity, bytes_read);
+}
+
 int gfx_register_framebuffer_from_sqrm(const sqrm_gpu_device_t *dev);
 int gfx_update_framebuffer_from_sqrm(const framebuffer_t *fb);
 
@@ -1373,10 +1396,13 @@ static int sqrm_load_module_by_desc_name_recursive(const char *modname, const ch
 
 static void sqrm_input_push_event_impl(const Event *e) {
     if (!e) return;
-    devfs_input_push_event(e);
-    // event_push takes non-const pointer; it copies the event into a ring internally.
     Event tmp = *e;
+    if (tmp.type == EVENT_KEY_PRESSED || tmp.type == EVENT_KEY_RELEASED) {
+        event_update_modifiers(
+            tmp.data.keyboard.keycode, tmp.type == EVENT_KEY_PRESSED);
+    }
     (void)event_push(&tmp);
+    devfs_input_push_event(&tmp);
 }
 
 /* DevFS registration wrapper for SQRM modules */
@@ -1429,6 +1455,7 @@ static int gfx_wrap_set_mode(uint32_t width, uint32_t height, uint32_t bpp) {
 
 static int gfx_wrap_blit_buffer(uint32_t dx, uint32_t dy, uint32_t w, uint32_t h,
                                 const void *src_buf, uint32_t src_stride) {
+    if (!g_active_gpu || !g_active_gpu->blit_buffer) return -1;
     return g_active_gpu->blit_buffer(&g_active_gpu->fb, dx, dy, src_buf, src_stride, w, h);
 }
 
@@ -1482,7 +1509,9 @@ static void sqrm_build_api(const sqrm_module_desc_t *desc, sqrm_kernel_api_t *ou
 
     out_api->irq_install_handler = irq_install_handler;
     out_api->irq_uninstall_handler = irq_uninstall_handler;
-    out_api->pic_send_eoi = pic_send_eoi;
+    out_api->pic_send_eoi = irq_compat_eoi;
+    out_api->irq_install_handler_flags = irq_install_handler_flags;
+    out_api->register_shared_irq = irq_register_shared_handler;
 
     out_api->get_system_ticks = get_system_ticks;
     out_api->ticks_to_ms = ticks_to_ms;
@@ -1529,7 +1558,7 @@ static void sqrm_build_api(const sqrm_module_desc_t *desc, sqrm_kernel_api_t *ou
 
         out_api->irq_install_handler   = irq_install_handler;
         out_api->irq_uninstall_handler = irq_uninstall_handler;
-        out_api->pic_send_eoi          = pic_send_eoi;
+        out_api->pic_send_eoi          = irq_compat_eoi;
 
         out_api->dma_alloc = dma_alloc;
         out_api->dma_free  = dma_free;
@@ -1569,6 +1598,7 @@ static void sqrm_build_api(const sqrm_module_desc_t *desc, sqrm_kernel_api_t *ou
 
     // NET modules also need PCI + MMIO
     if (desc->type == SQRM_TYPE_NET) {
+        out_api->fs_read_module_file = sqrm_read_module_file;
         out_api->pci_get_device_count = pci_get_device_count;
         out_api->pci_get_device = pci_get_device;
         out_api->pci_find_device = pci_find_device;
@@ -1582,6 +1612,8 @@ static void sqrm_build_api(const sqrm_module_desc_t *desc, sqrm_kernel_api_t *ou
         out_api->pci_cfg_read32 = pci_config_read_dword;
         out_api->pci_cfg_write32 = pci_config_write_dword;
         out_api->virt_to_phys = paging_virt_to_phys;
+        out_api->dma_alloc = dma_alloc;
+        out_api->dma_free = dma_free;
     }
 
     // USB/HID modules need PCI for controller enumeration and MMIO mapping (OHCI/EHCI).
@@ -1620,7 +1652,7 @@ static void sqrm_build_api(const sqrm_module_desc_t *desc, sqrm_kernel_api_t *ou
         /* IRQ — HDA interrupt-driven BDL completion */
         out_api->irq_install_handler   = irq_install_handler;
         out_api->irq_uninstall_handler = irq_uninstall_handler;
-        out_api->pic_send_eoi          = pic_send_eoi;
+        out_api->pic_send_eoi          = irq_compat_eoi;
 
         /* MMIO — HDA BAR0 mapping */
         out_api->ioremap         = ioremap;
@@ -2738,6 +2770,7 @@ static int sqrm_load_filtered(int (*want_type)(sqrm_module_type_t type)) {
             }
         }
 
+        com_write_string(COM1_PORT, ent.name);
         int lr = sqrm_load_one(full, ent.name, &api, NULL, 0);
         if (lr == 0) loaded_any = 1;
     }
@@ -2777,6 +2810,12 @@ typedef struct __attribute__((packed)) {
 } tpk_entry_t;
 
 int sqrm_load_initmod(void) {
+    // Idempotent: the bootstrap pass before boot-drive detection and the
+    // regular early-driver pass both call this.
+    static int s_initmod_done = 0;
+    if (s_initmod_done) return 0;
+    s_initmod_done = 1;
+
     uint64_t mod_phys = 0, mod_len = 0;
     if (multiboot2_get_initmod(&mod_phys, &mod_len) != 0 || mod_len < sizeof(tpk_header_t)) {
         com_write_string(COM1_PORT, "[SQRM] No initmod.tpk multiboot module supplied\n");
@@ -2788,6 +2827,24 @@ int sqrm_load_initmod(void) {
         com_write_string(COM1_PORT, "[SQRM] initmod.tpk: could not map module memory\n");
         return -1;
     }
+
+    com_write_string(COM1_PORT, "[SQRM-DEBUG] initmod physical address: ");
+    char dbuf[32];
+    itoa((int)mod_phys, dbuf, 16);
+    com_write_string(COM1_PORT, dbuf);
+
+    com_write_string(COM1_PORT, "\n[SQRM-DEBUG] initmod length: ");
+    itoa((int)mod_len, dbuf, 10);
+    com_write_string(COM1_PORT, dbuf);
+
+    com_write_string(COM1_PORT, "\n[SQRM-DEBUG] first 16 bytes: ");
+
+    for (int i = 0; i < 16; i++) {
+        com_write_hex(COM1_PORT, base[i]);
+        com_write_string(COM1_PORT, " ");
+    }
+
+    com_write_string(COM1_PORT, "\n");
 
     const tpk_header_t *hdr = (const tpk_header_t*)base;
     if (hdr->magic != TPK_MAGIC) {
@@ -2872,7 +2929,7 @@ static int want_late(sqrm_module_type_t t) {
 int sqrm_load_early_drivers(void) {
     // Bootstrap modules bundled in the multiboot2 initmod.tpk (if any) load
     // first, ahead of anything scanned from the boot drive.
-    sqrm_load_initmod();
+    //sqrm_load_initmod(); THIS SHIT ALREADY GETS CALLED.
 
     com_write_string(COM1_PORT, "[SQRM] Early load: GPU\n");
     sqrm_load_filtered(want_gpu_only);

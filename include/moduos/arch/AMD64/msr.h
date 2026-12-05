@@ -21,6 +21,10 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
 #define MSR_IA32_LSTAR  0xC0000082
 #define MSR_IA32_FMASK  0xC0000084
 
+#ifndef MSR_IA32_FS_BASE
+#define MSR_IA32_FS_BASE        0xC0000100
+#endif
+
 /* GS base MSRs (used for per-CPU data + SWAPGS) */
 #ifndef MSR_IA32_GS_BASE
 #define MSR_IA32_GS_BASE        0xC0000101

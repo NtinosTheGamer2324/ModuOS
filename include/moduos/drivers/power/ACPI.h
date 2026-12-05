@@ -150,6 +150,53 @@ typedef struct {
     uint16_t flags;
 } __attribute__((packed)) madt_interrupt_override_t;
 
+/* MADT Entry Type 4: Local APIC NMI (processor_id 0xFF = all CPUs) */
+typedef struct {
+    madt_entry_header_t header;
+    uint8_t processor_id;
+    uint16_t flags;
+    uint8_t lint;
+} __attribute__((packed)) madt_local_apic_nmi_t;
+
+/* MADT Entry Type 5: Local APIC address override (64-bit) */
+typedef struct {
+    madt_entry_header_t header;
+    uint16_t reserved;
+    uint64_t local_apic_address;
+} __attribute__((packed)) madt_local_apic_override_t;
+
+/* MADT Entry Type 9: Processor Local x2APIC */
+typedef struct {
+    madt_entry_header_t header;
+    uint16_t reserved;
+    uint32_t x2apic_id;
+    uint32_t flags;
+    uint32_t processor_uid;
+} __attribute__((packed)) madt_local_x2apic_t;
+
+#define MADT_ENTRY_LOCAL_APIC           0
+#define MADT_ENTRY_IOAPIC               1
+#define MADT_ENTRY_INT_OVERRIDE         2
+#define MADT_ENTRY_LOCAL_APIC_NMI       4
+#define MADT_ENTRY_LOCAL_APIC_OVERRIDE  5
+#define MADT_ENTRY_LOCAL_X2APIC         9
+
+/* MADT header flags */
+#define MADT_FLAG_PCAT_COMPAT           (1u << 0)
+
+/* Local APIC / x2APIC entry flags */
+#define MADT_LAPIC_ENABLED              (1u << 0)
+#define MADT_LAPIC_ONLINE_CAPABLE       (1u << 1)
+
+/* MPS INTI flags used by interrupt overrides and NMI entries */
+#define MADT_INTI_POLARITY_MASK         0x3u
+#define MADT_INTI_POLARITY_HIGH         0x1u
+#define MADT_INTI_POLARITY_LOW          0x3u
+#define MADT_INTI_TRIGGER_SHIFT         2
+#define MADT_INTI_TRIGGER_MASK          0x3u
+#define MADT_INTI_TRIGGER_EDGE          0x1u
+#define MADT_INTI_TRIGGER_LEVEL         0x3u
+
 /* MADT (Multiple APIC Description Table) */
 typedef struct {
     acpi_sdt_header_t header;
@@ -157,6 +204,9 @@ typedef struct {
     uint32_t flags;
     uint8_t entries[];
 } __attribute__((packed)) madt_t;
+
+/* FADT flag: PM timer is 32 bits wide instead of 24 */
+#define FADT_FLAG_TMR_VAL_EXT           (1u << 8)
 
 /* ACPI function declarations */
 

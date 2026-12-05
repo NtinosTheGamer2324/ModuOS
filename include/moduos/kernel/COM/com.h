@@ -69,6 +69,14 @@ typedef struct {
 /* Global COM port initialization tracking */
 extern uint8_t com_global_initialized;
 
+/* In-memory COM1 transcript retained across a kernel panic. */
+#define COM1_LOG_CAPACITY (256u * 1024u)
+uint32_t com1_log_count(void);
+char com1_log_get(uint32_t index);
+
+/* Serial output is gated on kernel debug level ON; panic forces it. */
+void com_set_force_output(int on);
+
 /* Function declarations */
 
 /**
@@ -205,5 +213,34 @@ int com_write_hex64(uint16_t port, uint64_t value);
  * @return Number of characters written
  */
 int com_printf(uint16_t port, const char* format, ...);
+
+/**
+ * Reprogram baud divisor and line format on a live port.
+ * Unlike com_init_ex() this takes effect even if the port is already initialized.
+ * @param divisor     Baud divisor (115200 / baud), 1..65535
+ * @param line_config COM_DATA_* | COM_STOP_* | COM_PARITY_*
+ * @return 0 on success, -1 on bad port/divisor
+ */
+int com_set_line(uint16_t port, uint16_t divisor, uint8_t line_config);
+
+/** Raw Modem Status Register (CTS/DSR/RI/DCD in bits 4..7). */
+uint8_t com_get_modem_status(uint16_t port);
+
+/** Raw Modem Control Register. */
+uint8_t com_get_modem_ctrl(uint16_t port);
+
+/** Drive the DTR and RTS output lines (other MCR bits preserved). */
+int com_set_modem_lines(uint16_t port, int dtr, int rts);
+
+/** Clear the receive and/or transmit FIFO. */
+int com_flush_fifo(uint16_t port, int rx, int tx);
+
+/**
+ * Register $/dev/serial/com1..com4 in DevFS. Call after devfs is usable
+ * (alongside devfs_input_init). Probes each UART; absent ports still get a
+ * node but return -ENODEV on read/write.
+ * @return 0 on success, first DevFS registration error otherwise
+ */
+int com_devfs_init(void);
 
 #endif /* COM_H */

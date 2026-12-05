@@ -3,6 +3,9 @@
 #include "moduos/drivers/graphics/VGA.h"
 #include "moduos/drivers/power/ACPI.h"
 #include "moduos/drivers/Time/RTC.h"
+#include "moduos/kernel/COM/com.h"
+#include "moduos/kernel/io/io.h"
+#include "moduos/drivers/input/ps2/ports.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -24,6 +27,121 @@ static void panic_header(const char* title)
 #include "moduos/drivers/graphics/framebuffer.h"
 #include "moduos/drivers/graphics/bitmap_font.h"
 #include "moduos/kernel/memory/string.h"
+
+static uint32_t fb_pack_rgb(const framebuffer_t *fb, uint8_t r, uint8_t g, uint8_t b);
+static void fb_draw_gradient_bg(const framebuffer_t *fb);
+static void fb_draw_text(const framebuffer_t *fb, uint32_t x, uint32_t y,
+                         const char *s, uint32_t fg, uint32_t scale,
+                         uint32_t max_w_px);
+
+static int panic_key_poll(void) {
+    static uint8_t extended;
+    static uint8_t released;
+
+    uint8_t status = inb(PS2_COMMAND_PORT);
+    if (!(status & PS2_STATUS_OUTPUT_BUFFER)) return 0;
+    if (status & 0x20) {
+        (void)inb(PS2_DATA_PORT);
+        return 0;
+    }
+    uint8_t code = inb(PS2_DATA_PORT);
+    if (code == 0xE0) { extended = 1; return 0; }
+    if (code == 0xF0) { released = 1; return 0; }
+    if (code & 0x80) {
+        code &= 0x7F;
+        released = 1;
+    }
+    if (released) {
+        released = 0;
+        extended = 0;
+        return 0;
+    }
+
+    int key = 0;
+    if (!extended && (code == 0x0D || code == 0x0F)) key = 1;
+    else if (extended && (code == 0x75 || code == 0x48)) key = 2;
+    else if (extended && (code == 0x72 || code == 0x50)) key = 3;
+    extended = 0;
+    return key;
+}
+
+static void panic_draw_com1_log(uint32_t scroll_rows) {
+    framebuffer_t fb;
+    if (VGA_GetFrameBufferMode() != FB_MODE_GRAPHICS ||
+        VGA_GetFrameBuffer(&fb) != 0 || !fb.addr) {
+        VGA_Clear();
+        VGA_Write("COM1 log viewer requires graphics mode. Press TAB to return.\n");
+        return;
+    }
+
+    fb_draw_gradient_bg(&fb);
+    uint32_t fg = fb_pack_rgb(&fb, 240, 245, 255);
+    uint32_t dim = fb_pack_rgb(&fb, 170, 185, 210);
+    fb_draw_text(&fb, 24, 18, "COM1 BOOT LOG", fg, 1, fb.width - 48);
+    fb_draw_text(&fb, 24, 40, "UP/DOWN: scroll   TAB: return (reboot timer disabled)", dim, 1,
+                 fb.width - 48);
+
+    uint32_t columns = (fb.width - 48) / 8;
+    uint32_t rows = (fb.height - 88) / 16;
+    if (columns == 0 || rows == 0) return;
+    if (columns > 255) columns = 255;
+
+    uint32_t count = com1_log_count();
+    uint32_t visual_row = 0;
+    uint32_t column = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        char ch = com1_log_get(i);
+        if (ch == '\r') continue;
+        if (ch == '\n') { visual_row++; column = 0; continue; }
+        if (column == columns) { visual_row++; column = 0; }
+        column++;
+    }
+    uint32_t total_rows = visual_row + (column ? 1u : 0u);
+    if (total_rows == 0) total_rows = 1;
+    uint32_t max_scroll = total_rows > rows ? total_rows - rows : 0;
+    if (scroll_rows > max_scroll) scroll_rows = max_scroll;
+    uint32_t first_row = max_scroll - scroll_rows;
+
+    char line[256];
+    uint32_t line_len = 0;
+    visual_row = 0;
+    column = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        char ch = com1_log_get(i);
+        if (ch == '\r') continue;
+        if (ch == '\n' || column == columns) {
+            if (visual_row >= first_row && visual_row < first_row + rows) {
+                line[line_len] = '\0';
+                fb_draw_text(&fb, 24, 68 + (visual_row - first_row) * 16,
+                             line, fg, 1, fb.width - 48);
+            }
+            visual_row++;
+            column = 0;
+            line_len = 0;
+            if (ch == '\n') continue;
+        }
+        if (line_len < sizeof(line) - 1) line[line_len++] = ch;
+        column++;
+    }
+    if (column && visual_row >= first_row && visual_row < first_row + rows) {
+        line[line_len] = '\0';
+        fb_draw_text(&fb, 24, 68 + (visual_row - first_row) * 16,
+                     line, fg, 1, fb.width - 48);
+    }
+}
+
+static int panic_wait_second(void) {
+    uint8_t start_second;
+    rtc_get_time(NULL, NULL, &start_second);
+    for (;;) {
+        int key = panic_key_poll();
+        if (key) return key;
+        uint8_t current_second;
+        rtc_get_time(NULL, NULL, &current_second);
+        if (current_second != start_second) return 0;
+        __asm__ volatile("pause");
+    }
+}
 
 static uint32_t fb_pack_rgb(const framebuffer_t *fb, uint8_t r, uint8_t g, uint8_t b) {
     if (!fb) return 0;
@@ -566,7 +684,8 @@ static void panic_draw_gui(const char* title, const char* message, const char* t
 
     /* The QR sits top-right of the card; the title and message wrap to a
      * narrower column so they never run under it. Small screens skip it. */
-    int show_qr = panic_qr_size > 0 && card_w >= 600 && card_h >= 400;
+    int show_qr = panic_qr_size > 0 && card_w >= 600 && card_h >= 400 &&
+                  strlen(message) < 240;
     uint32_t qr_scale = 0;
     uint32_t qr_panel = 0;
     uint32_t text_w = card_w - 56;
@@ -632,6 +751,12 @@ static void panic_draw_gui(const char* title, const char* message, const char* t
     code_line[pos] = '\0';
 
     fb_draw_text(&fb, card_x + 28, card_y + card_h - 140, code_line, fg2, 1, card_w - 56);
+    if (seconds_left < 0) {
+        fb_draw_text(&fb, card_x + 28, card_y + card_h - 80,
+                     "Automatic reboot disabled. Press TAB for COM1 log.",
+                     fg2, 1, card_w - 56);
+        return;
+    }
     /* Safely build reboot message */
     char reboot_line[128];
     pos = 0;
@@ -691,6 +816,7 @@ static void panic_draw_gui(const char* title, const char* message, const char* t
 void panic(const char* title, const char* message, const char* tips, const char* err_cat, const char* err_code, int reboot_delay)
 {
     __asm__ volatile("cli" ::: "memory");
+    com_set_force_output(1);
 
     /* Hand the display back to the raw console before drawing. */
     tty_panic_release();
@@ -698,14 +824,53 @@ void panic(const char* title, const char* message, const char* tips, const char*
     /* Encoded once up front: the redraw loop below only blits the result. */
     panic_qr_build(title, err_cat, err_code);
 
+    int timer_cancelled = 0;
     for (int i = reboot_delay; i >= 0; i--) {
         panic_header(title);
         panic_draw_gui(title, message, tips, err_cat, err_code, i);
-        rtc_wait_seconds(1);
+        int key = panic_wait_second();
+        if (key == 1) {
+            timer_cancelled = 1;
+            break;
+        }
     }
 
-    acpi_reboot();
-    for (;;) { __asm__("hlt"); }
+    if (!timer_cancelled) {
+        acpi_reboot();
+        for (;;) { __asm__ volatile("hlt"); }
+    }
+
+    uint32_t log_scroll = 0;
+    int log_view = timer_cancelled;
+    int redraw = 1;
+    for (;;) {
+        if (redraw) {
+            if (log_view) {
+                panic_draw_com1_log(log_scroll);
+            } else {
+                panic_header(title);
+                panic_draw_gui(title, message, tips, err_cat, err_code, -1);
+            }
+            redraw = 0;
+        }
+
+        int key = panic_key_poll();
+        if (key == 1) {
+            log_view = !log_view;
+            redraw = 1;
+            continue;
+        }
+        if (log_view && key == 2 && log_scroll < UINT32_MAX) {
+            log_scroll++;
+            redraw = 1;
+        }
+        if (log_view && key == 3 && log_scroll > 0) {
+            log_scroll--;
+            redraw = 1;
+        }
+        if (key) continue;
+        __asm__ volatile("pause");
+    }
 }
 
 // Zenith4 deprecated, this is now just for init.

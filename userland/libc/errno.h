@@ -41,8 +41,10 @@ int *__errno_location(void);
 #define EPIPE       32
 #define EDOM        33
 #define ERANGE      34
+#define EDEADLK     35
 #define ENOSYS      38
 #define ENOTEMPTY   39
 #define EILSEQ      84
+#define ETIMEDOUT  110
 
 #endif /* _ERRNO_H */

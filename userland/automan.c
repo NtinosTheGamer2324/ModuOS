@@ -10,6 +10,9 @@
 #define MAX_RESPAWN_RATE 5          // Max respawns within RESPAWN_WINDOW seconds
 #define RESPAWN_WINDOW   30         // Sliding window for respawn rate limiting (seconds)
 
+#define POWERCTL_SHUTDOWN 0
+#define POWERCTL_REBOOT   1
+
 //  Service flags 
 #define SVC_FLAG_RESPAWN    (1 << 0)  // Restart automatically on exit
 #define SVC_FLAG_CRITICAL   (1 << 1)  // Halt system if service can't be kept alive
@@ -44,6 +47,7 @@ static service_t g_services[MAX_SERVICES];
 static int       g_svc_count          = 0;
 static int       g_shutdown_requested = 0;
 static int       g_reboot_requested   = 0;
+static int       g_power_fd           = 0;
 
 // 
 // String / parsing utilities
@@ -184,7 +188,8 @@ static int svc_launch(service_t *s) {
         argv[argc] = NULL;
         char *envp[] = { NULL };
         int rc = execve(argv[0] ? argv[0] : s->path, argv, envp);
-        printf("[AutoMan] execve failed for %s (rc=%d)\n", s->path, rc);
+        printf("[AutoMan] execve failed for %s (rc=%d errno=%d)\n",
+               s->path, rc, errno);
         exit(1);
     }
     // Parent
@@ -527,13 +532,23 @@ static void service_monitor_loop(void) {
         sleep(1);
     }
 
-    //Orderly shutdown
-    if (g_shutdown_requested || g_reboot_requested) {
-        printf("[AutoMan] %s sequence initiated.\n",
-               g_reboot_requested ? "Reboot" : "Shutdown");
+    if (g_shutdown_requested) {
+        int action = POWERCTL_SHUTDOWN;
+
+        printf("[AutoMan] PowerOff sequence initialized.\n");
         shutdown_all_services();
-        printf("[AutoMan] %s complete. Halting.\n",
-               g_reboot_requested ? "Reboot" : "Shutdown");
+        
+        int rc = invoke(g_power_fd, &action, sizeof(action), NULL, 0);
+        if (rc == 0) printf("[AutoMan] powering-off.\n");
+    } else if (g_reboot_requested) {
+        int action = POWERCTL_REBOOT;
+
+        printf("[AutoMan] Reboot sequence initialized.\n");
+
+        shutdown_all_services();
+        
+        int rc = invoke(g_power_fd, &action, sizeof(action), NULL, 0);
+        if (rc == 0) printf("[AutoMan] rebooting.\n");
     }
 
     // PID 1 must never exit — sleep forever and let the kernel do the rest
@@ -549,6 +564,9 @@ int md_main(long argc, char **argv) {
 
     memset(g_services, 0, sizeof(g_services));
     g_svc_count = 0;
+
+    g_power_fd = open("$/dev/power", O_RDWR);
+    if (g_power_fd < 0) printf("[AutoMan] power kservice could not be accessed.\n");
 
     load_autostart();
     print_service_status();

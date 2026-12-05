@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "libc/string.h"
 #include "userctl_ipc.h"
+#include "lib_cfg.h"
 
 #define ANSI_RED     "\033[31m\b"
 #define ANSI_PURPLE  "\033[35m\b"
@@ -39,38 +40,6 @@ void zsbanner(void) {
     printf(ANSI_CYAN "v0.5.1\n" ANSI_RESET);
 }
 
-const char* get_pc_name() {
-    const char* path = "/ModuOS/System64/pcname.txt";
-    fs_file_info_t file_info;
-
-    if (stat(path, &file_info) < 0) {
-        return NULL;
-    }
-
-    int fd = open(path, O_RDONLY, 0);
-    if (fd < 0) {
-        return NULL;
-    }
-
-    char* buffer = (char*)malloc(file_info.size + 1);
-    if (!buffer) {
-        close(fd);
-        return NULL;
-    }
-
-    ssize_t bytes_read = read(fd, buffer, file_info.size);
-    if (bytes_read < 0) {
-        free(buffer);
-        close(fd);
-        return NULL;
-    }
-
-    buffer[bytes_read] = '\0';
-    close(fd);
-
-    return (const char*)buffer;
-}
-
 int md_main(long argc, char **argv) {
     /* ^C at the prompt must not kill the shell; children restore SIG_DFL. */
     signal(SIGINT, SIG_IGN);
@@ -91,6 +60,19 @@ int md_main(long argc, char **argv) {
     static char args[192];
     static char app_path[256];
     static char args_copy[192];
+    char host[128];
+
+    /* A missing or unreadable system.cfg must not take the shell down;
+     * fall back to a placeholder hostname instead. */
+    host[0] = '\0';
+    config_file_t cfg;
+    if (OpenFile("/ModuOS/System64/system.cfg", &cfg) == 0) {
+        if (GetStringValue("Network", "hostname", &cfg, host, sizeof(host)) != 0)
+            host[0] = '\0';
+        CloseFile(&cfg);
+    } else {
+        printf("%swarning: system.cfg missing%s\n", ANSI_ORANGE, ANSI_RESET);
+    }
 
     int who = (int)syscall(SYS_GETUID, 0, 0, 0);
     if (who < 0) who = 1;
@@ -102,8 +84,7 @@ int md_main(long argc, char **argv) {
         itoa(who, name, 10);
     }
 
-    const char* host = get_pc_name();
-    if (!host || strcmp(host, "") == 0) { host = "{unknown}"; }
+    if (host[0] == '\0') strcpy(host, "{unknown}");
 
     while (g_running) {
         if (getcwd(cwd, sizeof(cwd)) == NULL) {

@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include "moduos/kernel/loader/dlinfo.h"
 #include "moduos/kernel/process/signals.h"
+#include "moduos/kernel/percpu.h"
 
 // ---------------------------------------------------------------------------
 // container_of — recover the enclosing struct from a member pointer.
@@ -125,8 +126,13 @@ typedef struct process {
     int      nice;
     int      priority;
     uint32_t weight;
+    int      cpu;   /* owning runqueue (CPU index, SMP) */
     uint64_t total_time;
     volatile int need_resched;
+    /* 1 from the moment a CPU selects this task to run until context_switch_asm
+     * has saved its registers and left its kernel stack. While set, no other
+     * CPU may switch to it (steal/wake) and nobody may free it. */
+    volatile int on_cpu;
 
     // CPU context
     cpu_context_t context;
@@ -212,7 +218,32 @@ typedef struct process {
     uint64_t signal_fault_error;
     ucontext_t signal_fault_context;
 
+    // -----------------------------------------------------------------------
+    // Threads (see kernel/process/thread.c)
+    //
+    // A thread is a process_t that shares the address space, mm bookkeeping
+    // (heap/mmap fields), file descriptors and environment of its thread-group
+    // leader. The leader is the original process (pid == tgid). Non-leader
+    // threads are NOT on the parent's children list; they are reaped by
+    // thread_join()/detach or when the group finishes.
+    // -----------------------------------------------------------------------
+    uint32_t         tgid;           // thread group id; 0 for non-threaded procs
+    struct process  *group_leader;   // NULL for leaders and ordinary processes
+    volatile int     thread_extra;   // leader only: live NON-leader threads
+    volatile int     group_exit;     // leader only: whole group is exiting
+    int              group_status;   // leader only: status for group exit
+    volatile int     group_hold;     // leader only: leader thread gone, final
+                                     //   teardown still owed; not reapable
+    int              thread_retval;  // thread only: value passed to thread_exit
+    volatile int     thread_detached;
+    uint64_t         fs_base;        // user TLS base (IA32_FS_BASE)
+
 } process_t;
+
+/* The process that owns the shared mm / fd table / environment. */
+static inline process_t *process_group_leader(process_t *p) {
+    return (p && p->group_leader) ? p->group_leader : p;
+}
 
 // ---------------------------------------------------------------------------
 // Global process table
@@ -230,6 +261,13 @@ void       process_table_init(void);
 process_t *process_alloc(void);
 void       process_free(process_t *p);
 process_t *process_find(uint32_t pid);
+
+/* Serializes direct walks of process_table[] (scheduler tick's sleep
+ * timeout scan) against process_alloc()/process_free() on other CPUs. */
+void       process_table_lock(void);
+void       process_table_unlock(void);
+void       process_table_lock_irqsave(uint64_t *flags);
+void       process_table_unlock_irqrestore(uint64_t flags);
 
 /* Resets a 512-byte FXSAVE-format buffer to the hardware POST default
  * (FCW = 0x037F, MXCSR = 0x1F80, all FP exceptions masked). A zeroed
@@ -279,14 +317,26 @@ void switch_to(process_t *prev, process_t *next);
 
 extern volatile process_t *current;
 
+/* Defined in arch/AMD64/cpu.c.  Declared here so the per-CPU accessor can
+ * live in this header without pulling in the full arch header. */
+cpu_local_t *cpu_local_get(void);
+
+/*
+ * Every CPU has its own current process.  cpu_local->current_process is
+ * authoritative wherever GS is set up; the global 'current' remains the
+ * BSP's copy for early-boot code that runs before per-CPU state exists.
+ */
 static inline process_t *get_current(void) {
+    cpu_local_t *pcpu = cpu_local_get();
+    if (pcpu != NULL && pcpu->current_process != 0)
+        return (process_t *)(uintptr_t)pcpu->current_process;
     return (process_t *)current;
 }
 
 uint64_t process_get_current_cr3(void);
 
 static inline process_t *process_get_current(void) {
-    return (process_t *)current;
+    return get_current();
 }
 
 // ---------------------------------------------------------------------------
@@ -294,18 +344,23 @@ static inline process_t *process_get_current(void) {
 // ---------------------------------------------------------------------------
 
 void sleep_on(void *channel);
+/* Caller may hold a condition lock; publishes sleep before releasing it. */
+void scheduler_sleep_prepare(void *channel);
 void wakeup(void *channel);
+/* Caller holds the process table lock. */
+void scheduler_wake_process_locked(process_t *target);
 int  send_signal(uint32_t pid, int sig);
 
 process_t *process_get_by_pid(uint32_t pid);
 
-static inline void process_sleep(uint64_t ms) {
-    if (current) {
+static inline void process_sleep(uint64_t ticks) {
+    process_t *p = process_get_current();
+    if (p) {
         /* The tick handler ignores sleepers with 0 ticks left, so a
          * zero-length sleep would block forever. */
-        if (ms == 0) { schedule(); return; }
-        current->sleep_ticks = ms;
-        sleep_on((void *)(uintptr_t)current->pid);
+        if (ticks == 0) { schedule(); return; }
+        p->sleep_ticks = ticks;
+        sleep_on((void *)(uintptr_t)p->pid);
     }
 }
 
@@ -324,6 +379,7 @@ void process_exit(int status);
 // ---------------------------------------------------------------------------
 
 uint32_t process_alloc_pid(void);
+void     process_release_pid(uint32_t pid);
 int      process_register(process_t *proc);
 int      process_unregister(uint32_t pid);
 

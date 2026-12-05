@@ -41,6 +41,7 @@ long               strtol(const char *s, char **end, int base);
 long long          strtoll(const char *s, char **end, int base);
 unsigned long      strtoul(const char *s, char **end, int base);
 unsigned long long strtoull(const char *s, char **end, int base);
+double strtod(const char *nptr, char **endptr);
 
 /* Pseudo-random */
 int  rand(void);
@@ -58,5 +59,6 @@ int  setenv(const char *key, const char *val, int overwrite);   /* POSIX 3-arg f
 int  unsetenv(const char *key);
 void itoa(int value, char *str, int base);
 void ulltoa(unsigned long long value, char *str, int base, int upper);
+double atof(const char *nptr);
 
 #endif /* _STDLIB_H */

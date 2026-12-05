@@ -10,6 +10,7 @@
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/memory/string.h"
 #include "moduos/kernel/debug.h"
+#include "moduos/arch/AMD64/msr.h"
 
 // cpu_state_t has the same layout as cpu_context_t (9 uint64_t fields).
 // Forward-declare it as an opaque type so we can call the legacy asm stub
@@ -18,7 +19,8 @@ typedef cpu_context_t cpu_state_t;
 
 // Use the new context_switch_asm which matches cpu_context_t offsets exactly.
 extern void context_switch_asm(cpu_context_t *old_ctx, cpu_context_t *new_ctx,
-                               void *old_fpu, void *new_fpu, uint64_t new_cr3);
+                               void *old_fpu, void *new_fpu, uint64_t new_cr3,
+                               volatile int *old_on_cpu);
 
 // CR3 register access.
 // read_cr3 is non-static so process_init_new.c can link against it.
@@ -148,6 +150,15 @@ void switch_to(process_t *prev, process_t *next) {
     // Do this BEFORE CR3 switch to avoid running code in wrong address space
     fpu_lazy_on_context_switch(next);
 
+    // Per-thread TLS base. FS is not used by the kernel, so it is simply
+    // reloaded whenever the incoming thread's base differs from the outgoing
+    // one's (set_tls keeps p->fs_base and the MSR in step).
+    {
+        uint64_t old_fs = prev ? prev->fs_base : 0;
+        if (old_fs != next->fs_base)
+            wrmsr(MSR_IA32_FS_BASE, next->fs_base);
+    }
+
     // context_switch_asm stub expects cpu_state_t* which is aliased to
     // cpu_context_t* above - same layout, safe cast. The 'context' field
     // in process_new.h's process_t is the canonical save area.
@@ -157,6 +168,7 @@ void switch_to(process_t *prev, process_t *next) {
         &next->context,
         prev ? prev->fpu_state : NULL,
         next->fpu_state,
-        next_cr3
+        next_cr3,
+        prev ? &prev->on_cpu : NULL
     );
 }

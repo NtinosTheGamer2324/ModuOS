@@ -22,18 +22,22 @@
 #include "moduos/kernel/memory/paging.h"
 #include "moduos/kernel/memory/phys.h"
 #include <stddef.h>
+#include "moduos/kernel/rlock.h"
+
+/* One AHCI command slot + bounce buffer per port: serialize all SATAPI commands. */
+static rlock_t g_satapi_lock = RLOCK_INIT;
 #include "moduos/kernel/memory/string.h"
 
 // SATAPI devices (one per AHCI port)
-static satapi_device_t satapi_devices[AHCI_MAX_PORTS];
+static satapi_device_t satapi_devices[AHCI_MAX_DEVICES];
 static uint8_t satapi_initialized = 0;
 
 // Retry settings
-#define SATAPI_RETRY_COUNT 5
-#define SATAPI_SPINUP_DELAY_MS 1000
+#define SATAPI_RETRY_COUNT 3
+#define SATAPI_SPINUP_DELAY_MS 200
 
 // Timeout settings (in milliseconds)
-#define SATAPI_TIMEOUT_MS 5000
+#define SATAPI_TIMEOUT_MS 1000
 
 // ===========================================================================
 // Helper Functions
@@ -65,11 +69,13 @@ static void satapi_msleep(uint32_t ms) {
  */
 static int satapi_send_packet(uint8_t port_num, uint8_t *scsi_cmd, 
                                void *buffer, uint32_t buffer_len, int is_write) {
-    ahci_controller_t *ctrl = ahci_get_controller();
-    if (!ctrl || port_num >= AHCI_MAX_PORTS) {
+    ahci_controller_t *ctrl = ahci_get_controller_by_index(
+        AHCI_DEVICE_CONTROLLER(port_num));
+    if (!ctrl || port_num >= AHCI_MAX_DEVICES) {
         return SATAPI_ERR_INVALID_PORT;
     }
-    
+    uint8_t device_id = port_num;
+    port_num = AHCI_DEVICE_PORT(port_num);
     ahci_port_info_t *port_info = &ctrl->ports[port_num];
     hba_port_t *port = port_info->port;
     
@@ -113,8 +119,8 @@ static int satapi_send_packet(uint8_t port_num, uint8_t *scsi_cmd,
     /* Per-port DMA bounce buffer.
      * Must use a real physical address for PRDT; cannot assume virt==phys with paging.
      */
-    static uint64_t satapi_bounce_phys[AHCI_MAX_PORTS] = {0};
-    static uint8_t *satapi_bounce_virt[AHCI_MAX_PORTS] = {0};
+    static uint64_t satapi_bounce_phys[AHCI_MAX_DEVICES] = {0};
+    static uint8_t *satapi_bounce_virt[AHCI_MAX_DEVICES] = {0};
 
     void *dma_buf = NULL;
     uint64_t dma_phys = 0;
@@ -125,25 +131,25 @@ static int satapi_send_packet(uint8_t port_num, uint8_t *scsi_cmd,
             return SATAPI_ERR_HARDWARE;
         }
 
-        if (!satapi_bounce_phys[port_num]) {
+        if (!satapi_bounce_phys[device_id]) {
             uint64_t pa = phys_alloc_frame();
             if (!pa) {
                 COM_LOG_ERROR(COM1_PORT, "SATAPI: OOM allocating bounce page");
                 return SATAPI_ERR_HARDWARE;
             }
             /* Map bounce page into kernel VA space (identity mapping is present for RAM). */
-            satapi_bounce_phys[port_num] = pa;
-            satapi_bounce_virt[port_num] = (uint8_t*)phys_to_virt_kernel(pa);
-            if (!satapi_bounce_virt[port_num]) {
+            satapi_bounce_phys[device_id] = pa;
+            satapi_bounce_virt[device_id] = (uint8_t*)phys_to_virt_kernel(pa);
+            if (!satapi_bounce_virt[device_id]) {
                 COM_LOG_ERROR(COM1_PORT, "SATAPI: failed to map bounce page");
                 phys_free_frame(pa);
-                satapi_bounce_phys[port_num] = 0;
+                satapi_bounce_phys[device_id] = 0;
                 return SATAPI_ERR_HARDWARE;
             }
         }
 
-        dma_buf = satapi_bounce_virt[port_num];
-        dma_phys = satapi_bounce_phys[port_num];
+        dma_buf = satapi_bounce_virt[device_id];
+        dma_phys = satapi_bounce_phys[device_id];
 
         if (is_write) {
             memcpy(dma_buf, buffer, buffer_len);
@@ -223,7 +229,7 @@ static int satapi_send_packet(uint8_t port_num, uint8_t *scsi_cmd,
 // SCSI Commands
 // ===========================================================================
 
-int satapi_test_unit_ready(uint8_t port_num) {
+static int satapi_test_unit_ready_impl(uint8_t port_num) {
     uint8_t cmd[12] = {0};
     cmd[0] = SCSI_CMD_TEST_UNIT_READY;
     
@@ -247,7 +253,7 @@ int satapi_test_unit_ready(uint8_t port_num) {
     return result;
 }
 
-int satapi_request_sense(uint8_t port_num, uint8_t *sense_data, int sense_len) {
+static int satapi_request_sense_impl(uint8_t port_num, uint8_t *sense_data, int sense_len) {
     if (!sense_data || sense_len < 18) {
         return SATAPI_ERR_NULL_BUFFER;
     }
@@ -268,7 +274,7 @@ int satapi_request_sense(uint8_t port_num, uint8_t *sense_data, int sense_len) {
     return result;
 }
 
-int satapi_read_capacity(uint8_t port_num, uint32_t *total_blocks, uint32_t *block_size) {
+static int satapi_read_capacity_impl(uint8_t port_num, uint32_t *total_blocks, uint32_t *block_size) {
     uint8_t cmd[12] = {0};
     cmd[0] = SCSI_CMD_READ_CAPACITY_10;
     
@@ -309,7 +315,7 @@ int satapi_read_capacity(uint8_t port_num, uint32_t *total_blocks, uint32_t *blo
     return result;
 }
 
-int satapi_read_blocks(uint8_t port_num, uint32_t lba, uint32_t count, void *buffer) {
+static int satapi_read_blocks_impl(uint8_t port_num, uint32_t lba, uint32_t count, void *buffer) {
     if (!buffer) {
         return SATAPI_ERR_NULL_BUFFER;
     }
@@ -318,7 +324,7 @@ int satapi_read_blocks(uint8_t port_num, uint32_t lba, uint32_t count, void *buf
         return SATAPI_ERR_INVALID_COUNT;
     }
     
-    if (port_num >= AHCI_MAX_PORTS) {
+    if (port_num >= AHCI_MAX_DEVICES) {
         return SATAPI_ERR_INVALID_PORT;
     }
     
@@ -328,8 +334,9 @@ int satapi_read_blocks(uint8_t port_num, uint32_t lba, uint32_t count, void *buf
     
     // Try multiple times in case drive needs to spin up
     for (int attempt = 0; attempt < SATAPI_RETRY_COUNT; attempt++) {
-        // Check if unit is ready
-        int ready = satapi_test_unit_ready(port_num);
+        // Skip TEST UNIT READY if device already known-ready (avoid redundant SATAPI command after init)
+        int ready = (satapi_devices[port_num].ready == 1) ? SATAPI_SUCCESS :
+                     satapi_test_unit_ready(port_num);
         if (ready != SATAPI_SUCCESS) {
             if (attempt < SATAPI_RETRY_COUNT - 1) {
                 COM_LOG_WARN(COM1_PORT, "SATAPI: Drive not ready, waiting for spin-up");
@@ -427,7 +434,7 @@ int satapi_read_sector(uint8_t port_num, uint32_t lba, void *buffer) {
 // ===========================================================================
 
 int satapi_media_present(uint8_t port_num) {
-    if (port_num >= AHCI_MAX_PORTS) {
+    if (port_num >= AHCI_MAX_DEVICES) {
         return 0;
     }
     
@@ -454,7 +461,7 @@ int satapi_media_present(uint8_t port_num) {
 }
 
 void satapi_get_sense(uint8_t port_num, uint8_t *sense_key, uint8_t *asc, uint8_t *ascq) {
-    if (port_num >= AHCI_MAX_PORTS) {
+    if (port_num >= AHCI_MAX_DEVICES) {
         return;
     }
     
@@ -483,7 +490,7 @@ const char* satapi_get_asc_string(uint8_t asc) {
 }
 
 void satapi_dump_device_info(uint8_t port_num) {
-    if (port_num >= AHCI_MAX_PORTS) {
+    if (port_num >= AHCI_MAX_DEVICES) {
         com_write_string(COM1_PORT, "[SATAPI] Invalid port number\n");
         return;
     }
@@ -519,7 +526,7 @@ int satapi_init(void) {
     COM_LOG_INFO(COM1_PORT, "Initializing SATAPI driver");
     
     // Clear device structures
-    for (int i = 0; i < AHCI_MAX_PORTS; i++) {
+    for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
         satapi_devices[i].port_num = i;
         satapi_devices[i].present = 0;
         satapi_devices[i].ready = 0;
@@ -534,31 +541,34 @@ int satapi_init(void) {
     }
     
     // Scan AHCI ports for SATAPI devices
-    ahci_controller_t *ctrl = ahci_get_controller();
-    if (!ctrl) {
+    uint8_t controller_count = ahci_get_controller_count();
+    if (controller_count == 0) {
         COM_LOG_ERROR(COM1_PORT, "AHCI controller not initialized");
         return SATAPI_ERR_NOT_INIT;
     }
     
     int device_count = 0;
-    for (int i = 0; i < AHCI_MAX_PORTS; i++) {
-        if (ctrl->ports[i].type == AHCI_DEV_SATAPI) {
-            satapi_devices[i].present = 1;
-            device_count++;
-            
-            com_printf(COM1_PORT, "[SATAPI] Found SATAPI device on port %d\n", i);
-            
-            // Try to test if drive is ready (don't fail if no media)
-            int ready_result = satapi_test_unit_ready(i);
-            
-            if (ready_result == SATAPI_SUCCESS) {
-                uint32_t blocks, block_size;
-                if (satapi_read_capacity(i, &blocks, &block_size) == SATAPI_SUCCESS) {
-                    com_printf(COM1_PORT, "[SATAPI]   Media present: %u blocks x %u bytes\n", 
-                              blocks, block_size);
+    for (uint8_t c = 0; c < controller_count; c++) {
+        ahci_controller_t *ctrl = ahci_get_controller_by_index(c);
+        for (uint8_t p = 0; p < AHCI_MAX_PORTS; p++) {
+            uint8_t id = (uint8_t)AHCI_DEVICE_ID(c, p);
+            if (ctrl->ports[p].type == AHCI_DEV_SATAPI) {
+                satapi_devices[id].port_num = id;
+                satapi_devices[id].present = 1;
+                device_count++;
+
+                com_printf(COM1_PORT, "[SATAPI] Found SATAPI device %u\n", id);
+                int ready_result = satapi_test_unit_ready(id);
+
+                if (ready_result == SATAPI_SUCCESS) {
+                    uint32_t blocks, block_size;
+                    if (satapi_read_capacity(id, &blocks, &block_size) == SATAPI_SUCCESS) {
+                        com_printf(COM1_PORT, "[SATAPI]   Media present: %u blocks x %u bytes\n",
+                                  blocks, block_size);
+                    }
+                } else {
+                    com_write_string(COM1_PORT, "[SATAPI]   No media present (this is normal)\n");
                 }
-            } else {
-                com_write_string(COM1_PORT, "[SATAPI]   No media present (this is normal)\n");
             }
         }
     }
@@ -579,14 +589,14 @@ void satapi_shutdown(void) {
 }
 
 int satapi_is_device(uint8_t port_num) {
-    if (port_num >= AHCI_MAX_PORTS) {
+    if (port_num >= AHCI_MAX_DEVICES) {
         return 0;
     }
     return satapi_devices[port_num].present;
 }
 
 satapi_device_t* satapi_get_device(uint8_t port_num) {
-    if (port_num >= AHCI_MAX_PORTS) {
+    if (port_num >= AHCI_MAX_DEVICES) {
         return NULL;
     }
     
@@ -595,4 +605,33 @@ satapi_device_t* satapi_get_device(uint8_t port_num) {
     }
     
     return &satapi_devices[port_num];
+}
+
+// ---- locked public wrappers ----
+int satapi_test_unit_ready(uint8_t port_num) {
+    uint64_t f = rlock_acquire(&g_satapi_lock);
+    int rc = satapi_test_unit_ready_impl(port_num);
+    rlock_release(&g_satapi_lock, f);
+    return rc;
+}
+
+int satapi_request_sense(uint8_t port_num, uint8_t *sense_data, int sense_len) {
+    uint64_t f = rlock_acquire(&g_satapi_lock);
+    int rc = satapi_request_sense_impl(port_num, sense_data, sense_len);
+    rlock_release(&g_satapi_lock, f);
+    return rc;
+}
+
+int satapi_read_capacity(uint8_t port_num, uint32_t *total_blocks, uint32_t *block_size) {
+    uint64_t f = rlock_acquire(&g_satapi_lock);
+    int rc = satapi_read_capacity_impl(port_num, total_blocks, block_size);
+    rlock_release(&g_satapi_lock, f);
+    return rc;
+}
+
+int satapi_read_blocks(uint8_t port_num, uint32_t lba, uint32_t count, void *buffer) {
+    uint64_t f = rlock_acquire(&g_satapi_lock);
+    int rc = satapi_read_blocks_impl(port_num, lba, count, buffer);
+    rlock_release(&g_satapi_lock, f);
+    return rc;
 }

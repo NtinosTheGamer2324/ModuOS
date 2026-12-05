@@ -26,7 +26,16 @@ SQRM_DEFINE_MODULE(SQRM_TYPE_GENERIC, "mvc3");
 #define MVC3_DEFAULT_RING_BYTES  (1024u * 1024u)
 #define MVC3_MAX_RING_BYTES      (4u * 1024u * 1024u)
 #define MVC3_MAX_SESSIONS        4u
-#define MVC3_MAX_MAPPINGS        8u
+#define MVC3_MAX_MAPPINGS        16u
+
+/* Render-target limits.  Surfaces are kmalloc'd, so keep them bounded. */
+#define MVC3_MAX_SURFACE_DIM     8192u
+#define MVC3_MAX_SURFACE_BYTES   (64u * 1024u * 1024u)
+
+/* mvc3_session_t.target encoding: 0 = screen, N = mappings[N - 1],
+ * NONE = invalid SET_TARGET (draw ops are dropped). */
+#define MVC3_TGT_SCREEN          0u
+#define MVC3_TGT_NONE            0xFFFFFFFFu
 
 #define MVC3_STR2(x) #x
 #define MVC3_STR(x)  MVC3_STR2(x)
@@ -80,10 +89,20 @@ static void log2_kv(const char *name, uint64_t value) {
 
 /* ── Per-session off-screen buffer tracking ────────────────────────── */
 
+/*
+ * Plain ALLOC_BUF buffers leave pitch/width/height at 0 (geometry is owned by
+ * userland).  ALLOC_SURFACE buffers record their geometry so the kernel can
+ * use them as render targets and bounds-check them as blit sources.
+ */
 typedef struct {
     void    *kva;
     uint64_t size;
     uint64_t user_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t fmt;
+    int      is_surface;
 } mvc3_mapping_t;
 
 /* ── Per-session state ─────────────────────────────────────────────── */
@@ -107,6 +126,9 @@ typedef struct {
 
     mvc3_mapping_t mappings[MVC3_MAX_MAPPINGS];
     uint64_t       n_mappings;
+
+    /* Current render target; applies to FILL_RECT / BLIT / BLIT_BUF. */
+    uint32_t       target;
 } mvc3_session_t;
 
 static mvc3_session_t g_sessions[MVC3_MAX_SESSIONS];
@@ -300,16 +322,91 @@ static void sw_blit_buf(const framebuffer_t *fb,
     }
 }
 
+/* ── Render targets ────────────────────────────────────────────────── */
+
+static int mapping_find_user_va(const mvc3_session_t *s, uint64_t user_va) {
+    if (!user_va) return -1;
+    for (uint64_t i = 0; i < s->n_mappings; i++) {
+        if (s->mappings[i].kva && s->mappings[i].user_va == user_va)
+            return (int)i;
+    }
+    return -1;
+}
+
+/*
+ * Surfaces are plain system RAM, so they are described to the software
+ * rasterizer as a framebuffer_t.  phys_addr stays 0: nothing here may hand a
+ * surface to a GPU hook that expects scan-out memory.
+ */
+static void mapping_as_fb(const mvc3_mapping_t *m, framebuffer_t *out) {
+    memset_local(out, 0, sizeof(*out));
+    out->addr       = m->kva;
+    out->size_bytes = m->size;
+    out->width      = m->width;
+    out->height     = m->height;
+    out->pitch      = m->pitch;
+    out->bpp        = 32;
+    out->fmt        = FB_FMT_XRGB8888;
+}
+
+/*
+ * The blit_buf fields come straight from userland.  For surfaces the kernel
+ * knows the allocation size, so refuse any source extent that would read past
+ * it.  Legacy ALLOC_BUF buffers are deliberately not checked here to keep
+ * their existing behaviour.
+ */
+static int mapping_src_in_bounds(const mvc3_mapping_t *m,
+                                 uint32_t src_x, uint32_t src_y,
+                                 uint32_t w, uint32_t h, uint32_t pitch) {
+    if (!w || !h || !pitch) return 0;
+    uint64_t row_bytes = ((uint64_t)src_x + w) * 4u;
+    if (row_bytes > m->size) return 0;
+    uint64_t last_row = (uint64_t)src_y + h - 1u;
+    return last_row <= (m->size - row_bytes) / pitch;
+}
+
+static void op_set_target(mvc3_session_t *s, uint64_t handle) {
+    if (handle == MVC3_TARGET_SCREEN) {
+        s->target = MVC3_TGT_SCREEN;
+        return;
+    }
+    int idx = mapping_find_user_va(s, handle);
+    if (idx < 0 || !s->mappings[idx].is_surface) {
+        /* Drop instead of falling back to the screen: a stale handle must
+         * not make a backbuffer pass draw over the visible framebuffer. */
+        log("SET_TARGET: not a surface of this session, dropping draws");
+        s->target = MVC3_TGT_NONE;
+        return;
+    }
+    s->target = (uint32_t)idx + 1u;
+}
+
 /* ── Draw-slot dispatcher ──────────────────────────────────────────── */
 
 static void dispatch_slot(mvc3_session_t *s, const mvc3_ring_slot_t *slot) {
     if (!slot) return;
 
-    const framebuffer_t *fb = g_api->gfx_get_framebuffer ? g_api->gfx_get_framebuffer() : NULL;
+    if (slot->op == MVC3_OP_SET_TARGET) {
+        op_set_target(s, slot->u.set_target.handle);
+        return;
+    }
+    if (s->target == MVC3_TGT_NONE) return;
+
+    const int to_screen = (s->target == MVC3_TGT_SCREEN);
+    framebuffer_t        surf_fb;
+    const framebuffer_t *fb;
+
+    if (to_screen) {
+        fb = g_api->gfx_get_framebuffer ? g_api->gfx_get_framebuffer() : NULL;
+    } else {
+        mapping_as_fb(&s->mappings[s->target - 1u], &surf_fb);
+        fb = &surf_fb;
+    }
     if (!fb) return;
 
-    uint32_t caps = g_api->gfx_get_caps ? g_api->gfx_get_caps() : 0u;
-    int hw_2d = (caps & SQRM_GPU_CAP_2D_ACCEL);
+    /* GPU hooks address the scan-out buffer only; surfaces never see them. */
+    uint32_t caps = (to_screen && g_api->gfx_get_caps) ? g_api->gfx_get_caps() : 0u;
+    int hw_2d = (caps & SQRM_GPU_CAP_2D_ACCEL) != 0;
 
     switch (slot->op) {
     case MVC3_OP_FILL_RECT:
@@ -320,6 +417,7 @@ static void dispatch_slot(mvc3_session_t *s, const mvc3_ring_slot_t *slot) {
         break;
 
     case MVC3_OP_BLIT:
+#if MVC3_O_DEBUG
         log2("BLIT received from userland");
         log2_kv("  src_x", slot->u.blit.src_x);
         g_api->com_write_string(MVC3_COM2_PORT, "\n");
@@ -333,7 +431,7 @@ static void dispatch_slot(mvc3_session_t *s, const mvc3_ring_slot_t *slot) {
         g_api->com_write_string(MVC3_COM2_PORT, "\n");
         log2_kv("  h", slot->u.blit.h);
         g_api->com_write_string(MVC3_COM2_PORT, "\n");
-    
+#endif
         if (hw_2d && g_api->gfx_blit_rect)
             g_api->gfx_blit_rect(slot->u.blit.src_x, slot->u.blit.src_y, slot->u.blit.dst_x, slot->u.blit.dst_y, slot->u.blit.w, slot->u.blit.h);
         else
@@ -349,16 +447,21 @@ static void dispatch_slot(mvc3_session_t *s, const mvc3_ring_slot_t *slot) {
          * directly from its KVA — the physical pages are already kernel-owned,
          * so no usercopy or intermediate allocation is needed.
          */
-        void *src_kva = (void *)0;
-        for (uint64_t i = 0; i < s->n_mappings; i++) {
-            if (s->mappings[i].user_va == handle && s->mappings[i].kva) {
-                src_kva = s->mappings[i].kva;
-                break;
-            }
-        }
+        int src_idx = mapping_find_user_va(s, handle);
+        if (src_idx >= 0) {
+            const mvc3_mapping_t *src = &s->mappings[src_idx];
 
-        if (src_kva) {
-            sw_blit_buf(fb, (uint64_t)(uintptr_t)src_kva,
+            /* Source == target would be an overlapping memcpy; use BLIT. */
+            if (!to_screen && (uint32_t)src_idx + 1u == s->target) break;
+
+            if (src->is_surface &&
+                !mapping_src_in_bounds(src,
+                                       slot->u.blit_buf.src_x, slot->u.blit_buf.src_y,
+                                       slot->u.blit_buf.w,     slot->u.blit_buf.h,
+                                       slot->u.blit_buf.src_pitch))
+                break;
+
+            sw_blit_buf(fb, (uint64_t)(uintptr_t)src->kva,
                         slot->u.blit_buf.src_x,  slot->u.blit_buf.src_y,
                         slot->u.blit_buf.dst_x,  slot->u.blit_buf.dst_y,
                         slot->u.blit_buf.w,      slot->u.blit_buf.h,
@@ -601,10 +704,65 @@ static void handle_map_buf(mvc3_session_t *s, const mvc3_map_buf_req_t *req) {
         resp.size_bytes = (uint32_t)sz;
     }
 
-    const framebuffer_t *fb = g_api->gfx_get_framebuffer
-                            ? g_api->gfx_get_framebuffer() : (void *)0;
-    if (fb) { resp.pitch = fb->pitch; resp.fmt = (uint32_t)fb->fmt; }
+    if (s->mappings[mi].is_surface) {
+        resp.pitch = s->mappings[mi].pitch;
+        resp.fmt   = s->mappings[mi].fmt;
+    } else {
+        const framebuffer_t *fb = g_api->gfx_get_framebuffer
+                                ? g_api->gfx_get_framebuffer() : (void *)0;
+        if (fb) { resp.pitch = fb->pitch; resp.fmt = (uint32_t)fb->fmt; }
+    }
 
+    session_push_resp(s, &resp, sizeof(resp));
+}
+
+static void handle_alloc_surface(mvc3_session_t *s,
+                                 const mvc3_alloc_surface_req_t *req) {
+    mvc3_alloc_surface_resp_t resp;
+    memset_local(&resp, 0, sizeof(resp));
+    resp.hdr.magic       = MVC3_MAGIC;
+    resp.hdr.abi_version = MVC3_ABI_VERSION;
+    resp.hdr.cmd         = MVC3_CMD_ALLOC_SURFACE;
+    resp.hdr.size_bytes  = sizeof(resp);
+
+    if (s->n_mappings >= MVC3_MAX_MAPPINGS) {
+        log("ALLOC_SURFACE: mapping table full");
+        goto done;
+    }
+    if (req->fmt != MVC3_SURFACE_FMT_ARGB8888 ||
+        req->width == 0 || req->height == 0 ||
+        req->width > MVC3_MAX_SURFACE_DIM || req->height > MVC3_MAX_SURFACE_DIM) {
+        log("ALLOC_SURFACE: unsupported format or size");
+        goto done;
+    }
+
+    uint64_t pitch = (uint64_t)req->width * 4u;
+    uint64_t bytes = pitch * req->height;
+    if (bytes > MVC3_MAX_SURFACE_BYTES) {
+        log("ALLOC_SURFACE: exceeds MVC3_MAX_SURFACE_BYTES");
+        goto done;
+    }
+
+    uint64_t sz  = (bytes + 0xFFFu) & ~(uint64_t)0xFFF;
+    void    *buf = g_api->kmalloc(sz);
+    if (!buf) goto done;
+    memset_local(buf, 0, sz);
+
+    uint32_t idx = s->n_mappings++;
+    s->mappings[idx].kva        = buf;
+    s->mappings[idx].size       = sz;
+    s->mappings[idx].user_va    = 0;
+    s->mappings[idx].width      = req->width;
+    s->mappings[idx].height     = req->height;
+    s->mappings[idx].pitch      = (uint32_t)pitch;
+    s->mappings[idx].fmt        = req->fmt;
+    s->mappings[idx].is_surface = 1;
+
+    resp.handle     = (uint64_t)(uintptr_t)buf;
+    resp.pitch      = (uint32_t)pitch;
+    resp.size_bytes = (uint32_t)sz;
+
+done:
     session_push_resp(s, &resp, sizeof(resp));
 }
 
@@ -646,6 +804,10 @@ static uint32_t process_packet(mvc3_session_t *s) {
     case MVC3_CMD_ALLOC_BUF:
         if (consumed >= sizeof(mvc3_alloc_buf_req_t))
             handle_alloc_buf(s, (const mvc3_alloc_buf_req_t *)s->pkt_buf);
+        break;
+    case MVC3_CMD_ALLOC_SURFACE:
+        if (consumed >= sizeof(mvc3_alloc_surface_req_t))
+            handle_alloc_surface(s, (const mvc3_alloc_surface_req_t *)s->pkt_buf);
         break;
     case MVC3_CMD_MAP_BUF:
         if (consumed >= sizeof(mvc3_map_buf_req_t))

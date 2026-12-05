@@ -3,7 +3,7 @@
 
 int md_main(long argc, char** argv) {
     if (argc != 2) {
-        printf("Usage: unmount <slot>\n");
+        printf("Usage: umount <slot>\n");
         return 1;
     }
 

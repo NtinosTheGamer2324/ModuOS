@@ -1,0 +1,1636 @@
+/*
+ * setup.c -- ModuOS SETUP (GUI installer, mdw client built on guitk)
+ *
+ * Runs as a normal window under mdw: widgets come from lib_guitk, input and
+ * cursor handling belong to mdw. Start mdw first (the installer ISO's
+ * autostart does).
+ *
+ * This DOES NOT install a bootloader. Run SETUP first, then GRUBINSTALL.
+ *
+ * Wizard pages:
+ *   1. Welcome
+ *   2. Target disk   -- partition table editor (from mdparted_gui), mount /
+ *                       unmount (from coreutils mount/umount), FS choice + label
+ *   3. Confirm       -- summary, "format" checkbox
+ *   4. Installing    -- [format ->] mount -> mkdirs -> copies, with progress bar
+ *   5. Done
+ *
+ * Engines are the same ones the console tools use:
+ *   partitioning : vdrive_read_sector()/vdrive_write_sector() on the MBR
+ *   formatting   : vfs_mkfs()  (same request the `mkfs` coreutil builds)
+ *   mounting     : mount_drive() / unmount_slot() / list_mounts()
+ *
+ * Destructive disk actions (Wipe, Delete) need a typed "yes" on a dedicated
+ * confirmation page. Formatting only happens from the Confirm page with the
+ * Format box ticked.
+ *
+ * The install runs synchronously inside the Install button callback. It keeps
+ * the window painted through ui_pump(), which drops every input event except
+ * resizes so nothing can be triggered while files are copying.
+ *
+ * Build note: dynamic app, same as mdwlogon (setup:fnt,windows,guitk in
+ * DYNAMIC_APPS). The target needs windows.sqrl, fnt.sqrl and guitk.sqrl to
+ * run it again after install.
+ */
+#include "libc/libc.h"
+#include "libc/string.h"
+#include "lib_guitk.h"
+#include <stdint.h>
+
+/* Target disk mount point */
+static char g_disk_path[256] = "";
+
+/* Directories to create on the target */
+const char *mk_dirs[] = {
+    "/Apps/",
+    "/Users/",
+    "/ModuOS/",
+    "/ModuOS/shared/",
+    "/ModuOS/shared/assets/",
+    "/ModuOS/shared/assets/fonts/",
+    "/ModuOS/shared/assets/mouse/",
+    "/ModuOS/shared/assets/wallpapers/",
+    "/ModuOS/shared/boot/",
+    "/ModuOS/shared/boot/bimg/",
+    "/ModuOS/shared/certs/",
+    "/ModuOS/shared/config/",
+    "/ModuOS/shared/lib/",
+    "/ModuOS/shared/pak/",
+    "/ModuOS/shared/template/",
+    "/ModuOS/shared/template/user/",
+    "/ModuOS/shared/template/user/.config/",
+    "/ModuOS/shared/template/user/Apps/",
+    "/ModuOS/shared/template/user/Desktop/",
+    "/ModuOS/shared/template/user/Documents/",
+    "/ModuOS/shared/template/user/Downloads/",
+    "/ModuOS/shared/template/user/Media/",
+
+    "/ModuOS/System64/",
+    "/ModuOS/System64/Apps/",
+    "/ModuOS/System64/Auth/",
+    "/ModuOS/System64/Auth/usr/",
+    "/ModuOS/System64/Auth/usr/mdman/",
+    "/ModuOS/System64/auto/",
+    "/ModuOS/System64/boot/",
+    "/ModuOS/System64/boot/grub/",
+    "/ModuOS/System64/boot/krane/",
+    "/ModuOS/System64/md/",
+    "/ModuOS/System64/ssh/",
+};
+int g_mkdirs = sizeof(mk_dirs) / sizeof(mk_dirs[0]);
+
+/* Files to copy from ISO root to target */
+typedef struct {
+    const char *src;
+    const char *dst;
+} cp_file_t;
+
+const cp_file_t cp_files[] = {
+
+    /* Root applications */
+    {"/Apps/", "/Apps/"},
+
+    /* Shared assets */
+    {"/ModuOS/shared/assets/bimg.ilib",
+     "/ModuOS/shared/assets/bimg.ilib"},
+
+    {"/ModuOS/shared/assets/icons.ilib",
+     "/ModuOS/shared/assets/icons.ilib"},
+
+    {"/ModuOS/shared/assets/mouse.ilib",
+     "/ModuOS/shared/assets/mouse.ilib"},
+
+    {"/ModuOS/shared/assets/fonts/Terminus.fnt",
+     "/ModuOS/shared/assets/fonts/Terminus.fnt"},
+
+    {"/ModuOS/shared/assets/fonts/Unicode.fnt",
+     "/ModuOS/shared/assets/fonts/Unicode.fnt"},
+
+    {"/ModuOS/shared/assets/mouse/arrow.bmp",
+     "/ModuOS/shared/assets/mouse/arrow.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/cross.bmp",
+     "/ModuOS/shared/assets/mouse/cross.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/eraser.bmp",
+     "/ModuOS/shared/assets/mouse/eraser.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/hand.bmp",
+     "/ModuOS/shared/assets/mouse/hand.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/move.bmp",
+     "/ModuOS/shared/assets/mouse/move.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/not-allowed.bmp",
+     "/ModuOS/shared/assets/mouse/not-allowed.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/pencil.bmp",
+     "/ModuOS/shared/assets/mouse/pencil.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/text.bmp",
+     "/ModuOS/shared/assets/mouse/text.bmp"},
+
+    {"/ModuOS/shared/assets/mouse/watch.bmp",
+     "/ModuOS/shared/assets/mouse/watch.bmp"},
+
+    {"/ModuOS/shared/assets/wallpapers/MDWallpaper.bmp",
+     "/ModuOS/shared/assets/wallpapers/MDWallpaper.bmp"},
+
+    /* Certificates */
+    {"/ModuOS/shared/certs/cacert.pem",
+     "/ModuOS/shared/certs/cacert.pem"},
+
+    /* Configuration */
+    {"/ModuOS/shared/config/.autoshell.cfg",
+     "/ModuOS/shared/config/.autoshell.cfg"},
+
+    {"/ModuOS/shared/config/.fext.ini",
+     "/ModuOS/shared/config/.fext.ini"},
+
+    {"/ModuOS/shared/config/.mdbk.ini",
+     "/ModuOS/shared/config/.mdbk.ini"},
+
+    /* Shared libraries */
+    {"/ModuOS/shared/lib/crypto.sqrl",
+     "/ModuOS/shared/lib/crypto.sqrl"},
+
+    {"/ModuOS/shared/lib/fnt.sqrl",
+     "/ModuOS/shared/lib/fnt.sqrl"},
+
+    {"/ModuOS/shared/lib/ld-moduos.sqrl",
+     "/ModuOS/shared/lib/ld-moduos.sqrl"},
+
+    {"/ModuOS/shared/lib/libc.sqrl",
+     "/ModuOS/shared/lib/libc.sqrl"},
+
+    {"/ModuOS/shared/lib/mdwebkit.sqrl",
+     "/ModuOS/shared/lib/mdwebkit.sqrl"},
+
+    {"/ModuOS/shared/lib/tls.sqrl",
+     "/ModuOS/shared/lib/tls.sqrl"},
+
+    {"/ModuOS/shared/lib/windows.sqrl",
+     "/ModuOS/shared/lib/windows.sqrl"},
+
+    /* System packages */
+    {"/ModuOS/shared/pak/coreutils.pak",
+     "/ModuOS/shared/pak/coreutils.pak"},
+
+    {"/ModuOS/shared/pak/minhwdrivers.pak",
+     "/ModuOS/shared/pak/minhwdrivers.pak"},
+
+    /* System executables and configuration */
+    {"/ModuOS/System64/automan.sqr",
+     "/ModuOS/System64/automan.sqr"},
+
+    {"/ModuOS/System64/initmod.tpk",
+     "/ModuOS/System64/initmod.tpk"},
+
+    {"/ModuOS/System64/mdsys.sqr",
+     "/ModuOS/System64/mdsys.sqr"},
+
+    {"/ModuOS/System64/pcname.txt",
+     "/ModuOS/System64/pcname.txt"},
+
+    {"/ModuOS/System64/system.cfg",
+     "/ModuOS/System64/system.cfg"},
+
+    /* Root account */
+    {"/ModuOS/System64/Auth/usr/mdman/user.scf",
+     "/ModuOS/System64/Auth/usr/mdman/user.scf"},
+
+    /* Autostart */
+    {"/ModuOS/System64/auto/automan.txt",
+     "/ModuOS/System64/auto/automan.txt"},
+
+    {"/ModuOS/System64/auto/autostart",
+     "/ModuOS/System64/auto/autostart"},
+
+    /* Bootloader configurations (not the bootloader itself) */
+    {"/ModuOS/System64/boot/grub/grub.cfg",
+     "/ModuOS/System64/boot/grub/grub.cfg"},
+
+    {"/ModuOS/System64/boot/krane/krane.cfg",
+     "/ModuOS/System64/boot/krane/krane.cfg"},
+
+    /* Kernel modules */
+    {"/ModuOS/System64/md/",
+     "/ModuOS/System64/md/"},
+
+    /* Network daemon */
+    {"/ModuOS/System64/Apps/netd.sqr",
+     "/ModuOS/System64/Apps/netd.sqr"},
+};
+
+/* Keep this after cp_files: its size is now known. */
+int g_cpfiles = sizeof(cp_files) / sizeof(cp_files[0]);
+
+#define TOTAL_STEPS (g_total_steps)
+
+#define MAX_PARTS     4
+#define MAX_DRIVES    16
+#define SECTOR_SIZE   512
+#define MB_SECTORS    2048u            /* 1 MiB in 512-byte sectors */
+
+#define WIN_W   660
+#define WIN_H   540
+
+/* Log line colours (0xAARRGGBB). 0 = use the theme's text colour. */
+#define C_TEXT_DEFAULT      0u
+#define C_TEXT_DIM          0xFF8C94A6u
+#define C_ACCENT            0xFF6FB2FFu
+#define C_OK                0xFF5FD37Fu
+#define C_WARN              0xFFE8C468u
+#define C_ERR               0xFFE0483Fu
+
+/* ---- Model ------------------------------------------------------- */
+
+typedef struct {
+    int      present;
+    int      index;            /* 1..4 */
+    uint64_t lba_start;
+    uint64_t sectors;
+    uint64_t size_mb;
+    uint8_t  type_byte;
+    char     fs[16];
+    char     fstype[16];
+    int      mounted;
+    int      slot;
+} part_t;
+
+typedef struct {
+    char     dev_path[128];
+    char     model[48];
+    char     type[24];
+    char     serial[24];
+    uint64_t capacity_mb;
+    int      read_only;
+    part_t   parts[MAX_PARTS];
+} drive_t;
+
+/* ---- KV parser (same approach as lsblk / mdparted) --------------- */
+
+static char g_kv[4096];
+static int  g_kv_len;
+
+static void kv_load(int fd) {
+    g_kv_len = 0;
+    char tmp[256];
+    ssize_t n;
+    while ((n = read(fd, tmp, sizeof(tmp))) > 0) {
+        if (g_kv_len + (int)n < (int)sizeof(g_kv) - 1) {
+            memcpy(g_kv + g_kv_len, tmp, n);
+            g_kv_len += (int)n;
+        }
+    }
+    g_kv[g_kv_len] = '\0';
+}
+
+static int kv_get(const char *key, char *out, int out_sz) {
+    const char *p = g_kv;
+    int klen = strlen(key);
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, key, klen) == 0) {
+            const char *q = p + klen;
+            while (*q == ' ' || *q == ':' || *q == '\t') q++;
+            int i = 0;
+            while (*q && *q != '\n' && i < out_sz - 1) out[i++] = *q++;
+            out[i] = '\0';
+            return 1;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+    }
+    out[0] = '\0';
+    return 0;
+}
+
+static uint64_t kv_get_u64(const char *key) {
+    char tmp[32];
+    kv_get(key, tmp, sizeof(tmp));
+    uint64_t v = 0;
+    for (int i = 0; tmp[i] >= '0' && tmp[i] <= '9'; i++) v = v * 10 + (uint64_t)(tmp[i] - '0');
+    return v;
+}
+
+static int kv_get_int(const char *key) { return (int)kv_get_u64(key); }
+
+static void kvkey(char *out, int sz, const char *pfx, int n, const char *sfx) {
+    int i = 0;
+    while (*pfx && i < sz - 1) out[i++] = *pfx++;
+    if (i < sz - 1) out[i++] = (char)('0' + n);
+    while (*sfx && i < sz - 1) out[i++] = *sfx++;
+    out[i] = '\0';
+}
+
+/* ---- Tiny string helpers ----------------------------------------- */
+
+static int sl(const char *s) { int n = 0; while (s[n]) n++; return n; }
+
+static void scat(char *dst, int cap, const char *s) {
+    int n = sl(dst);
+    while (*s && n < cap - 1) dst[n++] = *s++;
+    dst[n] = '\0';
+}
+
+static void scat_u(char *dst, int cap, uint64_t v) {
+    char t[24];
+    int n = 0;
+    if (v == 0) t[n++] = '0';
+    while (v > 0 && n < (int)sizeof(t)) { t[n++] = (char)('0' + (v % 10)); v /= 10; }
+    int d = sl(dst);
+    for (int i = n - 1; i >= 0 && d < cap - 1; i--) dst[d++] = t[i];
+    dst[d] = '\0';
+}
+
+static void sset(char *dst, int cap, const char *s) { dst[0] = '\0'; scat(dst, cap, s); }
+
+static int str_eq(const char *a, const char *b) {
+    while (*a && *b) { if (*a != *b) return 0; a++; b++; }
+    return *a == *b;
+}
+
+static int starts_with(const char *s, const char *pfx) {
+    while (*pfx) { if (*s != *pfx) return 0; s++; pfx++; }
+    return 1;
+}
+
+static int parse_u(const char *s, uint64_t *out) {
+    int any = 0;
+    uint64_t v = 0;
+    while (*s == ' ') s++;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (uint64_t)(*s++ - '0'); any = 1; }
+    *out = v;
+    return any;
+}
+
+static void fmt_mb(uint64_t mb, char *out, int cap) {
+    out[0] = '\0';
+    if (mb == 0) { scat(out, cap, "<1M"); return; }
+    if (mb < 1024) { scat_u(out, cap, mb); scat(out, cap, "M"); }
+    else           { scat_u(out, cap, mb / 1024); scat(out, cap, "G"); }
+}
+
+static uint8_t vid_from_path(const char *path) {
+    const char *p = path;
+    while (*p) {
+        if (strncmp(p, "vDrive", 6) == 0) {
+            uint64_t v; parse_u(p + 6, &v);
+            return (uint8_t)v;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* ---- UI state ---------------------------------------------------- */
+
+typedef enum { PG_WELCOME = 0, PG_DISK, PG_CONFIRM, PG_INSTALL, PG_DONE } page_t;
+typedef enum { FS_FAT32 = 0, FS_EXT2 = 1 } fs_choice_t;
+typedef enum { SMOD_NONE = 0, SMOD_WIPE, SMOD_DELETE } modal_t;
+
+#define LOG_LINES 5
+
+static struct {
+    page_t    page;
+    drive_t   drives[MAX_DRIVES];
+    int       ndrives, cur, sel_part;
+
+    fs_choice_t fs;
+    int       do_format;
+    char      f_size[16];
+    char      f_label[16];
+
+    modal_t   modal;
+
+    /* install target (captured on Confirm) */
+    int       t_vid;
+    int       t_part;          /* 0-based */
+
+    char      log[LOG_LINES][96];
+    uint32_t  log_col[LOG_LINES];
+    int       log_count;
+
+    /* progress page */
+    char      phase[24];
+    char      item[96];
+    int       step, errors, dirs_done, copies_done, total;
+    int       failed_now;
+    int       install_ok;
+} ui;
+
+static int g_total_steps = 1;
+
+static drive_t *curd(void) { return &ui.drives[ui.cur]; }
+
+static void log_refresh(void);
+
+static void log_line(const char *text, uint32_t col) {
+    if (ui.log_count == LOG_LINES) {
+        for (int i = 1; i < LOG_LINES; i++) {
+            sset(ui.log[i-1], sizeof(ui.log[0]), ui.log[i]);
+            ui.log_col[i-1] = ui.log_col[i];
+        }
+        ui.log_count--;
+    }
+    sset(ui.log[ui.log_count], sizeof(ui.log[0]), text);
+    ui.log_col[ui.log_count] = col;
+    ui.log_count++;
+    log_refresh();
+}
+
+/* ---- Drive / partition loading ----------------------------------- */
+
+static void drive_load(drive_t *d) {
+    for (int i = 0; i < MAX_PARTS; i++) d->parts[i].present = 0;
+
+    int fd = open(d->dev_path, O_RDONLY, 0);
+    if (fd < 0) return;
+    kv_load(fd);
+    close(fd);
+
+    kv_get("model",  d->model,  sizeof(d->model));
+    kv_get("type",   d->type,   sizeof(d->type));
+    kv_get("serial", d->serial, sizeof(d->serial));
+    d->capacity_mb = kv_get_u64("capacity_mb");
+    d->read_only   = kv_get_int("read_only");
+
+    /* Exact sector counts / type byte come from the MBR itself (that is
+     * also what the mkfs coreutil reads), the KV blob only has MB. */
+    uint8_t mbr[SECTOR_SIZE];
+    int mbr_ok = (vdrive_read_sector(vid_from_path(d->dev_path), 0, mbr) == 0 &&
+                  mbr[510] == 0x55 && mbr[511] == 0xAA);
+
+    for (int p = 1; p <= MAX_PARTS; p++) {
+        char key[40];
+        kvkey(key, sizeof(key), "part", p, "_present");
+        if (!kv_get_int(key)) { d->parts[p-1].present = 0; continue; }
+
+        part_t *pt = &d->parts[p-1];
+        pt->present = 1;
+        pt->index   = p;
+        kvkey(key, sizeof(key), "part", p, "_lba");     pt->lba_start = kv_get_u64(key);
+        kvkey(key, sizeof(key), "part", p, "_mb");      pt->size_mb   = kv_get_u64(key);
+        kvkey(key, sizeof(key), "part", p, "_fs");      kv_get(key, pt->fs,     sizeof(pt->fs));
+        kvkey(key, sizeof(key), "part", p, "_fstype");  kv_get(key, pt->fstype, sizeof(pt->fstype));
+        kvkey(key, sizeof(key), "part", p, "_mounted"); pt->mounted   = kv_get_int(key);
+        kvkey(key, sizeof(key), "part", p, "_slot");    pt->slot      = kv_get_int(key);
+
+        pt->sectors   = pt->size_mb * MB_SECTORS;
+        pt->type_byte = 0;
+        if (mbr_ok) {
+            const uint8_t *e = mbr + 446 + (p - 1) * 16;
+            uint32_t s = rd32(e + 12);
+            if (s) pt->sectors = s;
+            pt->type_byte = e[4];
+        }
+    }
+}
+
+static int enumerate_drives(void) {
+    int count = 0;
+    int dir = opendir("$/dev/");
+    if (dir < 0) return 0;
+
+    char entry[96];
+    int is_dir_flag;
+    uint32_t entry_size;
+
+    while (readdir(dir, entry, sizeof(entry), &is_dir_flag, &entry_size) > 0) {
+        if (is_dir_flag) continue;
+        if (strncmp(entry, "vDrive", 6) != 0) continue;
+        if (count >= MAX_DRIVES) break;
+
+        char candidate[128];
+        sset(candidate, sizeof(candidate), "$/dev/");
+        scat(candidate, sizeof(candidate), entry);
+
+        int seen = 0;   /* kernel may list each vDrive twice */
+        for (int i = 0; i < count; i++)
+            if (str_eq(ui.drives[i].dev_path, candidate)) { seen = 1; break; }
+        if (seen) continue;
+
+        sset(ui.drives[count].dev_path, sizeof(ui.drives[0].dev_path), candidate);
+        drive_load(&ui.drives[count]);
+        count++;
+    }
+    closedir(dir);
+    return count;
+}
+
+/* ---- Free-space search (MBR, primary only, 1 MiB aligned) -------- */
+
+/* Finds the largest free gap. Returns sectors, writes start LBA to *start. */
+static uint64_t largest_gap(drive_t *d, uint64_t *start) {
+    uint64_t cap = d->capacity_mb * (uint64_t)MB_SECTORS;
+    uint64_t lba[MAX_PARTS], end[MAX_PARTS];
+    int n = 0;
+    for (int i = 0; i < MAX_PARTS; i++) {
+        if (!d->parts[i].present) continue;
+        lba[n] = d->parts[i].lba_start;
+        end[n] = d->parts[i].lba_start + d->parts[i].sectors;
+        n++;
+    }
+    for (int i = 1; i < n; i++) {           /* insertion sort by start */
+        uint64_t a = lba[i], b = end[i];
+        int j = i - 1;
+        while (j >= 0 && lba[j] > a) { lba[j+1] = lba[j]; end[j+1] = end[j]; j--; }
+        lba[j+1] = a; end[j+1] = b;
+    }
+
+    uint64_t cursor = MB_SECTORS, best = 0, best_start = 0;
+    for (int i = 0; i <= n; i++) {
+        uint64_t limit = (i < n) ? lba[i] : cap;
+        if (limit > cursor && limit - cursor > best) { best = limit - cursor; best_start = cursor; }
+        if (i < n && end[i] > cursor) {
+            cursor = (end[i] + MB_SECTORS - 1) / MB_SECTORS * MB_SECTORS;
+        }
+    }
+    *start = best_start;
+    return best;
+}
+
+/* ---- Partition ops (same on-disk behaviour as mdparted) ---------- */
+
+static int guard_writable(void) {
+    if (curd()->read_only) { log_line("Drive is read-only.", C_ERR); return 0; }
+    return 1;
+}
+
+static void do_wipe(void) {
+    if (!guard_writable()) return;
+    for (int i = 0; i < MAX_PARTS; i++)
+        if (curd()->parts[i].present && curd()->parts[i].mounted) {
+            log_line("A partition is mounted - unmount it first.", C_ERR);
+            return;
+        }
+
+    uint8_t vid = vid_from_path(curd()->dev_path);
+    uint8_t mbr[SECTOR_SIZE];
+    if (vdrive_read_sector(vid, 0, mbr) < 0) { log_line("Failed to read MBR.", C_ERR); return; }
+
+    memset(mbr + 446, 0, 64);        /* keep bootstrap code, clear entries */
+    mbr[510] = 0x55; mbr[511] = 0xAA;
+
+    if (vdrive_write_sector(vid, 0, mbr) < 0) { log_line("Failed to write MBR.", C_ERR); return; }
+    log_line("Partition table cleared.", C_OK);
+    drive_load(curd());
+    ui.sel_part = -1;
+}
+
+static void do_mkpart(uint64_t start_lba, uint64_t sectors, uint8_t type_byte) {
+    if (!guard_writable()) return;
+    if (sectors == 0) { log_line("Size must be > 0.", C_ERR); return; }
+
+    int slot = -1;
+    for (int i = 0; i < MAX_PARTS; i++) if (!curd()->parts[i].present) { slot = i; break; }
+    if (slot < 0) { log_line("MBR already has 4 primary partitions.", C_ERR); return; }
+
+    uint8_t vid = vid_from_path(curd()->dev_path);
+    uint8_t mbr[SECTOR_SIZE];
+    if (vdrive_read_sector(vid, 0, mbr) < 0) { log_line("Failed to read MBR.", C_ERR); return; }
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA) {
+        memset(mbr + 446, 0, 64);
+        mbr[510] = 0x55; mbr[511] = 0xAA;
+    }
+
+    uint32_t s = (uint32_t)start_lba, c = (uint32_t)sectors;
+    uint8_t *e = mbr + 446 + slot * 16;
+    e[0] = 0x00;
+    e[1] = 0xFE; e[2] = 0xFF; e[3] = 0xFF;
+    e[4] = type_byte;
+    e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;
+    e[8]  = (uint8_t)s;        e[9]  = (uint8_t)(s >> 8);
+    e[10] = (uint8_t)(s >> 16); e[11] = (uint8_t)(s >> 24);
+    e[12] = (uint8_t)c;        e[13] = (uint8_t)(c >> 8);
+    e[14] = (uint8_t)(c >> 16); e[15] = (uint8_t)(c >> 24);
+
+    if (vdrive_write_sector(vid, 0, mbr) < 0) { log_line("Failed to write MBR.", C_ERR); return; }
+
+    char m[96];
+    sset(m, sizeof(m), "Created partition ");
+    scat_u(m, sizeof(m), (uint64_t)(slot + 1));
+    scat(m, sizeof(m), " (");
+    scat_u(m, sizeof(m), sectors / MB_SECTORS);
+    scat(m, sizeof(m), "M). It will be formatted at install time.");
+    log_line(m, C_OK);
+
+    drive_load(curd());
+    ui.sel_part = slot;
+}
+
+static uint8_t fs_type_byte(void) { return ui.fs == FS_EXT2 ? 0x83 : 0x0B; }
+
+static void act_new(int whole) {
+    uint64_t start, gap = largest_gap(curd(), &start);
+    if (gap < MB_SECTORS) { log_line("No free space (>= 1M) on this drive.", C_ERR); return; }
+
+    uint64_t sectors;
+    if (whole) {
+        sectors = gap;
+    } else {
+        uint64_t mb;
+        if (!parse_u(ui.f_size, &mb) || mb == 0) { log_line("Enter a size in MB first.", C_WARN); return; }
+        sectors = mb * MB_SECTORS;
+        if (sectors > gap) {
+            char m[96];
+            sset(m, sizeof(m), "Only ");
+            scat_u(m, sizeof(m), gap / MB_SECTORS);
+            scat(m, sizeof(m), "M free in the largest gap.");
+            log_line(m, C_ERR);
+            return;
+        }
+    }
+    do_mkpart(start, sectors, fs_type_byte());
+}
+
+static void do_delete(int p0) {
+    if (!guard_writable()) return;
+    if (p0 < 0 || p0 >= MAX_PARTS) return;
+    part_t *pt = &curd()->parts[p0];
+    if (!pt->present) { log_line("No such partition.", C_ERR); return; }
+    if (pt->mounted)  { log_line("Partition is mounted - unmount first.", C_ERR); return; }
+
+    uint8_t vid = vid_from_path(curd()->dev_path);
+    uint8_t mbr[SECTOR_SIZE];
+    if (vdrive_read_sector(vid, 0, mbr) < 0) { log_line("Failed to read MBR.", C_ERR); return; }
+    memset(mbr + 446 + p0 * 16, 0, 16);
+    if (vdrive_write_sector(vid, 0, mbr) < 0) { log_line("Failed to write MBR.", C_ERR); return; }
+
+    log_line("Partition removed.", C_OK);
+    drive_load(curd());
+    ui.sel_part = -1;
+}
+
+/* ---- Mount ops (coreutils mount/umount semantics) ---------------- */
+
+static void do_mount(int p0) {
+    part_t *pt = &curd()->parts[p0];
+    if (!pt->present) { log_line("No such partition.", C_ERR); return; }
+    if (pt->mounted)  { log_line("Already mounted.", C_WARN); return; }
+
+    int r = mount_drive((int)vid_from_path(curd()->dev_path), (uint32_t)pt->lba_start, 0); /* 0 = autodetect */
+    if (r < 0) { log_line("Mount failed (is it formatted?).", C_ERR); return; }
+
+    char m[96];
+    sset(m, sizeof(m), "Mounted at slot ");
+    scat_u(m, sizeof(m), (uint64_t)r);
+    scat(m, sizeof(m), ".");
+    log_line(m, C_OK);
+    drive_load(curd());
+}
+
+static void do_unmount(int p0) {
+    part_t *pt = &curd()->parts[p0];
+    if (!pt->present) { log_line("No such partition.", C_ERR); return; }
+    if (!pt->mounted) { log_line("Not mounted.", C_WARN); return; }
+
+    if (unmount_slot(pt->slot) < 0) { log_line("Unmount failed.", C_ERR); return; }
+    log_line("Unmounted.", C_OK);
+    drive_load(curd());
+}
+
+/* Work out the $/mnt/<name> directory a freshly mounted slot lives at. */
+static int dir_exists(const char *path) {
+    int fd = opendir(path);
+    if (fd < 0) return 0;
+    closedir(fd);
+    return 1;
+}
+
+static int find_mount_path(int vid, int part1, int slot, char *out, int cap) {
+    char cand[160];
+
+    /* 1. the label list_mounts() reports is the mount name */
+    fs_mount_info_t mi[MAX_MOUNTS];
+    int n = list_mounts(mi, MAX_MOUNTS);
+    for (int i = 0; i < n; i++) {
+        if (mi[i].slot != slot || !mi[i].label[0]) continue;
+        sset(cand, sizeof(cand), "$/mnt/");
+        scat(cand, sizeof(cand), mi[i].label);
+        if (dir_exists(cand)) { sset(out, cap, cand); return 1; }
+    }
+
+    /* 2. $/mnt/vDriveN-pX */
+    char want[40];
+    sset(want, sizeof(want), "vDrive");
+    scat_u(want, sizeof(want), (uint64_t)vid);
+    scat(want, sizeof(want), "-p");
+    scat_u(want, sizeof(want), (uint64_t)part1);
+
+    int dir = opendir("$/mnt");
+    if (dir >= 0) {
+        char name[128]; int isd; uint32_t sz;
+        while (readdir(dir, name, sizeof(name), &isd, &sz) > 0) {
+            if (starts_with(name, want)) {
+                sset(out, cap, "$/mnt/");
+                scat(out, cap, name);
+                closedir(dir);
+                return 1;
+            }
+        }
+        closedir(dir);
+    }
+
+    sset(cand, sizeof(cand), "$/mnt/");
+    scat(cand, sizeof(cand), want);
+    if (dir_exists(cand)) { sset(out, cap, cand); return 1; }
+    return 0;
+}
+
+/* ====================================================================
+ *  Install engine (same mkdirs/copy logic as the console setup)
+ * ==================================================================== */
+
+static void ui_pump(void);
+
+static void set_item(const char *phase, const char *item, int failed) {
+    sset(ui.phase, sizeof(ui.phase), phase);
+    sset(ui.item,  sizeof(ui.item),  item);
+    ui.failed_now = failed;
+    ui_pump();
+}
+
+static void err_log(const char *what, const char *path) {
+    char m[96];
+    sset(m, sizeof(m), what);
+    scat(m, sizeof(m), path);
+    log_line(m, C_ERR);
+}
+
+static void mkdirs(void) {
+    char path[512];
+
+    for (int i = 0; i < g_mkdirs; i++) {
+        sset(path, sizeof(path), g_disk_path);
+        scat(path, sizeof(path), mk_dirs[i]);
+
+        int rc = mkdir(path);
+
+        ui.step++;
+        ui.dirs_done++;
+        if (rc != 0) { ui.errors++; err_log("mkdir failed: ", mk_dirs[i]); }
+
+        set_item("Directories", mk_dirs[i], rc != 0);
+    }
+}
+
+int copy(const char *src, const char *dst) {
+    int dir_fd = opendir(src);
+    if (dir_fd >= 0) {
+        mkdir(dst);
+
+        char name_buf[256];
+        int is_dir;
+        uint32_t size;
+        char sub_src[512];
+        char sub_dst[512];
+        int result = 0;
+
+        while (1) {
+            int rc = readdir(dir_fd, name_buf, sizeof(name_buf), &is_dir, &size);
+            if (rc == 0) break;
+            if (rc < 0) { result = 4; break; }
+
+            if (name_buf[0] == '.' && (name_buf[1] == '\0' || (name_buf[1] == '.' && name_buf[2] == '\0'))) {
+                continue;
+            }
+
+            strcpy(sub_src, src);
+            if (sub_src[strlen(sub_src) - 1] != '/') strcat(sub_src, "/");
+            strcat(sub_src, name_buf);
+
+            strcpy(sub_dst, dst);
+            if (sub_dst[strlen(sub_dst) - 1] != '/') strcat(sub_dst, "/");
+            strcat(sub_dst, name_buf);
+
+            int err = copy(sub_src, sub_dst);
+            if (err != 0) {
+                result = err;
+                err_log("copy failed: ", sub_src);
+            }
+        }
+        closedir(dir_fd);
+        return result;
+    }
+
+    /* Plain file: show it, keep the window alive while we copy. */
+    set_item("Copying", src, 0);
+
+    int in = open(src, O_RDONLY, 0);
+    if (in < 0) return 2;
+
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { close(in); return 3; }
+
+    size_t buf_sz = 256 * 1024;
+    char *buf = (char*)malloc(buf_sz);
+    if (!buf) { buf_sz = 64 * 1024; buf = (char*)malloc(buf_sz); }
+    if (!buf) { buf_sz = 16 * 1024; buf = (char*)malloc(buf_sz); }
+    if (!buf) { close(in); close(out); return 6; }
+
+    for (;;) {
+        ssize_t rd = read(in, buf, buf_sz);
+        if (rd == 0) break;
+        if (rd < 0) { free(buf); close(in); close(out); return 4; }
+
+        size_t off = 0;
+        while (off < (size_t)rd) {
+            ssize_t wr = write(out, buf + off, (size_t)rd - off);
+            if (wr <= 0) { free(buf); close(in); close(out); return 5; }
+            off += (size_t)wr;
+        }
+        ui_pump();   /* repaint between chunks of big files */
+    }
+
+    free(buf);
+    close(in);
+    close(out);
+    return 0;
+}
+
+static void copies(void) {
+    char path[512];
+
+    for (int i = 0; i < g_cpfiles; i++) {
+        sset(path, sizeof(path), g_disk_path);
+        scat(path, sizeof(path), cp_files[i].dst);
+
+        int rc = copy(cp_files[i].src, path);
+
+        ui.step++;
+        ui.copies_done++;
+        if (rc != 0) { ui.errors++; err_log("failed: ", cp_files[i].dst); }
+
+        set_item("Copying", cp_files[i].dst, rc != 0);
+    }
+}
+
+static int install_fail(const char *msg) {
+    ui.errors++;
+    log_line(msg, C_ERR);
+    set_item("Failed", msg, 1);
+    return 0;
+}
+
+/* Whole install: [unmount -> mkfs] -> mount -> mkdirs -> copies. */
+static int run_install(void) {
+    drive_t *d = curd();
+    part_t  *pt = &d->parts[ui.t_part];
+    int vid = ui.t_vid;
+
+    ui.step = ui.errors = ui.dirs_done = ui.copies_done = 0;
+    g_total_steps = (ui.do_format ? 1 : 0) + 1 + g_mkdirs + g_cpfiles;
+    ui.total = g_total_steps;
+    ui.log_count = 0;
+
+    /* -- format -- */
+    if (ui.do_format) {
+        set_item("Formatting", ui.fs == FS_EXT2 ? "ext2" : "FAT32", 0);
+
+        if (pt->mounted) {
+            if (unmount_slot(pt->slot) < 0) return install_fail("Could not unmount target before format.");
+            pt->mounted = 0;
+        }
+
+        vfs_mkfs_req_t req;
+        memset(&req, 0, sizeof(req));
+        strncpy(req.fs_name, ui.fs == FS_EXT2 ? "ext2" : "fat32", sizeof(req.fs_name) - 1);
+        strncpy(req.label, ui.f_label[0] ? ui.f_label : "MODUOS", sizeof(req.label) - 1);
+        req.vdrive_id = (int32_t)vid;
+        req.start_lba = (uint32_t)pt->lba_start;
+        req.sectors   = (uint32_t)pt->sectors;
+        req.flags     = 0;
+        req.fat32_sectors_per_cluster = 0;   /* kernel picks */
+
+        int rc = vfs_mkfs(&req);
+        if (rc == -10 && ui.fs == FS_FAT32) {
+            /* >32GiB FAT32: same as `mkfs ... --force` */
+            req.flags = VFS_MKFS_FLAG_FORCE;
+            rc = vfs_mkfs(&req);
+        }
+        if (rc != 0) return install_fail("mkfs failed.");
+
+        ui.step++;
+        log_line("Formatted.", C_OK);
+    }
+
+    /* -- mount -- */
+    set_item("Mounting", "target partition", 0);
+    drive_load(d);
+    pt = &d->parts[ui.t_part];
+
+    int slot;
+    if (pt->mounted) {
+        slot = pt->slot;
+    } else {
+        slot = mount_drive(vid, (uint32_t)pt->lba_start, 0);
+        if (slot < 0) return install_fail("Mount failed - is the partition formatted?");
+    }
+    if (!find_mount_path(vid, pt->index, slot, g_disk_path, sizeof(g_disk_path)))
+        return install_fail("Could not locate the mount point under $/mnt.");
+
+    ui.step++;
+    {
+        char m[96];
+        sset(m, sizeof(m), "Target: ");
+        scat(m, sizeof(m), g_disk_path);
+        log_line(m, C_ACCENT);
+    }
+
+    /* -- files -- */
+    mkdirs();
+    copies();
+
+    set_item(ui.errors ? "Finished with errors" : "Finished", "", ui.errors != 0);
+    return ui.errors == 0;
+}
+
+/* ====================================================================
+ *  guitk front end
+ * ==================================================================== */
+
+#define LOG_VIEWS 3     /* disk, install and done pages each show the log */
+
+static struct {
+    tk_ui_t     *ui;
+    tk_widget_t *step;
+    tk_widget_t *pg_welcome, *pg_disk, *pg_confirm, *pg_install, *pg_done, *pg_modal;
+    tk_widget_t *footer, *btn_back, *btn_next;
+
+    tk_widget_t *d_info, *d_detail, *d_list, *d_gap;
+    tk_widget_t *d_prev, *d_next, *d_refresh, *d_new, *d_whole, *d_delete, *d_wipe;
+    tk_widget_t *d_mount, *d_unmount, *d_fat32, *d_ext2, *d_size, *d_label;
+
+    tk_widget_t *c_disk, *c_part, *c_fs, *c_count, *c_format, *c_note;
+    tk_widget_t *i_phase, *i_bar, *i_item, *i_counts;
+    tk_widget_t *n_title, *n_body;
+    tk_widget_t *m_title, *m_field;
+
+    tk_widget_t *log_line_w[LOG_VIEWS][LOG_LINES];
+} gw;
+
+static int sel_ok(void) {
+    return ui.sel_part >= 0 && curd()->parts[ui.sel_part].present;
+}
+
+static void set_fg_or_theme(tk_widget_t *w, uint32_t col) {
+    if (col) tk_set_fg(w, col);
+    else     tk_clear_colors(w);
+}
+
+/* ---- text helpers ------------------------------------------------ */
+
+static void pad_to(char *dst, int cap, const char *s, int width) {
+    int start = sl(dst);
+    scat(dst, cap, s);
+    while (sl(dst) - start < width && sl(dst) < cap - 1) scat(dst, cap, " ");
+}
+
+/* The list widget has one string per row, so the partition table is laid out
+ * in fixed columns; this relies on the system font being monospace. */
+static void fmt_row(char *out, int cap, const char *num, const char *lba,
+                    const char *size, const char *fs, const char *mnt,
+                    const char *slot) {
+    out[0] = '\0';
+    pad_to(out, cap, num, 4);
+    pad_to(out, cap, lba, 12);
+    pad_to(out, cap, size, 8);
+    pad_to(out, cap, fs, 10);
+    pad_to(out, cap, mnt, 9);
+    scat(out, cap, slot);
+}
+
+static void part_row_text(drive_t *d, int i, char *out, int cap) {
+    part_t *pt = &d->parts[i];
+    char num[8], lba[24], size[16], slot[8];
+
+    sset(num, sizeof(num), "");
+    scat_u(num, sizeof(num), (uint64_t)(i + 1));
+    if (!pt->present) { fmt_row(out, cap, num, "(free)", "", "", "", ""); return; }
+
+    sset(lba, sizeof(lba), "");
+    scat_u(lba, sizeof(lba), pt->lba_start);
+    fmt_mb(pt->size_mb, size, sizeof(size));
+    const char *fs_show = (pt->mounted && pt->fstype[0]) ? pt->fstype : (pt->fs[0] ? pt->fs : "-");
+    if (pt->mounted) { sset(slot, sizeof(slot), ""); scat_u(slot, sizeof(slot), (uint64_t)pt->slot); }
+    else             { sset(slot, sizeof(slot), "-"); }
+    fmt_row(out, cap, num, lba, size, fs_show, pt->mounted ? "yes" : "no", slot);
+}
+
+/* ---- view sync: model -> widgets ---------------------------------- */
+
+static void log_refresh(void) {
+    if (!gw.ui) return;
+    for (int v = 0; v < LOG_VIEWS; v++) {
+        for (int i = 0; i < LOG_LINES; i++) {
+            tk_widget_t *l = gw.log_line_w[v][i];
+            /* a single space keeps the row height when the line is unused */
+            tk_set_text(l, i < ui.log_count ? ui.log[i] : " ");
+            set_fg_or_theme(l, i < ui.log_count ? ui.log_col[i] : C_TEXT_DEFAULT);
+        }
+    }
+}
+
+static void sync_disk_buttons(void) {
+    drive_t *d = curd();
+    int ro = d->read_only;
+    int ok = sel_ok();
+
+    tk_set_enabled(gw.d_prev, ui.ndrives > 1);
+    tk_set_enabled(gw.d_next, ui.ndrives > 1);
+    tk_set_enabled(gw.d_new,    !ro);
+    tk_set_enabled(gw.d_whole,  !ro);
+    tk_set_enabled(gw.d_delete, !ro && ok);
+    tk_set_enabled(gw.d_wipe,   !ro);
+    tk_set_enabled(gw.d_mount,   ok && !d->parts[ui.sel_part].mounted);
+    tk_set_enabled(gw.d_unmount, ok &&  d->parts[ui.sel_part].mounted);
+}
+
+static void sync_disk_rows(void) {
+    drive_t *d = curd();
+    char line[160], cap[16], fr[16];
+
+    sset(line, sizeof(line), d->dev_path);
+    scat(line, sizeof(line), "   ");
+    scat(line, sizeof(line), d->model[0] ? d->model : "(unknown model)");
+    tk_set_text(gw.d_info, line);
+
+    fmt_mb(d->capacity_mb, cap, sizeof(cap));
+    sset(line, sizeof(line), "type=");
+    scat(line, sizeof(line), d->type[0] ? d->type : "?");
+    scat(line, sizeof(line), "  capacity=");
+    scat(line, sizeof(line), cap);
+    scat(line, sizeof(line), "  read_only=");
+    scat(line, sizeof(line), d->read_only ? "yes" : "no");
+    tk_set_text(gw.d_detail, line);
+    tk_set_fg(gw.d_detail, d->read_only ? C_WARN : C_TEXT_DIM);
+
+    tk_list_clear(gw.d_list);
+    for (int i = 0; i < MAX_PARTS; i++) {
+        part_row_text(d, i, line, sizeof(line));
+        tk_list_add(gw.d_list, line);
+    }
+    tk_list_select(gw.d_list, ui.sel_part);
+
+    uint64_t gs, gap = largest_gap(d, &gs);
+    fmt_mb(gap / MB_SECTORS, fr, sizeof(fr));
+    sset(line, sizeof(line), "Largest free gap: ");
+    scat(line, sizeof(line), gap >= MB_SECTORS ? fr : "none");
+    tk_set_text(gw.d_gap, line);
+
+    tk_set_checked(gw.d_fat32, ui.fs == FS_FAT32);
+    tk_set_checked(gw.d_ext2,  ui.fs == FS_EXT2);
+
+    sync_disk_buttons();
+}
+
+static void sync_confirm(void) {
+    drive_t *d = curd();
+    part_t  *pt = &d->parts[ui.t_part];
+    char line[160], t[24];
+
+    sset(line, sizeof(line), "Disk:       "); scat(line, sizeof(line), d->dev_path);
+    scat(line, sizeof(line), "  "); scat(line, sizeof(line), d->model);
+    tk_set_text(gw.c_disk, line);
+
+    sset(line, sizeof(line), "Partition:  #"); scat_u(line, sizeof(line), (uint64_t)pt->index);
+    scat(line, sizeof(line), "   start LBA "); scat_u(line, sizeof(line), pt->lba_start);
+    scat(line, sizeof(line), "   size "); fmt_mb(pt->size_mb, t, sizeof(t)); scat(line, sizeof(line), t);
+    tk_set_text(gw.c_part, line);
+
+    sset(line, sizeof(line), "Filesystem: ");
+    scat(line, sizeof(line), ui.do_format ? (ui.fs == FS_EXT2 ? "ext2 (new)" : "FAT32 (new)")
+                                          : (pt->fstype[0] ? pt->fstype : (pt->fs[0] ? pt->fs : "existing")));
+    if (ui.do_format) { scat(line, sizeof(line), "   label "); scat(line, sizeof(line), ui.f_label[0] ? ui.f_label : "MODUOS"); }
+    tk_set_text(gw.c_fs, line);
+
+    sset(line, sizeof(line), "Will create ");
+    scat_u(line, sizeof(line), (uint64_t)g_mkdirs); scat(line, sizeof(line), " directories and copy ");
+    scat_u(line, sizeof(line), (uint64_t)g_cpfiles); scat(line, sizeof(line), " items.");
+    tk_set_text(gw.c_count, line);
+
+    tk_set_checked(gw.c_format, ui.do_format);
+    if (ui.do_format) {
+        tk_set_text(gw.c_note, "Everything currently on this partition will be lost.");
+        tk_set_fg(gw.c_note, C_WARN);
+    } else {
+        tk_set_text(gw.c_note, "Existing files are kept; same-named files are overwritten.");
+        tk_set_fg(gw.c_note, C_TEXT_DIM);
+    }
+}
+
+static void sync_install(void) {
+    char line[160];
+    int percent = ui.total > 0 ? (ui.step * 100) / ui.total : 100;
+    if (percent > 100) percent = 100;
+
+    tk_set_text(gw.i_phase, ui.phase[0] ? ui.phase : "Starting");
+    tk_set_fg(gw.i_phase, ui.failed_now ? C_ERR : C_ACCENT);
+
+    tk_set_value(gw.i_bar, percent);
+    tk_set_fg(gw.i_bar, ui.errors ? C_WARN : C_OK);
+
+    tk_set_text(gw.i_item, ui.item[0] ? ui.item : " ");
+    set_fg_or_theme(gw.i_item, ui.failed_now ? C_ERR : C_TEXT_DEFAULT);
+
+    sset(line, sizeof(line), ""); scat_u(line, sizeof(line), (uint64_t)percent);
+    scat(line, sizeof(line), "%   Step "); scat_u(line, sizeof(line), (uint64_t)ui.step);
+    scat(line, sizeof(line), "/");         scat_u(line, sizeof(line), (uint64_t)ui.total);
+    scat(line, sizeof(line), "   DIR ");   scat_u(line, sizeof(line), (uint64_t)ui.dirs_done);
+    scat(line, sizeof(line), "/");         scat_u(line, sizeof(line), (uint64_t)g_mkdirs);
+    scat(line, sizeof(line), "   COPY ");  scat_u(line, sizeof(line), (uint64_t)ui.copies_done);
+    scat(line, sizeof(line), "/");         scat_u(line, sizeof(line), (uint64_t)g_cpfiles);
+    scat(line, sizeof(line), "   ERR ");   scat_u(line, sizeof(line), (uint64_t)ui.errors);
+    tk_set_text(gw.i_counts, line);
+}
+
+static void sync_done(void) {
+    if (ui.install_ok) {
+        tk_set_text(gw.n_title, "ModuOS setup completed successfully.");
+        tk_set_fg(gw.n_title, C_OK);
+        tk_set_text(gw.n_body,
+                    "Setup did NOT install a bootloader.\n"
+                    "Next: run GRUBINSTALL on this disk, then remove the installer media\n"
+                    "and restart.");
+    } else {
+        char line[96];
+        sset(line, sizeof(line), "Setup finished with ");
+        scat_u(line, sizeof(line), (uint64_t)ui.errors);
+        scat(line, sizeof(line), " error(s).");
+        tk_set_text(gw.n_title, line);
+        tk_set_fg(gw.n_title, C_ERR);
+        tk_set_text(gw.n_body, "Review the messages below. Back returns to disk selection.");
+    }
+}
+
+static void sync_footer(void) {
+    tk_set_visible(gw.btn_back, 1);
+    tk_set_enabled(gw.btn_next, 1);
+
+    switch (ui.page) {
+    case PG_WELCOME:
+        tk_set_text(gw.btn_back, "Quit");
+        tk_set_text(gw.btn_next, "Next >");
+        break;
+    case PG_DISK:
+        tk_set_text(gw.btn_back, "< Back");
+        tk_set_text(gw.btn_next, "Next >");
+        tk_set_enabled(gw.btn_next, sel_ok() && !curd()->read_only);
+        break;
+    case PG_CONFIRM:
+        tk_set_text(gw.btn_back, "< Back");
+        tk_set_text(gw.btn_next, "Install");
+        break;
+    case PG_DONE:
+        tk_set_text(gw.btn_next, "Close");
+        tk_set_text(gw.btn_back, "< Back");
+        tk_set_visible(gw.btn_back, !ui.install_ok);
+        break;
+    default:
+        break;
+    }
+}
+
+static void sync_all(void) {
+    static const char *const step_names[] = {
+        "Step 1 of 4 - Welcome", "Step 2 of 4 - Target disk", "Step 3 of 4 - Confirm",
+        "Step 4 of 4 - Installing", "Done"
+    };
+    int modal = ui.modal != SMOD_NONE;
+
+    tk_set_visible(gw.pg_welcome, !modal && ui.page == PG_WELCOME);
+    tk_set_visible(gw.pg_disk,    !modal && ui.page == PG_DISK);
+    tk_set_visible(gw.pg_confirm, !modal && ui.page == PG_CONFIRM);
+    tk_set_visible(gw.pg_install, !modal && ui.page == PG_INSTALL);
+    tk_set_visible(gw.pg_done,    !modal && ui.page == PG_DONE);
+    tk_set_visible(gw.pg_modal,   modal);
+    tk_set_visible(gw.footer,     !modal && ui.page != PG_INSTALL);
+    tk_set_text(gw.step, step_names[ui.page]);
+
+    switch (ui.page) {
+    case PG_DISK:    sync_disk_rows(); break;
+    case PG_CONFIRM: sync_confirm();   break;
+    case PG_INSTALL: sync_install();   break;
+    case PG_DONE:    sync_done();      break;
+    default: break;
+    }
+    sync_footer();
+    log_refresh();
+}
+
+/* ---- actions ----------------------------------------------------- */
+
+static void select_drive(int delta) {
+    if (ui.ndrives <= 1) return;
+    ui.cur = (ui.cur + delta + ui.ndrives) % ui.ndrives;
+    ui.sel_part = -1;
+    drive_load(curd());
+}
+
+static void go_confirm(void) {
+    if (!sel_ok()) { log_line("Select a partition first.", C_WARN); return; }
+    part_t *pt = &curd()->parts[ui.sel_part];
+    if (curd()->read_only) { log_line("Drive is read-only.", C_ERR); return; }
+    if (pt->fstype[0] && starts_with(pt->fstype, "ISO")) { log_line("That is the installer media.", C_ERR); return; }
+
+    ui.t_vid  = (int)vid_from_path(curd()->dev_path);
+    ui.t_part = ui.sel_part;
+    /* Default: format unless it already has a recognised filesystem. */
+    ui.do_format = !(pt->mounted && pt->fstype[0]);
+    ui.page = PG_CONFIRM;
+}
+
+/* Keeps the window painted during the install. Everything but resizes is
+ * dropped: the buttons are hidden anyway, and a stray click must not do
+ * anything while files are moving. */
+static void ui_pump(void) {
+    if (!gw.ui) return;
+    win_t *w = tk_ui_window(gw.ui);
+    win_event_t e;
+
+    sync_install();
+    while (win_alive(w) && win_poll(w, &e)) {
+        if (e.type == WIN_EV_RESIZE) tk_ui_handle_event(gw.ui, &e);
+    }
+    tk_ui_draw(gw.ui);
+}
+
+static void start_install(void) {
+    ui.page = PG_INSTALL;
+    ui.log_count = 0;
+    ui.install_ok = 0;
+    ui.failed_now = 0;
+    sset(ui.phase, sizeof(ui.phase), "Starting");
+    ui.item[0] = '\0';
+    ui.step = ui.errors = ui.dirs_done = ui.copies_done = 0;
+    ui.total = (ui.do_format ? 1 : 0) + 1 + g_mkdirs + g_cpfiles;
+    g_total_steps = ui.total;
+    sync_all();
+    ui_pump();
+
+    ui.install_ok = run_install();
+    ui.page = PG_DONE;
+    sync_all();
+}
+
+static void begin_modal(modal_t kind) {
+    ui.modal = kind;
+    tk_set_text(gw.m_title, kind == SMOD_WIPE ? "This destroys ALL partition info on this drive."
+                                              : "Delete the selected partition?");
+    tk_set_text(gw.m_field, "");
+    sync_all();
+    tk_focus(gw.m_field);
+}
+
+static void modal_commit(void) {
+    modal_t what = ui.modal;
+    int ok = str_eq(tk_get_text(gw.m_field), "yes");
+    ui.modal = SMOD_NONE;
+    tk_set_text(gw.m_field, "");
+    if (!ok) {
+        log_line("Aborted - nothing written.", C_TEXT_DIM);
+    } else if (what == SMOD_WIPE) {
+        do_wipe();
+    } else if (what == SMOD_DELETE) {
+        do_delete(ui.sel_part);
+    }
+    sync_all();
+}
+
+/* ---- callbacks --------------------------------------------------- */
+
+static void on_back(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    switch (ui.page) {
+    case PG_WELCOME: tk_ui_quit(gw.ui); return;
+    case PG_DISK:    ui.page = PG_WELCOME; break;
+    case PG_CONFIRM: ui.page = PG_DISK; break;
+    case PG_DONE:    drive_load(curd()); ui.log_count = 0; ui.page = PG_DISK; break;
+    default: return;
+    }
+    sync_all();
+}
+
+static void on_next(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    switch (ui.page) {
+    case PG_WELCOME: ui.page = PG_DISK; break;
+    case PG_DISK:    go_confirm(); break;
+    case PG_CONFIRM: start_install(); return;
+    case PG_DONE:    tk_ui_quit(gw.ui); return;
+    default: return;
+    }
+    sync_all();
+}
+
+static void on_list_sel(tk_widget_t *w, void *user) {
+    (void)user;
+    ui.sel_part = tk_list_selected(w);
+    sync_disk_buttons();
+    sync_footer();
+}
+
+static void on_prev_drive(tk_widget_t *w, void *user) { (void)w; (void)user; select_drive(-1); sync_all(); }
+static void on_next_drive(tk_widget_t *w, void *user) { (void)w; (void)user; select_drive(+1); sync_all(); }
+
+static void on_refresh(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    drive_load(curd());
+    log_line("Reloaded partition table.", C_TEXT_DIM);
+    sync_all();
+}
+
+static void on_new(tk_widget_t *w, void *user)   { (void)w; (void)user; act_new(0); sync_all(); }
+static void on_whole(tk_widget_t *w, void *user) { (void)w; (void)user; act_new(1); sync_all(); }
+
+static void on_delete(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (!sel_ok()) { log_line("Select a partition first.", C_WARN); return; }
+    begin_modal(SMOD_DELETE);
+}
+
+static void on_wipe(tk_widget_t *w, void *user) { (void)w; (void)user; begin_modal(SMOD_WIPE); }
+
+static void on_mount(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (sel_ok()) do_mount(ui.sel_part);
+    sync_all();
+}
+
+static void on_unmount(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (sel_ok()) do_unmount(ui.sel_part);
+    sync_all();
+}
+
+static void on_fs_fat32(tk_widget_t *w, void *user) { (void)w; (void)user; ui.fs = FS_FAT32; }
+static void on_fs_ext2(tk_widget_t *w, void *user)  { (void)w; (void)user; ui.fs = FS_EXT2; }
+
+static void on_format_chk(tk_widget_t *w, void *user) {
+    (void)user;
+    ui.do_format = tk_get_checked(w);
+    sync_confirm();
+}
+
+static void on_size_changed(tk_widget_t *w, void *user) {
+    (void)user;
+    const char *t = tk_get_text(w);
+    char f[16];
+    int n = 0;
+    for (; *t && n < (int)sizeof(f) - 1; t++)
+        if (*t >= '0' && *t <= '9') f[n++] = *t;
+    f[n] = '\0';
+    if (!str_eq(f, tk_get_text(w))) tk_set_text(w, f);
+    sset(ui.f_size, sizeof(ui.f_size), f);
+}
+
+/* FAT labels are upper-case and cannot hold spaces. */
+static void on_label_changed(tk_widget_t *w, void *user) {
+    (void)user;
+    const char *t = tk_get_text(w);
+    char f[16];
+    int n = 0;
+    for (; *t && n < 11; t++) {
+        char c = *t;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (c <= ' ' || c >= 127) continue;
+        f[n++] = c;
+    }
+    f[n] = '\0';
+    if (!str_eq(f, tk_get_text(w))) tk_set_text(w, f);
+    sset(ui.f_label, sizeof(ui.f_label), f);
+}
+
+static void on_modal_ok(tk_widget_t *w, void *user) { (void)w; (void)user; modal_commit(); }
+
+static void on_modal_cancel(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    ui.modal = SMOD_NONE;
+    tk_set_text(gw.m_field, "");
+    log_line("Cancelled.", C_TEXT_DIM);
+    sync_all();
+}
+
+/* ---- widget construction ----------------------------------------- */
+
+static tk_widget_t *make_page(tk_widget_t *root) {
+    tk_widget_t *p = tk_panel(root, TK_LAYOUT_VBOX);
+    tk_set_layout(p, TK_LAYOUT_VBOX, 0, 6);
+    tk_set_weight(p, 1);
+    return p;
+}
+
+static tk_widget_t *make_row(tk_widget_t *parent) {
+    tk_widget_t *r = tk_panel(parent, TK_LAYOUT_HBOX);
+    tk_set_layout(r, TK_LAYOUT_HBOX, 0, 6);
+    return r;
+}
+
+static tk_widget_t *row_button(tk_widget_t *row, const char *text, tk_cb_t cb) {
+    tk_widget_t *b = tk_button(row, text, cb, NULL);
+    tk_set_weight(b, 1);
+    return b;
+}
+
+static tk_widget_t *dim_label(tk_widget_t *parent, const char *text) {
+    tk_widget_t *l = tk_label(parent, text);
+    tk_set_fg(l, C_TEXT_DIM);
+    return l;
+}
+
+static void make_log(tk_widget_t *parent, int view) {
+    tk_separator(parent);
+    for (int i = 0; i < LOG_LINES; i++)
+        gw.log_line_w[view][i] = tk_label(parent, " ");
+}
+
+static void build_welcome(void) {
+    tk_widget_t *p = gw.pg_welcome;
+    tk_label(p, "Welcome to ModuOS Setup");
+    tk_label(p, " ");
+    dim_label(p, "This wizard will:");
+    tk_label(p, "   1. Let you partition and mount a disk");
+    tk_label(p, "   2. Optionally format the target partition");
+    tk_label(p, "   3. Create the ModuOS directory tree and copy system files");
+    tk_label(p, " ");
+    tk_widget_t *w = tk_label(p, "It does not install a bootloader - run GRUBINSTALL afterwards.");
+    tk_set_fg(w, C_WARN);
+}
+
+static void build_disk(void) {
+    tk_widget_t *p = gw.pg_disk;
+    tk_widget_t *r = make_row(p);
+    char cols[96];
+
+    gw.d_info = tk_label(r, " ");
+    tk_set_weight(gw.d_info, 1);
+    tk_set_fg(gw.d_info, C_ACCENT);
+    gw.d_prev = tk_button(r, "<", on_prev_drive, NULL);
+    tk_set_size(gw.d_prev, 32, 0);
+    gw.d_next = tk_button(r, ">", on_next_drive, NULL);
+    tk_set_size(gw.d_next, 32, 0);
+
+    gw.d_detail = tk_label(p, " ");
+
+    fmt_row(cols, sizeof(cols), "#", "START LBA", "SIZE", "FS", "MOUNTED", "SLOT");
+    dim_label(p, cols);
+    gw.d_list = tk_list(p, on_list_sel, NULL);
+    tk_set_size(gw.d_list, 0, 96);
+    gw.d_gap = dim_label(p, " ");
+
+    r = make_row(p);
+    gw.d_refresh = row_button(r, "Refresh",   on_refresh);
+    gw.d_new     = row_button(r, "New (MB)",  on_new);
+    gw.d_whole   = row_button(r, "Use free",  on_whole);
+    gw.d_delete  = row_button(r, "Delete",    on_delete);
+    gw.d_wipe    = row_button(r, "Wipe disk", on_wipe);
+
+    r = make_row(p);
+    gw.d_mount   = tk_button(r, "Mount",   on_mount,   NULL);
+    gw.d_unmount = tk_button(r, "Unmount", on_unmount, NULL);
+    tk_set_size(gw.d_mount,   100, 0);
+    tk_set_size(gw.d_unmount, 100, 0);
+    tk_widget_t *sp = tk_label(r, " ");
+    tk_set_weight(sp, 1);
+    dim_label(r, "Format as:");
+    gw.d_fat32 = tk_radio(r, "FAT32", 1, 1, on_fs_fat32, NULL);
+    gw.d_ext2  = tk_radio(r, "ext2",  1, 0, on_fs_ext2,  NULL);
+
+    r = make_row(p);
+    dim_label(r, "Size (MB):");
+    gw.d_size = tk_textbox(r, "", 8, on_size_changed, NULL);
+    tk_set_size(gw.d_size, 90, 0);
+    dim_label(r, "Label:");
+    gw.d_label = tk_textbox(r, "MODUOS", 11, on_label_changed, NULL);
+    tk_set_size(gw.d_label, 130, 0);
+    dim_label(r, "Select a row, then Next.");
+
+    make_log(p, 0);
+}
+
+static void build_confirm(void) {
+    tk_widget_t *p = gw.pg_confirm;
+    tk_label(p, "Ready to install ModuOS");
+    tk_label(p, " ");
+    gw.c_disk  = tk_label(p, " ");
+    gw.c_part  = tk_label(p, " ");
+    gw.c_fs    = tk_label(p, " ");
+    gw.c_count = dim_label(p, " ");
+    tk_label(p, " ");
+    gw.c_format = tk_checkbox(p, "Format the partition first (erases ALL data on it)", 1, on_format_chk, NULL);
+    gw.c_note   = tk_label(p, " ");
+}
+
+static void build_install(void) {
+    tk_widget_t *p = gw.pg_install;
+    gw.i_phase = tk_label(p, "Starting");
+    gw.i_bar = tk_progress(p, 0, 100, 0);
+    tk_set_size(gw.i_bar, 0, 22);
+    gw.i_item = tk_label(p, " ");
+    gw.i_counts = dim_label(p, " ");
+    dim_label(p, "Progress counts completed setup entries, not bytes. Please do not power off.");
+    make_log(p, 1);
+}
+
+static void build_done(void) {
+    tk_widget_t *p = gw.pg_done;
+    gw.n_title = tk_label(p, " ");
+    gw.n_body  = tk_label(p, " ");
+    make_log(p, 2);
+}
+
+static void build_modal(void) {
+    tk_widget_t *p = gw.pg_modal;
+    gw.m_title = tk_label(p, " ");
+    tk_set_fg(gw.m_title, C_WARN);
+    tk_label(p, "Type  yes  and press Confirm (or Enter):");
+    gw.m_field = tk_textbox(p, "", 15, NULL, NULL);
+    tk_set_size(gw.m_field, 300, 0);
+    tk_set_activate(gw.m_field, on_modal_ok);
+
+    tk_widget_t *r = make_row(p);
+    tk_widget_t *ok = tk_button(r, "Confirm", on_modal_ok, NULL);
+    tk_widget_t *no = tk_button(r, "Cancel", on_modal_cancel, NULL);
+    tk_set_size(ok, 100, 0);
+    tk_set_size(no, 100, 0);
+}
+
+static int build_ui(void) {
+    gw.ui = tk_ui_create_window("ModuOS Setup", WIN_W, WIN_H);
+    if (!gw.ui) return 0;
+
+    tk_widget_t *root = tk_ui_root(gw.ui);
+    tk_set_layout(root, TK_LAYOUT_VBOX, 12, 8);
+
+    tk_widget_t *hdr = make_row(root);
+    tk_widget_t *title = tk_label(hdr, "ModuOS Setup");
+    tk_set_fg(title, C_ACCENT);
+    gw.step = dim_label(hdr, " ");
+    tk_set_align(gw.step, TK_ALIGN_RIGHT);
+    tk_set_weight(gw.step, 1);
+    tk_separator(root);
+
+    gw.pg_welcome = make_page(root);
+    gw.pg_disk    = make_page(root);
+    gw.pg_confirm = make_page(root);
+    gw.pg_install = make_page(root);
+    gw.pg_done    = make_page(root);
+    gw.pg_modal   = make_page(root);
+    build_welcome();
+    build_disk();
+    build_confirm();
+    build_install();
+    build_done();
+    build_modal();
+
+    tk_separator(root);
+    gw.footer = make_row(root);
+    gw.btn_back = tk_button(gw.footer, "Quit", on_back, NULL);
+    tk_set_size(gw.btn_back, 100, 0);
+    tk_widget_t *spacer = tk_label(gw.footer, " ");
+    tk_set_weight(spacer, 1);
+    gw.btn_next = tk_button(gw.footer, "Next >", on_next, NULL);
+    tk_set_size(gw.btn_next, 100, 0);
+    return 1;
+}
+
+/* ====================================================================
+ *  Entry point
+ * ==================================================================== */
+
+int md_main(long argc, char **argv) {
+    (void)argc; (void)argv;
+
+    memset(&ui, 0, sizeof(ui));
+    ui.page = PG_WELCOME;
+    ui.sel_part = -1;
+    ui.fs = FS_FAT32;
+    ui.do_format = 1;
+    sset(ui.f_size,  sizeof(ui.f_size),  "");
+    sset(ui.f_label, sizeof(ui.f_label), "MODUOS");
+
+    ui.ndrives = enumerate_drives();
+    if (ui.ndrives == 0) {
+        puts_raw("setup: no block devices found\n");
+        return 1;
+    }
+    ui.cur = 0;
+
+    if (!build_ui()) {
+        puts_raw("setup: mdw not running\n");
+        return 2;
+    }
+
+    sync_all();
+    tk_ui_run(gw.ui);
+    tk_ui_destroy(gw.ui);
+    gw.ui = NULL;
+
+    return ui.install_ok ? 0 : (ui.page == PG_DONE ? 1 : 0);
+}

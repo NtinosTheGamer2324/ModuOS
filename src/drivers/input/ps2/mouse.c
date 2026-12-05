@@ -1,7 +1,6 @@
 #include "moduos/drivers/input/ps2/mouse.h"
 #include "moduos/kernel/io/io.h"
 #include "moduos/arch/AMD64/interrupts/irq.h"
-#include "moduos/arch/AMD64/interrupts/pic.h"
 #include "moduos/kernel/events/events.h"
 #include "moduos/fs/devfs.h"
 
@@ -79,7 +78,7 @@ int ps2_mouse_init(void) {
      *  - If IRQ12 fires with no handler, irq_dispatch() will EOI but will NOT
      *    drain the PS/2 output buffer, resulting in an interrupt storm.
      */
-    pic_mask_irq(12);
+    irq_mask_line(12);
 
     /* Install handler first (safe even while masked). */
     irq_install_handler(12, ps2_mouse_irq_handler);
@@ -123,7 +122,7 @@ int ps2_mouse_init(void) {
         (void)inb(PS2_DATA_PORT);
     }
 
-    pic_unmask_irq(12);
+    irq_unmask_line(12);
     return 0;
 }
 
@@ -233,8 +232,6 @@ void ps2_mouse_irq_handler(void) {
             }
         }
     }
-
-    pic_send_eoi(12);
 }
 
 // Expose state to devfs (implemented in devfs.c)

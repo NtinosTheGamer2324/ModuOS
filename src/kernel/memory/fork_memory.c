@@ -3,6 +3,7 @@
  * Implements copy-on-write (COW) for process forking
  */
 
+#include "moduos/kernel/interrupts/irq_lock.h"
 #include "moduos/kernel/memory/paging.h"
 #include "moduos/kernel/memory/phys.h"
 #include "moduos/kernel/memory/string.h"
@@ -31,6 +32,9 @@ void copy_user_memory(uint64_t src_cr3, uint64_t dst_cr3) {
         return;
     }
     
+    /* Syscalls run with IF=1; keep IRQs off while we hop between address
+     * spaces (the child's PML4 may not yet mirror every kernel slot). */
+    uint64_t fm_irqf = irq_save();
     /* Save current CR3 */
     uint64_t old_cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(old_cr3));
@@ -76,4 +80,5 @@ void copy_user_memory(uint64_t src_cr3, uint64_t dst_cr3) {
     
     /* Restore original CR3 */
     paging_switch_cr3(old_cr3);
+    irq_restore(fm_irqf);
 }

@@ -149,6 +149,12 @@ static inline void    vga_reset_color(void)                 { }
 #define ANSI_ESC   "\x1b"
 #define ANSI_RESET ANSI_ESC "[0m"
 
+/* ---------------- SMP / threads (ModuOS extras; ISO API is <threads.h>) ---------------- */
+int      gettid(void);                                  /* kernel thread id (getpid() is the group id) */
+int      md_getcpu(unsigned *cpu, unsigned *ncpus);     /* either pointer may be NULL; 0 or -1+errno */
+unsigned md_cpu_count(void);                            /* online CPUs (>= 1) */
+int      sched_getcpu(void);                            /* CPU this thread is running on right now */
+
 /* ---------------- Memory mapping / shared memory ---------------- */
 void *sbrk(intptr_t inc);
 

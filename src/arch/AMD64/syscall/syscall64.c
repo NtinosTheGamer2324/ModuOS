@@ -8,16 +8,18 @@
 
 extern void syscall64_entry(void);
 
+/* Kill switch: set to 0 to go back to running syscall bodies with IF=0.
+ * Read by syscall64_entry.asm on every SYSCALL. */
+volatile uint32_t g_syscall_sti = 1;
+
 /* saved kernel CR3 for SYSCALL entry; makes sure we can switch to a page table
    where the per-CPU GS base is mapped, even if the user CR3 doesn't include
    that mapping.  Written once during initialization. */
 uint64_t g_kernel_cr3;
-void amd64_syscall_init(void) {
-    /* record current CR3 (kernel page table) before we possibly switch to
-       user page tables; we'll use it on every syscall entry to return to a
-       known-good page table where kernel memory (including GS base) is mapped. */
-    __asm__ volatile("mov %%cr3, %0" : "=r"(g_kernel_cr3));
 
+/* Per-core part: EFER.SCE, STAR, LSTAR, FMASK are per-CPU MSRs.
+ * Must run on the BSP and on every AP. */
+void amd64_syscall_init_percpu(void) {
     /* Enable SYSCALL/SYSRET */
     uint64_t efer = rdmsr(MSR_IA32_EFER);
     efer |= EFER_SCE;
@@ -44,6 +46,14 @@ void amd64_syscall_init(void) {
 
     /* FMASK: clear IF (and TF) on entry. We'll re-enable as desired in kernel. */
     wrmsr(MSR_IA32_FMASK, 0x700);
+}
+
+void amd64_syscall_init(void) {
+    /* record current CR3 (kernel page table) before we possibly switch to
+       user page tables; BSP only. */
+    __asm__ volatile("mov %%cr3, %0" : "=r"(g_kernel_cr3));
+
+    amd64_syscall_init_percpu();
 
     COM_LOG_OK(COM1_PORT, "SYSCALL/SYSRET initialized");
 }

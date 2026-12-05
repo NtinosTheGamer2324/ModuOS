@@ -1,99 +1,122 @@
 #include "libc/libc.h"
+#include "lib_cfg.h"
 
 #define AUTOSTART "/ModuOS/shared/config/.autoshell.cfg"
+#define MAX_APPS 16
 
-#define ANSI_RED     "\033[31m\b"
-#define ANSI_PURPLE  "\033[35m\b"
-#define ANSI_GREEN   "\033[32m\b"
-#define ANSI_CYAN    "\033[36m\b"
-#define ANSI_ORANGE  "\033[38;5;214m\b"
+#define ANSI_RED     "\033[31m"
+#define ANSI_PURPLE  "\033[35m"
+#define ANSI_GREEN   "\033[32m"
+#define ANSI_CYAN    "\033[36m"
+#define ANSI_ORANGE  "\033[38;5;214m"
 #undef ANSI_RESET
-#define ANSI_RESET   "\033[0m\b"
+#define ANSI_RESET   "\033[0m"
 
-void execapp(const char *path, const char *args) {
-    int fdex = open(path, O_RDONLY, 0);
-    if (fdex >= 0) {
-        close(fdex);
-        printf("\n");
+typedef struct {
+    char path[128];
+    char args[128];
+    int pid;
+} managed_app_t;
 
-        int pid = fork();
-        if (pid == 0) {
-            char *argv_exec[16];
-            int argc_exec = 0;
-            argv_exec[argc_exec++] = (char *)path;
-            
-            char args_copy[256];
-            strncpy(args_copy, args, sizeof(args_copy) - 1);
-            args_copy[sizeof(args_copy) - 1] = 0;
-            
-            char *tok = strtok(args_copy, " \t");
-            while (tok && argc_exec < 15) {
-                argv_exec[argc_exec++] = tok;
-                tok = strtok(NULL, " \t");
-            }
-            argv_exec[argc_exec] = NULL;
-            
-            char *envp[] = { NULL };
-            execve(path, argv_exec, envp);
-            printf("%sFailed to execute %s%s\n", ANSI_RED, path, ANSI_RESET);
-            exit(1);
-        } else {
-            printf("%sError: fork failed%s\n", ANSI_RED, ANSI_RESET);
+int spawn_app(managed_app_t *app) {
+    int fdex = open(app->path, O_RDONLY, 0);
+    if (fdex < 0) {
+        printf("ERR: App does not exist. (%s)\n", app->path);
+        return -1;
+    }
+    close(fdex);
+    printf("\n");
+
+    int pid = fork();
+    if (pid < 0) {
+        printf("%sError: fork failed%s\n", ANSI_RED, ANSI_RESET);
+        return -1;
+    } else if (pid == 0) {
+        char *argv_exec[16];
+        int argc_exec = 0;
+        argv_exec[argc_exec++] = (char *)app->path;
+        
+        char args_copy[256];
+        strncpy(args_copy, app->args, sizeof(args_copy) - 1);
+        args_copy[sizeof(args_copy) - 1] = 0;
+        
+        char *tok = strtok(args_copy, " \t");
+        while (tok && argc_exec < 15) {
+            argv_exec[argc_exec++] = tok;
+            tok = strtok(NULL, " \t");
         }
+        argv_exec[argc_exec] = NULL;
+        
+        char *envp[] = { NULL };
+        execve(app->path, argv_exec, envp);
+        printf("%sFailed to execute %s%s\n", ANSI_RED, app->path, ANSI_RESET);
+        _exit(127);
     } else {
-        printf("ERR: App does not exist. (%s)\n", path);
+        app->pid = pid;
+        printf("Executing -> Path: [%s], Args: [%s] (PID: %d)\n", app->path, app->args, pid);
+        return pid;
     }
 }
 
 int md_main(long argc, char **argv) {
-    int fd = open(AUTOSTART, O_RDONLY, 0);
-    if (fd < 0) return -1;
+    (void)argc;
+    (void)argv;
 
-    char scriptfile[1024];
-    int bytes_read = read(fd, &scriptfile, 1024);
-    if (bytes_read <= 0) {
-        close(fd);
-        return 0;
+    config_file_t cfg;
+    if (OpenFile(AUTOSTART, &cfg) != 0) {
+        printf("ERR: Could not open config file (%s)\n", AUTOSTART);
+        return -1;
     }
-    scriptfile[bytes_read] = '\0';
 
-    char *ptr = scriptfile;
-    while ((ptr = strstr(ptr, "exec=")) != NULL) {
-        ptr += 5;
+    managed_app_t apps[MAX_APPS];
+    int app_count = 0;
 
-        char *path_start = strchr(ptr, '"');
-        if (!path_start) break;
-        path_start++;
-
-        char *path_end = strchr(path_start, '"');
-        if (!path_end) break;
-
-        char *args_start = strchr(path_end + 1, '"');
-        if (!args_start) break;
-        args_start++;
-
-        char *args_end = strchr(args_start, '"');
-        if (!args_end) break;
+    for (int i = 1; i <= MAX_APPS; i++) {
+        char section[32];
+        snprintf(section, sizeof(section), "App%d", i);
 
         char path[128];
-        char args[128];
+        if (GetStringValue(section, "path", &cfg, path, sizeof(path)) != 0) {
+            break;
+        }
 
-        int path_len = path_end - path_start;
-        if (path_len >= sizeof(path)) path_len = sizeof(path) - 1;
-        memcpy(path, path_start, path_len);
-        path[path_len] = '\0';
+        char args[128] = "";
+        GetStringValue(section, "args", &cfg, args, sizeof(args));
 
-        int args_len = args_end - args_start;
-        if (args_len >= sizeof(args)) args_len = sizeof(args) - 1;
-        memcpy(args, args_start, args_len);
-        args[args_len] = '\0';
-
-        printf("Executing -> Path: [%s], Args: [%s]\n", path, args);
-        execapp(path, args);
-
-        ptr = args_end + 1;
+        strncpy(apps[app_count].path, path, sizeof(apps[app_count].path) - 1);
+        strncpy(apps[app_count].args, args, sizeof(apps[app_count].args) - 1);
+        apps[app_count].pid = -1;
+        app_count++;
     }
 
-    close(fd);
+    CloseFile(&cfg);
+
+    if (app_count == 0) {
+        printf("No applications found in config.\n");
+        return 0;
+    }
+
+    for (int i = 0; i < app_count; i++) {
+        spawn_app(&apps[i]);
+    }
+
+    while (app_count > 0) {
+        int status = 0;
+        int dead_pid = wait(&status);
+        if (dead_pid > 0) {
+            printf("%sProcess (PID %d) terminated. Respawning...%s\n", ANSI_ORANGE, dead_pid, ANSI_RESET);
+            sleep(1);
+            
+            for (int i = 0; i < app_count; i++) {
+                if (apps[i].pid == dead_pid) {
+                    spawn_app(&apps[i]);
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+
     return 0;
 }

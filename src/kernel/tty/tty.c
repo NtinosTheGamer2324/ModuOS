@@ -25,8 +25,12 @@
 #define SIG_QUIT_NUM  3
 #define SIG_HUP_NUM   1
 
-static spinlock_t g_tty_lock;
-static int        g_lock_ready;
+static spinlock_t g_tty_lock = {
+    .v = 0,
+#ifdef SPINLOCK_DEBUG
+    .owner_cpu = (uint64_t)-1,
+#endif
+};
 static int        g_ready;
 
 static tty_t     *g_tty[TTY_MAX];
@@ -35,11 +39,7 @@ static tty_t     *g_tty[TTY_MAX];
 /* locking                                                             */
 /* ------------------------------------------------------------------ */
 
-static void lock_init_once(void) {
-    if (!g_lock_ready) { spinlock_init(&g_tty_lock); g_lock_ready = 1; }
-}
-
-void tty_lock(uint64_t *flags)    { lock_init_once(); spinlock_lock_irqsave(&g_tty_lock, flags); }
+void tty_lock(uint64_t *flags)    { spinlock_lock_irqsave(&g_tty_lock, flags); }
 void tty_unlock(uint64_t flags)   { spinlock_unlock_irqrestore(&g_tty_lock, flags); }
 
 int tty_is_ready(void) { return g_ready; }
@@ -116,12 +116,14 @@ void tty_wait_a_bit(void) {
 int tty_signal_pending_current(void);
 int tty_signal_pending_current(void) {
     process_t *p = process_get_current();
-    return p && (p->pending_signals & ~p->blocked_signals) != 0;
+    return p && (__atomic_load_n(&p->pending_signals, __ATOMIC_ACQUIRE) &
+                 ~p->blocked_signals) != 0;
 }
 
 static int signal_pending(void) {
     process_t *p = process_get_current();
-    return p && (p->pending_signals & ~p->blocked_signals) != 0;
+    return p && (__atomic_load_n(&p->pending_signals, __ATOMIC_ACQUIRE) &
+                 ~p->blocked_signals) != 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -137,12 +139,23 @@ static int proc_alive(process_t *p) {
 int tty_has_users(tty_t *t) {
     if (!t) return 0;
     if (t->open_count > 0) return 1;
+    int has_users = 0;
+    uint64_t flags;
+    process_table_lock_irqsave(&flags);
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t *p = process_table[i];
-        if (proc_alive(p) && p->controlling_tty == t->index + 1) return 1;
+        if (proc_alive(p) && p->controlling_tty == t->index + 1) {
+            has_users = 1;
+            break;
+        }
     }
-    return 0;
+    process_table_unlock_irqrestore(flags);
+    return has_users;
 }
+
+/* TTY paths may nest the process-table lock while holding g_tty_lock. The
+ * process-table lock is held across each scan so entries cannot be reaped or
+ * reused between checking process state and queuing its signal. */
 
 /*
  * Deliver sig to the foreground set of t:
@@ -154,7 +167,10 @@ int tty_has_users(tty_t *t) {
  *     instead of the thing that respawns your shell.
  */
 void tty_signal_group_locked(tty_t *t, int sig) {
+    if (!t || sig <= 0 || sig >= 64) return;
     int others = 0;
+    uint64_t flags;
+    process_table_lock_irqsave(&flags);
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t *p = process_table[i];
         if (!proc_alive(p) || p->controlling_tty != t->index + 1 || p->pid == 1) continue;
@@ -166,18 +182,25 @@ void tty_signal_group_locked(tty_t *t, int sig) {
         if (!proc_alive(p) || p->controlling_tty != t->index + 1 || p->pid == 1) continue;
         if (t->fg_pgrp && p->pgid != t->fg_pgrp) continue;
         if (p->pid == p->sid && others) continue;
-        (void)send_signal(p->pid, sig);
+        __atomic_fetch_or(&p->pending_signals, 1ULL << sig, __ATOMIC_RELEASE);
+        scheduler_wake_process_locked(p);
     }
+    process_table_unlock_irqrestore(flags);
 }
 
 void tty_hangup_locked(tty_t *t) {
     if (!t) return;
     t->hung_up = 1;
+    uint64_t flags;
+    process_table_lock_irqsave(&flags);
     for (int i = 0; i < MAX_PROCESSES; i++) {
         process_t *p = process_table[i];
         if (!proc_alive(p) || p->controlling_tty != t->index + 1 || p->pid == 1) continue;
-        (void)send_signal(p->pid, SIG_HUP_NUM);
+        __atomic_fetch_or(&p->pending_signals, 1ULL << SIG_HUP_NUM,
+                          __ATOMIC_RELEASE);
+        scheduler_wake_process_locked(p);
     }
+    process_table_unlock_irqrestore(flags);
 }
 
 void tty_proc_exit(struct process *pp) {
@@ -186,11 +209,16 @@ void tty_proc_exit(struct process *pp) {
     uint64_t f; tty_lock(&f);
     tty_t *t = tty_get(p->controlling_tty - 1);
     if (t && t->session == p->sid) {
+        uint64_t table_flags;
+        process_table_lock_irqsave(&table_flags);
         for (int i = 0; i < MAX_PROCESSES; i++) {
             process_t *q = process_table[i];
             if (!proc_alive(q) || q == p || q->controlling_tty != t->index + 1 || q->pid == 1) continue;
-            (void)send_signal(q->pid, SIG_HUP_NUM);
+            __atomic_fetch_or(&q->pending_signals, 1ULL << SIG_HUP_NUM,
+                              __ATOMIC_RELEASE);
+            scheduler_wake_process_locked(q);
         }
+        process_table_unlock_irqrestore(table_flags);
         t->session = 0;
         t->fg_pgrp = 0;
     }
@@ -738,7 +766,6 @@ unsigned tty_input_event(const Event *e) {
 /* ------------------------------------------------------------------ */
 
 void tty_init(void) {
-    lock_init_once();
     vt_init_all();
     pty_init();
     tty_dev_register();

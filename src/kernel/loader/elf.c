@@ -64,8 +64,8 @@ int elf_load_with_args(const void *elf_data, size_t size, uint64_t *entry_point,
 
     uint64_t phentsz = ehdr->e_phentsize ? ehdr->e_phentsize
                                          : (uint64_t)sizeof(elf64_phdr_t);
-    uint64_t ph_end  = ehdr->e_phoff + (uint64_t)ehdr->e_phnum * phentsz;
-    if (ph_end > size || ehdr->e_phoff > size) {
+    if (phentsz < sizeof(elf64_phdr_t) || ehdr->e_phoff > size ||
+        ehdr->e_phnum > (size - ehdr->e_phoff) / phentsz) {
         COM_LOG_ERROR(COM1_PORT, "ELF program header table out of range");
         return -1;
     }
@@ -88,22 +88,32 @@ int elf_load_with_args(const void *elf_data, size_t size, uint64_t *entry_point,
      * The only PML4 we touch is build_pml4 (the new process address space). */
 
     for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type != PT_LOAD) continue;
+        const elf64_phdr_t *ph = (const elf64_phdr_t *)
+            ((const uint8_t *)elf_data + ehdr->e_phoff +
+             (uint64_t)i * phentsz);
+        if (ph->p_type != PT_LOAD) continue;
 
         /* Validate file-backed range. */
-        if (phdr[i].p_offset + phdr[i].p_filesz > size) {
+        if (ph->p_filesz > ph->p_memsz || ph->p_offset > size ||
+            ph->p_filesz > size - ph->p_offset ||
+            ph->p_memsz > UINT64_MAX - 0xFFFULL ||
+            ph->p_vaddr > UINT64_MAX - ph->p_memsz - 0xFFFULL) {
             COM_LOG_ERROR(COM1_PORT, "ELF segment file range out of bounds");
             return -1;
         }
 
-        uint64_t vaddr         = phdr[i].p_vaddr;
+        uint64_t vaddr         = ph->p_vaddr;
         uint64_t page_offset   = vaddr & 0xFFFULL;
         uint64_t vaddr_aligned = vaddr & ~0xFFFULL;
-        size_t   total_size    = (size_t)(phdr[i].p_memsz + page_offset);
+        if (ph->p_memsz > SIZE_MAX - page_offset - 0xFFFULL) {
+            COM_LOG_ERROR(COM1_PORT, "ELF segment size overflow");
+            return -1;
+        }
+        size_t   total_size    = (size_t)(ph->p_memsz + page_offset);
         size_t   aligned_size  = (total_size + 0xFFFULL) & ~0xFFFULL;
         size_t   num_pages     = aligned_size / PAGE_SIZE;
 
-        uint64_t seg_end = (vaddr + phdr[i].p_memsz + 0xFFFULL) & ~0xFFFULL;
+        uint64_t seg_end = (vaddr + ph->p_memsz + 0xFFFULL) & ~0xFFFULL;
         if (img_base == 0 || vaddr_aligned < img_base) img_base = vaddr_aligned;
         if (seg_end > img_end) img_end = seg_end;
 
@@ -139,17 +149,17 @@ int elf_load_with_args(const void *elf_data, size_t size, uint64_t *entry_point,
 
         /* Copy file-backed bytes at the correct intra-page offset. */
         memcpy(kva + page_offset,
-               (const uint8_t *)elf_data + phdr[i].p_offset,
-               phdr[i].p_filesz);
+               (const uint8_t *)elf_data + ph->p_offset,
+               ph->p_filesz);
 
         com_write_string(COM1_PORT, "[ELF] Copied ");
-        itoa((int)phdr[i].p_filesz, buf, 10);
+        itoa((int)ph->p_filesz, buf, 10);
         com_write_string(COM1_PORT, buf);
         com_write_string(COM1_PORT, " bytes\n");
 
         /* Determine final page flags. */
         uint64_t flags = PFLAG_PRESENT | PFLAG_USER;
-        if (phdr[i].p_flags & PF_W) flags |= PFLAG_WRITABLE;
+        if (ph->p_flags & PF_W) flags |= PFLAG_WRITABLE;
 
         /* Map segment into the process PML4 (build_pml4 = new address space).
          * We map with PFLAG_WRITABLE during execve so the stack-build and
@@ -215,20 +225,25 @@ int elf_get_interp_path(const void *elf_data, size_t size, char *out, size_t out
     elf64_ehdr_t *ehdr = (elf64_ehdr_t *)elf_data;
     if (ehdr->e_phoff == 0 || ehdr->e_phnum == 0) return 0;
 
-    uint64_t ph_end = ehdr->e_phoff + (uint64_t)ehdr->e_phnum
-                                    * (uint64_t)sizeof(elf64_phdr_t);
-    if (ph_end > size) return -1;
+    uint64_t phentsz = ehdr->e_phentsize ? ehdr->e_phentsize
+                                         : (uint64_t)sizeof(elf64_phdr_t);
+    if (phentsz < sizeof(elf64_phdr_t) || ehdr->e_phoff > size ||
+        ehdr->e_phnum > (size - ehdr->e_phoff) / phentsz) return -1;
 
     elf64_phdr_t *phdr = (elf64_phdr_t *)((uint8_t *)elf_data + ehdr->e_phoff);
     for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type != PT_INTERP) continue;
-        if (phdr[i].p_offset + phdr[i].p_filesz > size) return -1;
+        const elf64_phdr_t *ph = (const elf64_phdr_t *)
+            ((const uint8_t *)elf_data + ehdr->e_phoff +
+             (uint64_t)i * phentsz);
+        if (ph->p_type != PT_INTERP) continue;
+        if (ph->p_offset > size || ph->p_filesz > size - ph->p_offset)
+            return -1;
 
-        size_t n = (size_t)phdr[i].p_filesz;
+        size_t n = (size_t)ph->p_filesz;
         if (n == 0) return -1;
         if (n > out_size) n = out_size;
 
-        memcpy(out, (const uint8_t *)elf_data + phdr[i].p_offset, n);
+        memcpy(out, (const uint8_t *)elf_data + ph->p_offset, n);
         out[out_size - 1] = 0;
 
         for (size_t j = 0; j < out_size; j++) {
@@ -252,7 +267,8 @@ static int elf_load_range(const void *elf_data, size_t size,
 
     uint64_t phentsz = ehdr->e_phentsize ? ehdr->e_phentsize
                                          : (uint64_t)sizeof(elf64_phdr_t);
-    if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * phentsz > size) return -1;
+    if (phentsz < sizeof(elf64_phdr_t) || ehdr->e_phoff > size ||
+        ehdr->e_phnum > (size - ehdr->e_phoff) / phentsz) return -1;
 
     uint64_t min = ~0ULL, max = 0;
     for (int i = 0; i < ehdr->e_phnum; i++) {
@@ -260,6 +276,9 @@ static int elf_load_range(const void *elf_data, size_t size,
             (const elf64_phdr_t *)((const uint8_t *)elf_data + ehdr->e_phoff +
                                    (uint64_t)i * phentsz);
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        if (ph->p_memsz > UINT64_MAX - 0xFFFULL ||
+            ph->p_vaddr > UINT64_MAX - ph->p_memsz - 0xFFFULL)
+            return -1;
         uint64_t s = ph->p_vaddr & ~0xFFFULL;
         uint64_t e = (ph->p_vaddr + ph->p_memsz + 0xFFFULL) & ~0xFFFULL;
         if (s < min) min = s;
@@ -289,9 +308,10 @@ static uint64_t elf_phdr_user_va(const elf64_ehdr_t *ehdr) {
         const elf64_phdr_t *p =
             (const elf64_phdr_t *)((const uint8_t *)ph + (uint64_t)i * phentsz);
         if (p->p_type != PT_LOAD) continue;
+        uint64_t ph_size = (uint64_t)ehdr->e_phnum * phentsz;
         if (ehdr->e_phoff >= p->p_offset &&
-            ehdr->e_phoff + (uint64_t)ehdr->e_phnum * phentsz <=
-                p->p_offset + p->p_filesz)
+            ehdr->e_phoff - p->p_offset <= p->p_filesz &&
+            ph_size <= p->p_filesz - (ehdr->e_phoff - p->p_offset))
             return p->p_vaddr + (ehdr->e_phoff - p->p_offset);
     }
     return 0;

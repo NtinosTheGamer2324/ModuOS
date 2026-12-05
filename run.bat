@@ -51,6 +51,22 @@ if "%IsNoRebuild%"=="0" (
 
 
 :start_qemu
+REM Use the RTL8168 module for the test image instead of e1000.
+set "NET_MODULE_DIR=targets\AMD64\iso\ModuOS\System64\md"
+if not exist "%NET_MODULE_DIR%\rtl8168.sqrm" (
+    echo RTL8168 module is missing from the ISO. Build the image first.
+    exit /b 1
+)
+if not exist "modules\NET\rtl8168h-2.fw" (
+    echo RTL8168H firmware file is missing from modules\NET.
+    exit /b 1
+)
+copy /y "modules\NET\rtl8168h-2.fw" "%NET_MODULE_DIR%\rtl8168h-2.fw" >nul
+if errorlevel 1 (
+    echo Failed to stage RTL8168H firmware in the ISO module directory.
+    exit /b 1
+)
+
 REM -----------------------------
 REM Boot the kernel ISO in QEMU (AHCI with forced PS/2 keyboard)
 REM -----------------------------
@@ -71,14 +87,23 @@ start "cmdQEMU" qemu-system-x86_64 ^
     -serial file:com2.log ^
     -serial file:com3.log ^
     -audiodev dsound,id=snd0 ^
-    -device ac97,audiodev=snd0 ^
-    -netdev user,id=u1,hostfwd=tcp:127.0.0.1:8080-10.0.2.15:8080 -device e1000,netdev=u1,mac=52:54:00:12:34:56 ^
+    -device intel-hda ^
+    -device hda-duplex,audiodev=snd0 ^
+    -device pci-ohci,id=ohci0 ^
+    -device usb-kbd,id=usb-kbd0,bus=ohci0.0,port=1 ^
+    -device usb-mouse,id=usb-mouse0,bus=ohci0.0,port=2 ^
+    -device usb-ehci,id=ehci0 ^
+    -drive file=fat:rw:.\usb_folder,format=raw,media=disk,if=none,id=usbstick0 ^
+    -device usb-storage,drive=usbstick0,id=usb-disk0,bus=ehci0.0,port=1 ^
+    -netdev user,id=net0 ^
+    -device e1000,netdev=net0,id=nic0 ^
     -drive file=dist\AMD64\kernel.iso,format=raw,media=cdrom,if=none,id=cdrom0 ^
     -drive file=.\disk.img,format=raw,media=disk,if=none,id=disk0 ^
     -drive file=.\ext2.img,format=raw,media=disk,if=none,id=disk1 ^
     -drive file=.\mdfs_disk.img,format=raw,media=disk,if=none,id=disk2 ^
     -device ahci,id=ahci0 ^
-    -device ide-cd,drive=cdrom0,bus=ahci0.0 ^
+    -device ahci,id=ahci1 ^
+    -device ide-cd,drive=cdrom0,bus=ahci1.0 ^
     -device ide-hd,drive=disk0,bus=ahci0.1 ^
     -device ide-hd,drive=disk1,bus=ahci0.2 ^
     -device ide-hd,drive=disk2,bus=ahci0.3 ^
@@ -86,6 +111,6 @@ start "cmdQEMU" qemu-system-x86_64 ^
 
 timeout /t 1 /nobreak >nul
 
-".\vendor\NTSoftware\Log Viewer.exe" com1.log com2.log com3.log
+start "" /min ".\vendor\NTSoftware\Log Viewer.exe" com1.log com2.log com3.log
 
 endlocal
