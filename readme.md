@@ -1,8 +1,8 @@
 # ModuOS
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-0.6.8-blue" alt="Latest Release">
-  <img src="https://img.shields.io/badge/Build-69-green" alt="Build">
+  <img src="https://img.shields.io/badge/Release-0.6.9-blue" alt="Latest Release">
+  <img src="https://img.shields.io/badge/Build-164-green" alt="Build">
   <img src="https://img.shields.io/badge/OS-Hobby%20Project-blue" alt="OS Type">
   <img src="https://img.shields.io/badge/Arch-AMD64-green" alt="Architecture">
   <img src="https://img.shields.io/badge/License-GPLv2-orange" alt="License">
@@ -14,9 +14,9 @@
 hardware and under QEMU, uses the Multiboot2 protocol, and combines a monolithic kernel with
 **SQRM** loadable modules for drivers, filesystems, graphics, networking, and audio.
 
-The current release is **ModuOS 0.6.8** (*bruh*, build 69), released in November 2026. It includes
-SMP, a HTDS process scheduler with per-CPU runqueues, work-stealing, and stall detection, kernel TTYs and pseudoterminals, a native MDFS filesystem, a TCP/IP
-stack, SSH client/server support, and the MDW window manager.
+The current release is **ModuOS 0.6.9** (*bruh2.0*, build 164). It expands SMP and threaded
+process support, moves core filesystems into SQRM modules, adds USB and RTL8168 driver support, and
+refreshes the desktop applications and system image.
 
 ## ✨ Features
 
