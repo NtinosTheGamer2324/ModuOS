@@ -117,7 +117,8 @@ def validate(data):
 
         if fmt == FMT_M:
             sz = (w >> M_SZ_SHIFT) & M_SZ_MASK
-            if sz not in VALID_SZ_RANGE:
+            # ATOMIC reuses sz as the operation selector (0-7, UMCS 2.1)
+            if sz not in VALID_SZ_RANGE and name != "ATOMIC":
                 errors.append(
                     f"instr {i}: {name} uses reserved sz={sz} (valid: 0-3)"
                 )

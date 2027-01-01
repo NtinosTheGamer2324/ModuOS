@@ -17,6 +17,8 @@ WUMCS SYNTAX
 Comments        : ';' to end of line
 Labels          : 'label_name:' on its own line
 Capability decl : '.cap CAP_NAME' (repeatable), e.g. '.cap DOUBLE_PRECISION'
+Compute decl    : '.compute X Y Z [SHARED_BYTES]' makes a compute module (2.1)
+                  with that work-group shape; BAR has no operands
 Registers       : r0 .. r1023
 Predicate       : optional 'pred=N' operand (N = 0..15), default pred=0
                   (pred=0 conventionally means "always execute")
@@ -116,6 +118,7 @@ OPCODES = {
     "LDU": (0x66, FMT_M), "ATOMIC": (0x67, FMT_M), "TEX": (0x68, FMT_M),
     "TEXB": (0x69, FMT_M), "TEXL": (0x6A, FMT_M), "TEXG": (0x6B, FMT_M),
     "TEXF": (0x6C, FMT_M), "MEMBAR": (0x6D, FMT_M), "PREFETCH": (0x6E, FMT_M),
+    "BAR": (0x6F, FMT_M),  # compute work-group barrier, no operands
 }
 
 CAPABILITIES = {
@@ -126,6 +129,7 @@ CAPABILITIES = {
 
 UMCS_MAGIC = 0x53434D55
 VERSION_MAJOR, VERSION_MINOR = 2, 0
+VERSION_MINOR_COMPUTE = 1
 
 
 class AsmError(Exception):
@@ -183,6 +187,7 @@ class Assembler:
         self.lines = []       # (lineno, mnemonic, operand_text)
         self.labels = {}      # name -> word index
         self.capability_bits = 0
+        self.compute = None   # (x, y, z, shared_bytes) for a compute module
 
     def pass1(self, src_lines):
         """Strip comments/whitespace, record label addresses, collect real instructions."""
@@ -197,6 +202,20 @@ class Assembler:
                 if name not in CAPABILITIES:
                     raise AsmError(f"unknown capability '{name}'", lineno)
                 self.capability_bits |= CAPABILITIES[name]
+                continue
+            if line.startswith(".compute"):
+                parts = line.split()[1:]
+                if len(parts) not in (3, 4):
+                    raise AsmError(".compute needs X Y Z [SHARED_BYTES]", lineno)
+                x, y, z = (int(p, 0) for p in parts[:3])
+                sh = int(parts[3], 0) if len(parts) == 4 else 0
+                if not (1 <= x <= 128 and 1 <= y <= 128 and 1 <= z <= 64
+                        and x * y * z <= 128):
+                    raise AsmError("local size must be <= 128 invocations "
+                                   "(x,y<=128, z<=64)", lineno)
+                if not 0 <= sh <= 16384:
+                    raise AsmError("shared memory is 0..16384 bytes", lineno)
+                self.compute = (x, y, z, sh)
                 continue
             label_match = re.fullmatch(r"(\w+):", line)
             if label_match:
@@ -261,6 +280,13 @@ class Assembler:
 
     def encode_m(self, op, operand_text, lineno):
         # syntax: rd, [rs + OFFSET], tex=N, sz=N [, pred=N]
+        if op == "BAR":
+            if operand_text.strip():
+                kv = parse_kv_operands(operand_text.split(","))
+                if int(kv.get("pred", "0"), 0) & 0xF:
+                    raise AsmError("BAR must not be predicated", lineno)
+            opcode, _ = OPCODES[op]
+            return ((opcode << OP_SHIFT) | (FMT_M << FMT_SHIFT)) & MASK64
         m = re.match(
             r"\s*([rR]\d+)\s*,\s*\[\s*([rR]\d+)\s*([+-]\s*\w+)?\s*\]\s*(.*)",
             operand_text,
@@ -308,10 +334,15 @@ class Assembler:
         return words
 
     def to_binary(self, words):
+        minor, reserved = VERSION_MINOR, 0
+        if self.compute:
+            x, y, z, sh = self.compute
+            minor = VERSION_MINOR_COMPUTE
+            reserved = (x | y << 8 | z << 16 | ((sh + 63) // 64) << 23) & 0xFFFFFFFF
         header = struct.pack(
             "<IHHIII",
-            UMCS_MAGIC, VERSION_MAJOR, VERSION_MINOR,
-            len(words), self.capability_bits, 0,
+            UMCS_MAGIC, VERSION_MAJOR, minor,
+            len(words), self.capability_bits, reserved,
         )
         body = b"".join(struct.pack("<Q", w) for w in words)
         return header + body

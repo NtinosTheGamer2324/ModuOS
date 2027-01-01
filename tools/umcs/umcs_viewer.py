@@ -100,7 +100,7 @@ def decode_and_format(w, idx, count, use_color):
         sz = (w >> M_SZ_SHIFT) & M_SZ_MASK
         raw = w & M_OFFSET_MASK
         offset = sign_extend(raw, M_OFFSET_BITS)
-        sz_flag = c(RED, " ⚠ reserved sz", use_color) if sz > 3 else ""
+        sz_flag = c(RED, " ⚠ reserved sz", use_color) if sz > 3 and name != "ATOMIC" else ""
         operands = f"r{rd}, [r{rs} + {offset}], tex={tex}, sz={sz}{sz_flag}"
     else:
         operands = f"raw={w:#018x}"

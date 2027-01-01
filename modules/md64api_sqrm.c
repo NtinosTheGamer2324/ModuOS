@@ -26,6 +26,8 @@
 #define ENTRY  __attribute__((force_align_arg_pointer))
 #define UNUSED __attribute__((unused))
 
+#define DBGMODE 2 // 0 = Debug On, 1 = Debug Off
+
 /*
  * Memory primitives as inline asm (rep movsb / rep stosb).
  * GCC cannot turn these into calls to memset/memcpy (no self-recursion),
@@ -87,18 +89,22 @@ static md64api_sysinfo_data_u   g_sysinfo;
 /* ---- Serial logging helpers ---- */
 
 static void mlog(const char *s) {
-    if (g_api && g_api->com_write_string) g_api->com_write_string(0x3F8, s);
+    if (DBGMODE == 0) {
+        if (g_api && g_api->com_write_string) g_api->com_write_string(0x3F8, s);
+    }
 }
 
 static void mlog_hex(const char *label, uint64_t v) {
-    static const char hx[] = "0123456789abcdef";
-    char buf[20];
-    mlog(label);
-    buf[0] = '0'; buf[1] = 'x';
-    for (int i = 0; i < 16; i++) buf[2 + i] = hx[(v >> (60 - 4 * i)) & 0xF];
-    buf[18] = '\n';
-    buf[19] = 0;
-    mlog(buf);
+    if (DBGMODE == 0) {
+        static const char hx[] = "0123456789abcdef";
+        char buf[20];
+        mlog(label);
+        buf[0] = '0'; buf[1] = 'x';
+        for (int i = 0; i < 16; i++) buf[2 + i] = hx[(v >> (60 - 4 * i)) & 0xF];
+        buf[18] = '\n';
+        buf[19] = 0;
+        mlog(buf);
+    }
 }
 
 #define LOG(s)          mlog("[md64api] " s "\n")
@@ -133,9 +139,19 @@ static void safe_copy(char *dst, size_t dsz, const char *src) {
     dst[i] = 0;
 }
 
+/* No external (kernel-resolved) calls in the read handlers below: strlen and
+ * utoa are imports, and an import that does not resolve in this module ends
+ * up as a call to a near-zero address (RIP=0x526 in the field). Everything
+ * here is local, like memcpy/memset above. */
+static size_t local_strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) { n++; __asm__ volatile("" ::: "memory"); }   /* keep GCC from turning this into a strlen() call */
+    return n;
+}
+
 static ssize_t str_read(const char *src, void *buf, size_t count) {
     if (!src || !src[0]) src = "(unknown)";
-    size_t len = strlen(src);
+    size_t len = local_strlen(src);
     if (len > count) len = count;
     memcpy(buf, src, len);
     return (ssize_t)len;
@@ -143,8 +159,15 @@ static ssize_t str_read(const char *src, void *buf, size_t count) {
 
 static ssize_t u32_read(uint32_t val, void *buf, size_t count) {
     char tmp[12];
-    utoa((unsigned long)val, tmp, 10);
-    size_t len = strlen(tmp);
+    size_t len = 0;
+    if (val == 0) {
+        tmp[len++] = '0';
+    } else {
+        char rev[12];
+        size_t r = 0;
+        while (val) { rev[r++] = (char)('0' + (val % 10u)); val /= 10u; }
+        while (r) tmp[len++] = rev[--r];
+    }
     if (len > count) len = count;
     memcpy(buf, tmp, len);
     return (ssize_t)len;
@@ -152,6 +175,36 @@ static ssize_t u32_read(uint32_t val, void *buf, size_t count) {
 
 static struct multiboot_tag *find_tag(uint32_t type) {
     return multiboot2_find_tag((void *)g_mb2, type);
+}
+
+/* ---- Boot info cache ----
+ * g_mb2 is a *physical* low address (e.g. 0x1458B0). It is only mapped in the
+ * kernel's own address space, so walking it from a DevFS read handler running
+ * on behalf of a user process page-faults (CR2 = g_mb2 + 8). Everything the
+ * read handlers need from it is therefore copied once, in sqrm_init(), which
+ * runs with the kernel mappings. */
+static char     g_cmdline[256];
+static char     g_bootloader[64];
+static uint32_t g_mem_lower;     /* KB below 1 MB */
+static uint32_t g_mem_upper;     /* KB above 1 MB */
+static int      g_mem_valid;
+
+static void cache_boot_info(void) {
+    struct multiboot_tag_string *s;
+
+    s = (struct multiboot_tag_string *)find_tag(MULTIBOOT_TAG_TYPE_CMDLINE);
+    safe_copy(g_cmdline, sizeof(g_cmdline), s ? s->string : "");
+
+    s = (struct multiboot_tag_string *)find_tag(MULTIBOOT_TAG_TYPE_BOOT_LOADER_NAME);
+    safe_copy(g_bootloader, sizeof(g_bootloader), s ? s->string : "");
+
+    struct multiboot_tag_basic_meminfo *m =
+        (struct multiboot_tag_basic_meminfo *)find_tag(MULTIBOOT_TAG_TYPE_BASIC_MEMINFO);
+    if (m) {
+        g_mem_lower = m->mem_lower;
+        g_mem_upper = m->mem_upper;
+        g_mem_valid = 1;
+    }
 }
 
 /* ---- DevFS stubs ---- */
@@ -352,26 +405,22 @@ static ENTRY ssize_t rd_urandom(void *ctx, void *buf, size_t n) {
 
 static ENTRY ssize_t rd_cmdline(void *ctx, void *buf, size_t n) {
     (void)ctx;
-    struct multiboot_tag_string *t = (struct multiboot_tag_string *)find_tag(MULTIBOOT_TAG_TYPE_CMDLINE);
-    return str_read(t ? t->string : "", buf, n);
+    return str_read(g_cmdline, buf, n);
 }
 
 static ENTRY ssize_t rd_bootloader(void *ctx, void *buf, size_t n) {
     (void)ctx;
-    struct multiboot_tag_string *t = (struct multiboot_tag_string *)find_tag(MULTIBOOT_TAG_TYPE_BOOT_LOADER_NAME);
-    return str_read(t ? t->string : "", buf, n);
+    return str_read(g_bootloader, buf, n);
 }
 
 static ENTRY ssize_t rd_ram_lower(void *ctx, void *buf, size_t n) {
     (void)ctx;
-    struct multiboot_tag_basic_meminfo *t = (struct multiboot_tag_basic_meminfo *)find_tag(MULTIBOOT_TAG_TYPE_BASIC_MEMINFO);
-    return u32_read(t ? t->mem_lower : 0, buf, n);
+    return u32_read(g_mem_lower, buf, n);
 }
 
 static ENTRY ssize_t rd_ram_upper(void *ctx, void *buf, size_t n) {
     (void)ctx;
-    struct multiboot_tag_basic_meminfo *t = (struct multiboot_tag_basic_meminfo *)find_tag(MULTIBOOT_TAG_TYPE_BASIC_MEMINFO);
-    return u32_read(t ? t->mem_upper : 0, buf, n);
+    return u32_read(g_mem_upper, buf, n);
 }
 
 static ENTRY ssize_t rd_sysinfo(void *ctx, void *buf, size_t count) {
@@ -448,18 +497,16 @@ static ENTRY void collect_sysinfo(void) {
         o->sys_available_ram = (fr  * 4096ULL) / (1024ULL * 1024ULL);
     } else {
         LOG("stage 1: using multiboot meminfo fallback");
-        struct multiboot_tag_basic_meminfo *mt =
-            (struct multiboot_tag_basic_meminfo *)find_tag(MULTIBOOT_TAG_TYPE_BASIC_MEMINFO);
-        LOGPTR("stage 1: meminfo tag", mt);
-        if (mt) o->sys_total_ram = o->sys_available_ram =
-            (uint64_t)(mt->mem_upper + mt->mem_lower) / 1024ULL;
+        /* cached in sqrm_init(); g_mb2 is not mapped for user processes */
+        if (g_mem_valid) o->sys_total_ram = o->sys_available_ram =
+            ((uint64_t)g_mem_upper + g_mem_lower + 1024ULL) / 1024ULL;
     }
     LOG("stage 1: memory done");
 
     /* ---------------- Static strings ---------------- */
     LOG("stage 2: static strings");
-    safe_copy(o->SystemVersion, sizeof(o->SystemVersion), "0.6.9");
-    safe_copy(o->KernelVersion, sizeof(o->KernelVersion), "0.6.9");
+    safe_copy(o->SystemVersion, sizeof(o->SystemVersion), "0.7.0");
+    safe_copy(o->KernelVersion, sizeof(o->KernelVersion), "0.7.0");
     safe_copy(o->KernelVendor,  sizeof(o->KernelVendor),  "NTSoftware");
     safe_copy(o->os_name,       sizeof(o->os_name),       "ModuOS");
     safe_copy(o->os_arch,       sizeof(o->os_arch),       "AMD64");
@@ -766,6 +813,7 @@ ENTRY int sqrm_init(const sqrm_kernel_api_t *api) {
 
     g_api = api;
     g_mb2 = api->multiboot2_header;
+    cache_boot_info();   /* must happen here: kernel mappings only */
 
     LOG("sqrm_init: enter (debug build)");
     LOGPTR("sqrm_init fn addr", sqrm_init);

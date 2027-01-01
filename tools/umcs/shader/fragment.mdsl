@@ -1,0 +1,20 @@
+shader fragment;
+
+uniform float3 tint;
+uniform float gain;
+texture albedo;         // texture slot 0
+
+in float2 uv;           // varying 0, matches the vertex shader
+
+float luminance(float3 c) {
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    float4 texel = texture(albedo, uv);
+    if (texel.a < 0.1) discard;
+
+    float3 lit = texel.rgb * tint * gain;
+    float grey = luminance(lit);
+    color = float4(saturate(mix(float3(grey), lit, 1.2)), 1.0);
+}

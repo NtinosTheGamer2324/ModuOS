@@ -8,7 +8,7 @@ main:
 loop:
     FFMA    r5, r6, r7, r8, mod=0, pred=0
     IADDI   r2, -1
-    ICMP    r0, r2, r0, r0, mod=1
+    ICMP    r1, r2, r1023, r1023, mod=1
     BRAP    loop, pred=1
     STG     r9, [r10 + 16], tex=0, sz=2
     EXIT

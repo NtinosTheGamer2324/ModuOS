@@ -1,6 +1,9 @@
 #pragma once
 #include <stdint.h>
-#include <assert.h>
+/* <assert.h> is not available to freestanding SQRM modules. */
+#ifndef static_assert
+#define static_assert _Static_assert
+#endif
 
 /* ============================================================
  *  UMCS — Universal MicroCode Shader  (ModuOS)
@@ -25,6 +28,10 @@
 #define UMCS_MAGIC         0x53434D55u   /* "UMCS" little-endian */
 #define UMCS_VERSION_MAJOR 2
 #define UMCS_VERSION_MINOR 0
+/* Compute modules declare minor 1 and carry the work-group shape in the
+ * header's `reserved` word (see UMCS_CS_* below). Graphics modules stay at 2.0
+ * and are unaffected. */
+#define UMCS_VERSION_MINOR_COMPUTE 1
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -93,6 +100,7 @@ typedef enum UMCS_Opcode {
     UMCS_OP_TEXL    = 0x6A,  UMCS_OP_TEXG    = 0x6B,
     UMCS_OP_TEXF    = 0x6C,  UMCS_OP_MEMBAR  = 0x6D,
     UMCS_OP_PREFETCH= 0x6E,
+    UMCS_OP_BAR     = 0x6F,  /* compute: work-group barrier (format M, no operands) */
 } UMCS_Opcode;
 
 /* ---------------------------------------------------------
@@ -297,3 +305,87 @@ typedef struct __attribute__((packed)) {
 } UMCS_DivStack;
 static_assert(sizeof(UMCS_DivStack) == UMCS_DIV_STACK_DEPTH * 16 + 1,
               "DivStack layout mismatch");
+
+/* =========================================================
+ *  Execution ABI (see sdk/UMCS_ABI.md for the full semantics)
+ * ========================================================= */
+#define UMCS_NUM_REGS        1024
+#define UMCS_REG_RZ          1023   /* reads 0, writes discarded        */
+#define UMCS_NUM_PREDS       16     /* p0 is hardwired true             */
+#define UMCS_MAX_INSTRS      4096
+#define UMCS_MAX_STEPS       65536  /* per invocation; exceeded = fault */
+#define UMCS_CALL_DEPTH      8
+#define UMCS_LOCAL_WORDS     256
+#define UMCS_MAX_VARYINGS    8
+
+/* Stage I/O register map. Every attribute/varying is a vec4. */
+#define UMCS_VS_IN_BASE      0      /* attribute location L -> r(4L)    */
+#define UMCS_VS_OUT_POS      32     /* clip-space x,y,z,w               */
+#define UMCS_VS_OUT_VARY     36     /* varying i -> r(36 + 4i)          */
+#define UMCS_FS_IN_VARY      0      /* varying i -> r(4i)               */
+#define UMCS_FS_IN_FRAGCOORD 32     /* x+0.5, y+0.5, z, 1/w             */
+#define UMCS_FS_OUT_COLOR    64     /* r,g,b,a                          */
+
+/* Format R modifier bits (float ops). */
+#define UMCS_MOD_NEG_S      (1u << 0)
+#define UMCS_MOD_NEG_T      (1u << 1)
+#define UMCS_MOD_NEG_A      (1u << 2)
+#define UMCS_MOD_ABS_S      (1u << 3)
+#define UMCS_MOD_ABS_T      (1u << 4)
+#define UMCS_MOD_ABS_A      (1u << 5)
+#define UMCS_MOD_SAT        (1u << 6)
+
+/* ICMP/FCMP condition, mod[2:0]. */
+typedef enum UMCS_Cmp {
+    UMCS_CMP_EQ = 0, UMCS_CMP_NE, UMCS_CMP_LT, UMCS_CMP_LE,
+    UMCS_CMP_GT, UMCS_CMP_GE, UMCS_CMP_LTU, UMCS_CMP_GEU,
+} UMCS_Cmp;
+
+/* Format M data size class. */
+#define UMCS_SZ_8   0
+#define UMCS_SZ_16  1
+#define UMCS_SZ_32  2
+#define UMCS_SZ_64  3
+
+/* ---------------------------------------------------------
+ * Compute stage (UMCS 2.1)
+ *
+ * Header `reserved` word of a compute module:
+ *   [7:0]   local size x   (1..128)
+ *   [15:8]  local size y   (1..128)
+ *   [22:16] local size z   (1..64)
+ *   [31:23] shared memory, in units of 64 bytes (0..256 = 16 KiB)
+ * x*y*z must not exceed 128. Both limits are the GL ES 3.1 minimums.
+ * --------------------------------------------------------- */
+#define UMCS_CS_MAX_INVOCATIONS 128u
+#define UMCS_CS_MAX_SHARED      16384u
+#define UMCS_CS_SHARED_UNIT     64u
+
+#define UMCS_CS_LOCAL_X(r)   ((uint32_t)(r) & 0xFFu)
+#define UMCS_CS_LOCAL_Y(r)   (((uint32_t)(r) >> 8) & 0xFFu)
+#define UMCS_CS_LOCAL_Z(r)   (((uint32_t)(r) >> 16) & 0x7Fu)
+#define UMCS_CS_SHARED(r)    (((uint32_t)(r) >> 23) * UMCS_CS_SHARED_UNIT)
+/* shared_bytes is rounded up to the next 64. */
+#define UMCS_CS_PACK(x, y, z, shared_bytes)                                   \
+    ((uint32_t)(x) | ((uint32_t)(y) << 8) | ((uint32_t)(z) << 16) |           \
+     ((((uint32_t)(shared_bytes) + UMCS_CS_SHARED_UNIT - 1u) /                \
+       UMCS_CS_SHARED_UNIT) << 23))
+
+/* Compute register map. All values are unsigned integers; each group of four
+ * starts on a multiple of 4 so the TGSI backend maps it onto one vec4 temp. */
+#define UMCS_CS_IN_LOCAL_ID    0   /* r0..r2 = x,y,z   r3 = flat local index */
+#define UMCS_CS_IN_GROUP_ID    4   /* r4..r6 = work-group id                 */
+#define UMCS_CS_IN_GLOBAL_ID   8   /* r8..r10 = group_id * local_size + local */
+#define UMCS_CS_IN_NUM_GROUPS  12  /* r12..r14 = dispatch size in groups     */
+#define UMCS_CS_IN_LOCAL_SIZE  16  /* r16..r18 = local size from the header  */
+#define UMCS_CS_IN_REGS        20  /* r0..r19 are initialised by the stage   */
+
+/* Format M, compute memory ops: `tex` selects the storage buffer slot
+ * (0..3, GPU3D_MAX_STORAGE_SLOTS). ATOMIC uses `sz` as the operation and
+ * `tex == UMCS_CS_ATOMIC_SHARED` for shared memory instead of a buffer. */
+#define UMCS_CS_MAX_STORAGE     4
+#define UMCS_CS_ATOMIC_SHARED   0xFF
+typedef enum UMCS_AtomicOp {
+    UMCS_ATOM_ADD = 0, UMCS_ATOM_IMIN, UMCS_ATOM_IMAX, UMCS_ATOM_UMIN,
+    UMCS_ATOM_UMAX,    UMCS_ATOM_AND,  UMCS_ATOM_OR,   UMCS_ATOM_XOR,
+} UMCS_AtomicOp;

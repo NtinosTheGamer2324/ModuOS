@@ -1,0 +1,13 @@
+shader vertex;
+
+uniform mat4 mvp;
+
+in float3 pos;      // attribute location 0
+in float2 uv;       // attribute location 1
+
+out float2 v_uv;    // varying 0
+
+void main() {
+    position = mvp * float4(pos, 1.0);
+    v_uv = uv;
+}
