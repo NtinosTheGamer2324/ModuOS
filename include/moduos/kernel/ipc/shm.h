@@ -1,33 +1,25 @@
-// shm.h — POSIX-style shared memory (shm_open + mmap(MAP_SHARED))
+// shm.h - POSIX-style shared memory (shm_open + mmap(MAP_SHARED))
 //
-// Lifetime: segments are tied to their creator. When the creating process
-// exits (cleanly, by signal or by fault), process teardown calls
-// shm_process_exit(), which unlinks them and drops any handle the process
-// never mmap()'d.
+// Plain segments
+//   Owned by the creator's euid/egid; `mode` (rwx-style, e.g. 0600) is
+//   enforced on every open of an existing name. CAP_IPC_OWNER bypasses it.
+//   Only the owner (or CAP_IPC_OWNER) may unlink.
 //
-// Deliberately NOT built on DevFS or the regular fd table. shm_open()
-// returns a small kernel-local handle whose only valid use is as the `fd`
-// argument to sys_mmap() when MAP_SHARED is set. There is no shm_close():
-// the handle is consumed the moment mmap() successfully maps it (or leaked
-// harmlessly, bounded by SHM_MAX_HANDLES, if the caller never mmaps it).
+// Authenticated segments (SHM_O_AUTH)
+//   For services that must know who is asking.
+//     server: shm_open(name, SHM_O_AUTH|O_CREAT|O_EXCL|O_RDWR, mode, size)
+//             needs CAP_SERVICE, returns 0, nothing to mmap.
+//     client: h = shm_open(name, SHM_O_AUTH|O_RDWR, 0, 0); mmap(h)
+//             gets a PRIVATE zeroed segment shared only with the server.
+//     server: h = shm_accept(name, &peer); mmap(h)
+//             then shm_peer(peer.conn_id, &peer) before trusting a request.
+//   The kernel fills `peer`, so it cannot be forged. Passing SHM_O_AUTH also
+//   means a client never talks to a plain segment squatting on the name.
+//   Connections end when the client exits or execs, or the server exits.
+//   Connection mappings are not inherited across fork().
 //
-// Design in one paragraph: a named segment (shm_object_t) owns an array of
-// physical frames allocated once at creation. Object *metadata* lifetime
-// (the frames[] array + the name-table slot) is tracked with its own small
-// refcount (obj->refcount) — bumped by shm_open(), dropped when a handle is
-// consumed by mmap() or when shm_unlink() removes the name. Physical *page*
-// lifetime is tracked completely separately by the existing phys.c
-// per-frame refcounts (phys_ref_inc/phys_ref_dec), which sys_munmap(),
-// process_free_user_memory() and fork() already touch unmodified — a
-// shared page just has refcount > 1 instead of 1, and phys_free_frame()
-// already only actually frees at refcount 0. Two independent, already-
-// correct refcounts, composed instead of reinvented.
-//
-// This is a deliberate simplification vs. real POSIX shm_open(): size is
-// given directly to shm_open() (no separate ftruncate()), and mmap() of a
-// shared handle must request the *entire* object (no partial/offset
-// mappings) — matching the no-offset limitation sys_mmap() already has for
-// regular file-backed mappings.
+// Lifetime: names are tied to their creator and unlinked when it exits.
+// A handle is valid for one mmap() by the process that opened it.
 
 #ifndef MODUOS_KERNEL_IPC_SHM_H
 #define MODUOS_KERNEL_IPC_SHM_H
@@ -35,57 +27,51 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SHM_NAME_MAX     64
-#define SHM_MAX_OBJECTS  64
-#define SHM_MAX_HANDLES  128
+#define SHM_NAME_MAX        64
+#define SHM_MAX_OBJECTS     128
+#define SHM_MAX_HANDLES     128
+#define SHM_MAX_SIZE        (256ULL * 1024 * 1024)
+#define SHM_MAX_CONNS       32   /* live connections per service */
+#define SHM_MAX_CONNS_UID   8    /* per service and uid, without CAP_IPC_OWNER */
 
-/* fd.h's O_* flags don't include O_EXCL (nothing else in ModuOS needed it
- * yet). Defined here, one bit past fd.h's highest (O_NONBLOCK = 0x0800),
- * so it's safe to OR into the same oflags word shm_open() takes. */
 #ifndef O_EXCL
 #define O_EXCL 0x1000
 #endif
+#define SHM_O_AUTH 0x2000
 
-/* Call once during kernel init, after the heap/physical allocator are up
- * (anywhere near fd_init() is fine — shm has no filesystem dependency). */
+/* Filled by the kernel. Layout is shared with userland (libc/moduos.h). */
+typedef struct {
+    uint64_t conn_id;
+    uint32_t pid;
+    uint32_t uid;
+    uint32_t euid;
+    uint32_t gid;
+    uint64_t caps;
+} shm_peer_t;
+
 void shm_init(void);
 
-/* shm_open(name, oflags, mode, size)
- *
- * oflags: O_CREAT, O_EXCL, O_RDONLY, O_RDWR (from fd.h). O_EXCL without
- *   O_CREAT is ignored, like POSIX.
- * mode:   stored for informational purposes only; not enforced (ModuOS's
- *   uid/gid model doesn't reach this subsystem yet).
- * size:   required (>0) when creating a new object; rounded up to a page.
- *   When opening an *existing* object, pass 0 to accept its current size,
- *   or the exact existing size — a mismatched non-zero size is EINVAL.
- *
- * Returns a handle (>=0) valid for exactly one mmap(MAP_SHARED, handle)
- * call, or a negative -errno.
- */
+/* Returns a handle (>=0) or -errno. */
 int shm_open(const char *name, int oflags, uint32_t mode, uint64_t size);
-
-/* Removes `name` from the namespace so future shm_open() calls can't find
- * it. Existing mappings (and any handle already issued but not yet
- * mmap()'d) keep working; the underlying pages are only actually freed once
- * every mapping using them has gone away (via the ordinary munmap/exit
- * path, unmodified). Returns 0 or -errno (ENOENT). */
 int shm_unlink(const char *name);
 
-/* Process teardown hook: drops `pid`'s never-mmap'd handles and unlinks every
- * segment it created, so a dead owner can't leave a stale name or leaked
- * pages behind. Mappings held by other processes keep working. */
+/* Server side. Both require CAP_SERVICE and being the service's creator.
+ * shm_accept: handle for one not-yet-accepted connection, or -EAGAIN.
+ * shm_peer:   current credentials of a connection's client, or -ENOENT once
+ *             the connection is gone. */
+int shm_accept(const char *name, shm_peer_t *out);
+int shm_peer(uint64_t conn_id, shm_peer_t *out);
+
+/* Teardown: everything pid owns. shm_drop_connections: only its client side
+ * connections (used on exec). */
 void shm_process_exit(uint32_t pid);
+void shm_drop_connections(uint32_t pid);
 
-/* --- Internal API used only by sys_mmap(); not a syscall. --- */
-
-/* Resolve and CONSUME a handle: on success, writes the object's physical
- * frame list into *out_frames (owned by the object, do not free) and its
- * page count into *out_frame_count, and reports whether the handle was
- * opened with write access. The handle slot is freed either way (matching
- * "one mmap per shm_open()"). Returns 0 on success, -errno on failure
- * (EBADF for an unknown/already-consumed handle). */
+/* For sys_mmap() only. Consumes a handle owned by the caller. On success
+ * *out_frames is a kmalloc'd array the caller must kfree(), and each frame
+ * already carries one reference for the caller's mapping (release it with
+ * phys_free_frame() if the frame does not get mapped). */
 int shm_handle_take(int handle, uint64_t **out_frames, size_t *out_frame_count,
-                    int *out_can_write);
+                    int *out_can_write, int *out_private);
 
 #endif /* MODUOS_KERNEL_IPC_SHM_H */

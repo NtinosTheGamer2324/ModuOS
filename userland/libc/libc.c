@@ -6,8 +6,10 @@
  * program gets one from crt0.c, which calls md_main().
  * The library exports functions only (no data), so it needs no copy relocs.
  *
- * Not provided yet: floating point (printf/scanf %f %e %g, strtod, math.h),
- * locale, wide chars, tmpfile().
+ * math.h / fenv.h live in libc/libm/ (musl-derived) and are linked into the
+ * same libc.sqrl by build.sh.
+ *
+ * Not provided yet: printf/scanf %f %e %g, locale, wide chars, tmpfile().
  */
 
 #include <stddef.h>
@@ -2562,7 +2564,10 @@ int fs_trace_set(int enabled) { return (int)syscall(SYS_FS_TRACE, (long)enabled,
 void *sbrk(intptr_t inc) { return (void *)syscall(SYS_SBRK, inc, 0, 0); }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd) {
-    return (void *)syscall5(SYS_MMAP, (long)addr, (long)length, (long)prot, (long)flags, (long)fd);
+    long r = (long)syscall5(SYS_MMAP, (long)addr, (long)length, (long)prot, (long)flags, (long)fd);
+    /* The kernel returns -errno; callers test for MAP_FAILED. */
+    if (r < 0 && r >= -4095) { errno = (int)-r; return MAP_FAILED; }
+    return (void *)r;
 }
 int munmap(void *addr, size_t length) { return (int)syscall(SYS_MUNMAP, (long)addr, (long)length, 0); }
 
@@ -2570,6 +2575,27 @@ int shm_open(const char *name, int oflags, uint32_t mode, uint64_t size) {
     return (int)syscall4(SYS_SHM_OPEN, (long)name, (long)oflags, (long)mode, (long)size);
 }
 int shm_unlink(const char *name) { return (int)syscall(SYS_SHM_UNLINK, (long)name, 0, 0); }
+int shm_accept(const char *name, shm_peer_t *out) {
+    return (int)syscall(SYS_SHM_ACCEPT, (long)name, (long)out, 0);
+}
+int shm_peer(uint64_t conn_id, shm_peer_t *out) {
+    return (int)syscall(SYS_SHM_PEER, (long)conn_id, (long)out, 0);
+}
+uint64_t capget(void) { return (uint64_t)syscall(SYS_CAPGET, 0, 0, 0); }
+int capdrop(uint64_t keep_mask) { return (int)sysret(syscall(SYS_CAPDROP, (long)keep_mask, 0, 0)); }
+int setcred(uint32_t uid, uint32_t gid, uint64_t caps) {
+    return (int)sysret(syscall(SYS_SETCRED, (long)uid, (long)gid, (long)caps));
+}
+
+int chmod(const char *path, uint32_t mode) {
+    return (int)sysret(syscall(SYS_CHMOD, (long)path, (long)mode, 0));
+}
+int chown(const char *path, uint32_t uid, uint32_t gid) {
+    return (int)sysret(syscall(SYS_CHOWN, (long)path, (long)uid, (long)gid));
+}
+int getperm(const char *path, uint32_t out[3]) {
+    return (int)sysret(syscall(SYS_GETPERM, (long)path, (long)out, 0));
+}
 
 void *dev_mmap(int fd, void *hint, size_t length, int prot, int flags, uint64_t offset) {
     long ret = syscall6(SYS_DEV_MMAP, fd, (long)hint, (long)length, prot, flags, (long)offset);

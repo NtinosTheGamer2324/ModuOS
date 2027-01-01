@@ -159,7 +159,16 @@
 #define SYS_THREAD_DETACH   114 /* (tid) -> 0 or -errno */
 #define SYS_FUTEX           115 /* (uaddr, op, val, timeout_ms) -> 0 or -errno */
 #define SYS_SET_TLS         116 /* (base) -> 0; sets this thread's FS base */
+#define SYS_CAPGET          118 /* (pid, 0=self) -> capability bits */
+#define SYS_CAPDROP         119 /* (keep_mask) -> 0 */
+#define SYS_SETCRED         120 /* (uid, gid, caps) -> 0; needs CAP_SETUID */
+#define SYS_SHM_ACCEPT      121 /* (name, shm_peer_t *) -> handle or -errno */
+#define SYS_SHM_PEER        122 /* (conn_id, shm_peer_t *) -> 0 or -errno */
 #define SYS_GETCPU          117 /* (unsigned *cpu, unsigned *ncpus) -> 0 */
+
+#define SYS_CHMOD           123 /* (path, mode) -> 0 or -errno */
+#define SYS_CHOWN           124 /* (path, uid, gid) -> 0; needs CAP_FS_OVERRIDE */
+#define SYS_GETPERM         125 /* (path, uint32_t out[3] = mode,uid,gid) -> 0 */
 
 #define FUTEX_WAIT 0  /* sleep if *uaddr == val; timeout_ms 0 = forever */
 #define FUTEX_WAKE 1  /* wake every waiter on uaddr (val ignored) */

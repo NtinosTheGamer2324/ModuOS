@@ -4,6 +4,7 @@
 // execve_impl.c - Linux-like execve implementation
 // NOTE: this file is included by syscall.c (kept local to syscalls for now)
 
+#include "moduos/kernel/ipc/shm.h"
 #include "moduos/kernel/interrupts/irq_lock.h"
 #include "moduos/kernel/errno.h"
 #include "moduos/kernel/process/process_new.h"
@@ -117,6 +118,7 @@ static int execve_try_path(process_t *p, const char *candidate, char *out_full, 
     fs_path_resolved_t r;
     if (fs_resolve_path(p, out_full, &r) != 0) return -ENOENT;
     if (r.route == FS_ROUTE_DEVVFS) return -EACCES;
+    if (r.route == FS_ROUTE_PROCFS) return -EACCES;
 
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : p->current_slot;
     if (slot < 0) return -ENOENT;
@@ -430,6 +432,7 @@ int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *
     fs_file_info_t st;
     if (fs_stat(mnt, rel, &st) != 0 || st.is_directory || st.size < sizeof(elf64_ehdr_t))
         return -ENOENT;
+    if (fs_perm_check(mnt, rel, 1) != 0) return -EACCES;
 
     /* ── 3. Copy argv / envp into kernel ──────────────────────────────── */
     size_t budget = ARG_MAX;
@@ -632,6 +635,8 @@ int sys_execve_impl(const char *path_user, char *const *argv_user, char *const *
     /* Point of no return: IRQs stay off until amd64_enter_user_now(). */
     (void)irq_save();
     paging_switch_cr3(p->cr3);
+    /* The new program must not inherit authenticated service connections. */
+    shm_drop_connections(process_group_leader(p)->pid);
     process_free_user_memory(p);
     p->user_image_base = 0;
     p->user_image_end  = 0;

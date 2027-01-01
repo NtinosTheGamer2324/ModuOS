@@ -6,6 +6,7 @@
 #include "moduos/fs/devfs.h"
 #include "moduos/fs/userfs_user_api.h"
 #include "moduos/fs/userfs.h"
+#include "moduos/fs/procfs.h"
 #include "moduos/kernel/syscall/userfs_user.h"
 #include "moduos/kernel/syscall/syscall_numbers.h"
 #include "moduos/kernel/tty/tty.h"
@@ -37,6 +38,10 @@
 #include "moduos/arch/AMD64/syscall/syscall64.h"
 #include "moduos/arch/AMD64/interrupts/timer.h"
 #include "moduos/kernel/ipc/shm.h"
+#include "moduos/kernel/security/cap.h"
+static int sys_chmod(const char *path, unsigned int new_mode);
+static int sys_chown(const char *path, unsigned int new_uid, unsigned int new_gid);
+static int sys_getperm(const char *path, void *out);
 
 /* Threads / SMP (process/thread.c) */
 extern long sys_thread_create(uint64_t entry, uint64_t user_sp, uint64_t arg, uint64_t tls_base);
@@ -122,6 +127,32 @@ void syscall_init(void) {
     COM_LOG_OK(COM1_PORT, "System calls initialized (SYSCALL/SYSRET) plus 0x80");
 }
 
+static int sys_shm_accept(const char *user_name, shm_peer_t *user_out);
+static int sys_shm_peer(uint64_t conn_id, shm_peer_t *user_out);
+
+/* Credentials are per process: keep every thread of the group in step. */
+static void cred_for_group(process_t *p, int ids, uint32_t uid, uint32_t gid,
+                           uint64_t caps) {
+    process_t *leader = process_group_leader(p);
+    for (uint32_t i = 1; i < MAX_PROCESSES; i++) {
+        process_t *t = process_get_by_pid(i);
+        if (!t || process_group_leader(t) != leader) continue;
+        if (ids) {
+            t->uid = t->euid = t->suid = uid;
+            t->gid = t->egid = t->sgid = gid;
+        }
+        t->caps = caps;
+    }
+}
+
+static void cred_apply(process_t *p, uint32_t uid, uint32_t gid, uint64_t caps) {
+    cred_for_group(p, 1, uid, gid, caps);
+}
+
+static void cred_apply_caps(process_t *p, uint64_t caps) {
+    cred_for_group(p, 0, 0, 0, caps);
+}
+
 /* Forward declaration — defined in signals_new.c */
 extern void check_signals(void);
 
@@ -189,13 +220,8 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
 
         case SYS_GETUID_OF_OTHER_PROCESS: {
             process_t *target = process_get_by_pid((uint32_t)arg1);
-            process_t *self = process_get_current();
-            if (!self) return (uint64_t)-(int64_t)EINVAL;
+            if (!capable(CAP_SETUID)) return (uint64_t)-(int64_t)EPERM;
             if (!target) return (uint64_t)-(int64_t)EINVAL;
-            if (self->uid != 0) {
-                com_printf(COM2_PORT, "%d", self->uid);
-                return (uint64_t)-(int64_t)EPERM;
-            }
             return (long)target->uid;
         }
 
@@ -204,8 +230,10 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
             if (!p) return (uint64_t)-(int64_t)EPERM;
             uint32_t want = (uint32_t)arg1;
             if (uid_is_kernel(want)) return (uint64_t)-(int64_t)EPERM;
-            if (p->euid == 0 || uid_is_kernel(p->euid)) {
-                p->uid = p->euid = p->suid = want;
+            if (capable(CAP_SETUID)) {
+                /* Becoming a normal user gives up every capability. Use
+                 * SYS_SETCRED to keep a subset. */
+                cred_apply(p, want, p->gid, want ? 0 : p->caps);
                 return 0;
             }
             /* Unprivileged: may only toggle euid between real and saved. */
@@ -218,13 +246,45 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
         case SYS_SETUID_OF_OTHER_PROCESS: {
             process_t *self = process_get_current();
             process_t *target = process_get_by_pid((uint32_t)arg1);
-            if (!self) return (uint64_t)-(int64_t)EPERM;
+            if (!self || !capable(CAP_SETUID)) return (uint64_t)-(int64_t)EPERM;
             if (!target) return (uint64_t)-(int64_t)EINVAL;
-            if (self->uid != KERNEL_UID && self->uid != 0) return (uint64_t)-(int64_t)EPERM;
             if ((uint32_t)arg2 == KERNEL_UID) return (uint64_t)-(int64_t)EPERM;
-            target->uid = target->euid = target->suid = (uint32_t)arg2;
+            /* Never touch a process more privileged than the caller. */
+            if (target->caps & ~self->caps) return (uint64_t)-(int64_t)EPERM;
+            cred_apply(target, (uint32_t)arg2, target->gid,
+                       (uint32_t)arg2 ? 0 : target->caps);
             return 0;
         }
+
+        case SYS_SETCRED: { /* (uid, gid, caps) */
+            process_t *p = process_get_current();
+            if (!p || !capable(CAP_SETUID)) return (uint64_t)-(int64_t)EPERM;
+            if (uid_is_kernel((uint32_t)arg1)) return (uint64_t)-(int64_t)EPERM;
+            if (arg3 & ~p->caps) return (uint64_t)-(int64_t)EPERM;
+            cred_apply(p, (uint32_t)arg1, (uint32_t)arg2, arg3);
+            return 0;
+        }
+
+        case SYS_CAPGET: { /* (pid, 0 = self) */
+            process_t *self = process_get_current();
+            if (!self) return (uint64_t)-(int64_t)EPERM;
+            if (arg1 == 0 || (uint32_t)arg1 == self->pid) return self->caps;
+            if (!capable(CAP_SETUID)) return (uint64_t)-(int64_t)EPERM;
+            process_t *target = process_get_by_pid((uint32_t)arg1);
+            return target ? target->caps : (uint64_t)-(int64_t)EINVAL;
+        }
+
+        case SYS_CAPDROP: { /* (keep_mask): can only remove */
+            process_t *p = process_get_current();
+            if (!p) return (uint64_t)-(int64_t)EPERM;
+            cred_apply_caps(p, p->caps & arg1);
+            return 0;
+        }
+
+        case SYS_SHM_ACCEPT:
+            return (uint64_t)(int64_t)sys_shm_accept((const char*)arg1, (shm_peer_t*)arg2);
+        case SYS_SHM_PEER:
+            return (uint64_t)(int64_t)sys_shm_peer(arg1, (shm_peer_t*)arg2);
 
         case SYS_SLEEP:   return sys_sleep((unsigned int)arg1);
         case SYS_YIELD:   sys_yield(); return 0;
@@ -252,6 +312,9 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
         case SYS_UNLINK:  return sys_unlink((const char*)arg1);
         case SYS_RENAME:  return sys_rename((const char*)arg1, (const char*)arg2);
         case SYS_OPENDIR: return sys_opendir((const char*)arg1);
+        case SYS_CHMOD:   return sys_chmod((const char*)arg1, (uint32_t)arg2);
+        case SYS_CHOWN:   return sys_chown((const char*)arg1, (uint32_t)arg2, (uint32_t)arg3);
+        case SYS_GETPERM: return sys_getperm((const char*)arg1, (void*)arg2);
         case SYS_READDIR: return sys_readdir((int)arg1, (char*)arg2, (size_t)arg3, (int*)arg4, (uint32_t*)arg5);
         case SYS_CLOSEDIR: return sys_closedir((int)arg1);
         case SYS_FCNTL:   return sys_fcntl((int)arg1, (int)arg2, (void*)arg3);
@@ -300,9 +363,11 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
             return (uint64_t) fd_invoke(fd, in_buf, in_size, out_buf, out_size);
         }
         case SYS_PROCLIST:
-            return (uint64_t)sys_proclist((md_proclist_entry_u*)arg1, (size_t)arg2);
+            return -ENOSYS;
+            // return (uint64_t)sys_proclist((md_proclist_entry_u*)arg1, (size_t)arg2);
         case SYS_PIDINFO:
-            return (uint64_t)sys_pidinfo((uint32_t)arg1, (md64api_pid_info_u*)arg2, (size_t)arg3);
+            return -ENOSYS;
+            // return (uint64_t)sys_pidinfo((uint32_t)arg1, (md64api_pid_info_u*)arg2, (size_t)arg3);
         case SYS_MOUNT:
             return (uint64_t)sys_mount((int)arg1, (uint32_t)arg2, (int)arg3);
         case SYS_UNMOUNT:
@@ -338,8 +403,8 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
             process_t *p = process_get_current();
             if (!p) return (uint64_t)-(int64_t)EPERM;
             uint32_t want = (uint32_t)arg1;
-            if (p->euid == 0 || uid_is_kernel(p->euid)) {
-                p->gid = p->egid = p->sgid = want;
+            if (capable(CAP_SETUID)) {
+                cred_apply(p, p->uid, want, p->caps);
                 return 0;
             }
             if (want != p->gid && want != p->sgid)
@@ -395,7 +460,7 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
         case SYS_VDRIVE_WRITE: {
             process_t *proc = process_get_current();
         
-            if (proc->uid == 0) {
+            if (proc && capable(CAP_RAWDISK)) {
                 uint8_t  vdrive_id = (uint8_t)(uintptr_t)arg1;
                 uint64_t lba       = (uint64_t)(uintptr_t)arg2;
                 uint32_t count     = (uint32_t)(uintptr_t)arg3;
@@ -419,7 +484,7 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
 
         case SYS_VDRIVE_WRITE_SECTOR: {
             process_t *proc = process_get_current();
-            if (proc->uid == 0) {
+            if (proc && capable(CAP_RAWDISK)) {
                 uint8_t  vdrive_id = (uint8_t)(uintptr_t)arg1;
                 uint64_t lba       = (uint64_t)(uintptr_t)arg2;
             
@@ -442,7 +507,7 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
         case SYS_VDRIVE_READ: {
             process_t *proc = process_get_current();
         
-            if (proc->uid == 0) {
+            if (proc && capable(CAP_RAWDISK)) {
                 uint8_t  vdrive_id = (uint8_t)(uintptr_t)arg1;
                 uint64_t lba       = (uint64_t)(uintptr_t)arg2;
                 uint32_t count     = (uint32_t)(uintptr_t)arg3;
@@ -467,7 +532,7 @@ uint64_t syscall_handler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2,
 
         case SYS_VDRIVE_READ_SECTOR: {
             process_t *proc = process_get_current();
-            if (proc->uid == 0) {
+            if (proc && capable(CAP_RAWDISK)) {
                 uint8_t  vdrive_id = (uint8_t)(uintptr_t)arg1;
                 uint64_t lba       = (uint64_t)(uintptr_t)arg2;
             
@@ -710,8 +775,13 @@ int sys_open(const char *pathname, int flags, int mode) {
         p = full_path;
     }
 
+    char norm[256];
+    strncpy(norm, p, sizeof(norm) - 1);
+    norm[sizeof(norm) - 1] = 0;
+    path_normalize_inplace(norm);
+
     fs_path_resolved_t r;
-    if (fs_resolve_path(proc, p, &r) != 0) return -1;
+    if (fs_resolve_path(proc, norm, &r) != 0) return -1;
 
     /* DEVFS: allow opening $/dev/<node> as character device */
     if (r.route == FS_ROUTE_DEVVFS) {
@@ -731,10 +801,28 @@ int sys_open(const char *pathname, int flags, int mode) {
         return fd_open_userfs(node, flags);
     }
 
+    /* PROCFS: $/proc/pid<N> (read-only process info) */
+    if (r.route == FS_ROUTE_PROCFS) {
+        return fd_open_procfs(r.rel_path, flags);
+    }
+
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : proc->current_slot;
     if (slot < 0) return -1;
 
-    return fd_open(slot, r.rel_path, flags, mode);
+    fs_mount_t *mnt = fs_get_mount(slot);
+    if (!mnt || !mnt->valid) return -1;
+    fs_file_info_t st;
+    int existed = fs_stat(mnt, r.rel_path, &st) == 0;
+    int want = (flags & 3) == O_WRONLY ? 0 : 4;
+    if ((flags & 3) != O_RDONLY || (flags & (O_TRUNC | O_APPEND))) want |= 2;
+    int rc = existed ? fs_perm_check(mnt, r.rel_path, want)
+           : (want & 2) ? fs_perm_check_entry(mnt, r.rel_path, 0)
+           : fs_perm_check(mnt, r.rel_path, 0);
+    if (rc != 0) return rc;
+
+    int fd = fd_open(slot, r.rel_path, flags, mode);
+    if (fd >= 0 && !existed && (want & 2)) fs_perm_new(mnt, r.rel_path);
+    return fd;
 }
 
 int sys_close(int fd) { return fd_close(fd); }
@@ -776,7 +864,8 @@ void sys_yield(void) {
 }
 
 #define USER_MIN 0x0000000000001000ULL
-#define USER_MAX (0xFFFFFFFF80000000ULL - 0x1000ULL)
+/* Top of the canonical lower half: everything above belongs to the kernel. */
+#define USER_MAX 0x00007FFFFFFFFFFFULL
 
 static int is_user_range(uint64_t v, uint64_t sz) {
     if (sz == 0) return 0;
@@ -869,46 +958,54 @@ static void* sys_mmap_shared(process_t *p, void *addr, size_t size, int prot,
 
     uint64_t *frames;
     size_t    frame_count;
-    int       can_write;
-    int rc = shm_handle_take(fd, &frames, &frame_count, &can_write);
+    int       can_write, private_conn;
+    int rc = shm_handle_take(fd, &frames, &frame_count, &can_write,
+                             &private_conn);
     if (rc != 0) return ERR_PTR(-rc);
 
-    uint64_t sz = ((uint64_t)size + 0xFFFULL) & ~0xFFFULL;
-    if (sz != frame_count * 0x1000ULL) return ERR_PTR(EINVAL); /* whole-object only */
-    if ((prot & PROT_W) && !can_write) return ERR_PTR(EACCES);
+    /* We now hold one reference per frame plus the array itself. */
+    int err = 0;
 
+    uint64_t sz = ((uint64_t)size + 0xFFFULL) & ~0xFFFULL;
     uint64_t v = (uint64_t)(uintptr_t)addr;
     int fixed = (flags & MAP_FIXED) != 0;
+    size_t mapped = 0;
+
+    if (sz != frame_count * 0x1000ULL) { err = EINVAL; goto fail; } /* whole object */
+    if ((prot & PROT_W) && !can_write) { err = EACCES; goto fail; }
 
     if (fixed) {
-        if (v == 0 || (v & 0xFFFULL)) return ERR_PTR(EINVAL);
-        if (!is_user_range(v, sz)) return ERR_PTR(EACCES);
+        if (v == 0 || (v & 0xFFFULL)) { err = EINVAL; goto fail; }
+        if (!is_user_range(v, sz)) { err = EACCES; goto fail; }
         for (uint64_t cur = v; cur < v + sz; cur += PAGE_SIZE)
-            if (paging_virt_to_phys(cur) != 0) return ERR_PTR(EEXIST);
+            if (paging_virt_to_phys(cur) != 0) { err = EEXIST; goto fail; }
     } else {
         v = (p->user_mmap_end + 0xFFFULL) & ~0xFFFULL;
         if (v < p->user_mmap_base) v = p->user_mmap_base;
-        if (!is_user_range(v, sz)) return ERR_PTR(ENOMEM);
-        if (v + sz > p->user_mmap_limit) return ERR_PTR(ENOMEM);
+        if (!is_user_range(v, sz)) { err = ENOMEM; goto fail; }
+        if (v + sz > p->user_mmap_limit) { err = ENOMEM; goto fail; }
     }
 
     uint64_t pflags = PFLAG_PRESENT | PFLAG_USER | PFLAG_SHARED;
     if (prot & PROT_W) pflags |= PFLAG_WRITABLE;
+    if (private_conn)  pflags |= PFLAG_NOINHERIT;
 
-    for (size_t i = 0; i < frame_count; i++) {
-        phys_ref_inc(frames[i]);
-        if (paging_map_page(v + i * PAGE_SIZE, frames[i], pflags) != 0) {
-            /* Roll back what we already mapped/ref'd. */
-            for (size_t j = 0; j <= i; j++) {
-                paging_unmap_page(v + j * PAGE_SIZE);
-                phys_free_frame(frames[j]);
-            }
-            return ERR_PTR(ENOMEM);
+    for (mapped = 0; mapped < frame_count; mapped++) {
+        if (paging_map_page(v + mapped * PAGE_SIZE, frames[mapped], pflags) != 0) {
+            err = ENOMEM;
+            goto fail;
         }
     }
 
+    kfree(frames);
     if (!fixed && v + sz > p->user_mmap_end) p->user_mmap_end = v + sz;
     return (void*)(uintptr_t)v;
+
+fail:
+    for (size_t j = 0; j < mapped; j++) paging_unmap_page(v + j * PAGE_SIZE);
+    for (size_t j = 0; j < frame_count; j++) phys_free_frame(frames[j]);
+    kfree(frames);
+    return ERR_PTR(err);
 }
 
 static void* sys_mmap_locked(void *addr, size_t size, int prot, int flags, int fd) {
@@ -1010,21 +1107,58 @@ int sys_dlinfo(void *out_user) {
     return 0;
 }
 
-int sys_shm_open(const char *name, int oflags, uint32_t mode, uint64_t size) {
+static int shm_user_name(char *kname, const char *user_name) {
     process_t *p = process_get_current();
     if (!p || !p->is_user) return -EPERM;
-    return shm_open(name, oflags, mode, size);
+    if (!user_name) return -EINVAL;
+    if (usercopy_string_from_user(kname, user_name, SHM_NAME_MAX) != 0)
+        return -EFAULT;
+    kname[SHM_NAME_MAX - 1] = 0;
+    return 0;
+}
+
+int sys_shm_open(const char *name, int oflags, uint32_t mode, uint64_t size) {
+    char kname[SHM_NAME_MAX];
+    int rc = shm_user_name(kname, name);
+    return rc ? rc : shm_open(kname, oflags, mode, size);
 }
 
 int sys_shm_unlink(const char *name) {
-    process_t *p = process_get_current();
-    if (!p || !p->is_user) return -EPERM;
-    return shm_unlink(name);
+    char kname[SHM_NAME_MAX];
+    int rc = shm_user_name(kname, name);
+    return rc ? rc : shm_unlink(kname);
+}
+
+static int sys_shm_accept(const char *user_name, shm_peer_t *user_out) {
+    char kname[SHM_NAME_MAX];
+    int rc = shm_user_name(kname, user_name);
+    if (rc) return rc;
+    shm_peer_t peer;
+    int h = shm_accept(kname, &peer);
+    if (h < 0) return h;
+    if (usercopy_to_user(user_out, &peer, sizeof(peer)) != 0) return -EFAULT;
+    return h;
+}
+
+static int sys_shm_peer(uint64_t conn_id, shm_peer_t *user_out) {
+    shm_peer_t peer;
+    int rc = shm_peer(conn_id, &peer);
+    if (rc != 0) return rc;
+    return usercopy_to_user(user_out, &peer, sizeof(peer)) ? -EFAULT : 0;
 }
 
 int sys_kill(int pid, int sig) {
     if (pid <= 0) return -EINVAL;
     if (sig < 0 || sig >= 64) return -EINVAL;
+
+    /* Without CAP_KILL: only processes of the same user that are no more
+     * privileged than the sender. */
+    process_t *self = process_get_current();
+    process_t *target = process_get_by_pid((uint32_t)pid);
+    if (self && target && target != self && !capable(CAP_KILL)) {
+        int same_user = self->euid == target->uid || self->uid == target->uid;
+        if (!same_user || (target->caps & ~self->caps)) return -EPERM;
+    }
     return send_signal((uint32_t)pid, sig);
 }
 
@@ -1064,11 +1198,20 @@ int sys_stat(const char *path, void *out_info, size_t out_size) {
         return -1;
     }
 
+    if (r.route == FS_ROUTE_PROCFS) {
+        fs_file_info_t pinfo;
+        if (procfs_stat(r.rel_path, &pinfo) != 0) return -1;
+        if (usercopy_to_user(out_info, &pinfo, sizeof(pinfo)) != 0) return -1;
+        return 0;
+    }
+
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : proc->current_slot;
     if (slot < 0) return -1;
 
     fs_mount_t *mount = fs_get_mount(slot);
     if (!mount || !mount->valid) return -1;
+
+    if (fs_perm_check(mount, r.rel_path, 0) != 0) return -EACCES;
 
     fs_file_info_t info;
     int rc = fs_stat(mount, r.rel_path, &info);
@@ -1125,13 +1268,24 @@ int sys_mkdir(const char *path) {
         return -30; // userfs has no mkdir support
     }
 
+    if (r.route == FS_ROUTE_PROCFS) {
+        return -EROFS; // procfs is read-only
+    }
+
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : proc->current_slot;
     if (slot < 0) return -1;
 
     fs_mount_t *mount = fs_get_mount(slot);
     if (!mount || !mount->valid) return -1;
 
-    return fs_mkdir(mount, r.rel_path);
+    fs_file_info_t st;
+    int existed = fs_stat(mount, r.rel_path, &st) == 0;
+    int rc = existed ? fs_perm_check(mount, r.rel_path, 0)
+                     : fs_perm_check_entry(mount, r.rel_path, 0);
+    if (rc != 0) return rc;
+    rc = fs_mkdir(mount, r.rel_path);
+    if (rc == 0 && !existed) fs_perm_new(mount, r.rel_path);
+    return rc;
 }
 
 int sys_rmdir(const char *path) {
@@ -1173,12 +1327,18 @@ int sys_rmdir(const char *path) {
         return -1;
     }
 
+    if (r.route == FS_ROUTE_PROCFS) {
+        return -EROFS; // procfs is read-only
+    }
+
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : proc->current_slot;
     if (slot < 0) return -1;
 
     fs_mount_t *mount = fs_get_mount(slot);
     if (!mount || !mount->valid) return -1;
 
+    int rc = fs_perm_check_entry(mount, r.rel_path, 1);
+    if (rc != 0) return rc;
     return fs_rmdir(mount, r.rel_path);
 }
 
@@ -1221,12 +1381,18 @@ int sys_unlink(const char *path) {
         return -1;
     }
 
+    if (r.route == FS_ROUTE_PROCFS) {
+        return -EROFS; // procfs is read-only
+    }
+
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : proc->current_slot;
     if (slot < 0) return -1;
 
     fs_mount_t *mount = fs_get_mount(slot);
     if (!mount || !mount->valid) return -1;
 
+    int rc = fs_perm_check_entry(mount, r.rel_path, 1);
+    if (rc != 0) return rc;
     return fs_unlink(mount, r.rel_path);
 }
 
@@ -1293,6 +1459,8 @@ int sys_rename(const char *old_path, const char *new_path) {
         return -EINVAL;
     if (old_r.route == FS_ROUTE_USERLAND || new_r.route == FS_ROUTE_USERLAND)
         return -EINVAL;
+    if (old_r.route == FS_ROUTE_PROCFS || new_r.route == FS_ROUTE_PROCFS)
+        return -EROFS;
 
     int old_slot = (old_r.route == FS_ROUTE_MOUNT) ? old_r.mount_slot
                                                    : proc->current_slot;
@@ -1310,9 +1478,74 @@ int sys_rename(const char *old_path, const char *new_path) {
     fs_mount_t *mount = fs_get_mount(old_slot);
     if (!mount || !mount->valid) return -ENOENT;
 
+    fs_file_info_t st;
+    rc = fs_perm_check_entry(mount, old_r.rel_path, 1);
+    if (rc == 0)
+        rc = fs_perm_check_entry(mount, new_r.rel_path,
+                                 fs_stat(mount, new_r.rel_path, &st) == 0);
+    if (rc != 0) return rc;
+
     rc = fs_rename(mount, old_r.rel_path, new_r.rel_path);
     if (rc == 0) fd_rename_path(old_slot, old_r.rel_path, new_r.rel_path);
     return rc;
+}
+
+/* Shared front end of chmod/chown/getperm: resolve, check search, read. */
+static int syscall_perm_lookup(const char *path, fs_mount_t **mount, fs_path_resolved_t *r,
+                               uint32_t *mode, uint32_t *uid, uint32_t *gid) {
+    process_t *proc = process_get_current();
+    if (!proc || !path) return -EINVAL;
+    int rc = syscall_resolve_fs_path(proc, path, r);
+    if (rc != 0) return rc;
+    if (r->route == FS_ROUTE_DEVVFS || r->route == FS_ROUTE_USERLAND ||
+        r->route == FS_ROUTE_PROCFS) return -EINVAL;
+    int slot = (r->route == FS_ROUTE_MOUNT) ? r->mount_slot : proc->current_slot;
+    *mount = slot < 0 ? NULL : fs_get_mount(slot);
+    if (!*mount || !(*mount)->valid) return -ENOENT;
+    rc = fs_perm_check(*mount, r->rel_path, 0);
+    if (rc != 0) return rc;
+    rc = fs_perm_get(*mount, r->rel_path, mode, uid, gid);
+    return rc == 1 ? -ENOSYS : rc;
+}
+
+static int sys_chmod(const char *path, uint32_t new_mode) {
+    fs_mount_t *m;
+    fs_path_resolved_t r;
+    uint32_t mode, uid, gid;
+    int rc = syscall_perm_lookup(path, &m, &r, &mode, &uid, &gid);
+    if (rc != 0) return rc;
+    if (process_get_current()->euid != uid && !capable(CAP_FS_OVERRIDE)) return -EPERM;
+    return fs_perm_set(m, r.rel_path, new_mode & 01777, uid, gid);
+}
+
+static int sys_chown(const char *path, uint32_t new_uid, uint32_t new_gid) {
+    fs_mount_t *m;
+    fs_path_resolved_t r;
+    uint32_t mode, uid, gid;
+    if (!capable(CAP_FS_OVERRIDE)) return -EPERM;
+    int rc = syscall_perm_lookup(path, &m, &r, &mode, &uid, &gid);
+    if (rc != 0) return rc;
+    return fs_perm_set(m, r.rel_path, mode, new_uid, new_gid);
+}
+
+static int sys_getperm(const char *path, void *out) {
+    fs_mount_t *m;
+    fs_path_resolved_t r;
+    uint32_t v[3];
+    int rc = syscall_perm_lookup(path, &m, &r, &v[0], &v[1], &v[2]);
+    if (rc != 0) return rc;
+    return usercopy_to_user(out, v, sizeof(v)) != 0 ? -EFAULT : 0;
+}
+
+/* A directory "exists" if the driver says so, or -- since not every FS driver
+ * implements directory_exists -- if opendir on it succeeds (that is what ls uses). */
+static int chdir_dir_ok(fs_mount_t *mount, int slot, const char *rel) {
+    if (fs_perm_check(mount, rel, 1) != 0) return 0;
+    if (fs_directory_exists(mount, rel)) return 1;
+    int dfd = fd_opendir(slot, rel);
+    if (dfd < 0) return 0;
+    fd_closedir(dfd);
+    return 1;
 }
 
 int sys_chdir(const char *path) {
@@ -1339,11 +1572,30 @@ int sys_chdir(const char *path) {
         p = full_path;
     }
 
+    // Collapse "." / ".." / duplicate slashes so "cd .." works and the stored
+    // cwd never contains dot components (same as sys_opendir).
+    char norm[256];
+    strncpy(norm, p, sizeof(norm) - 1);
+    norm[sizeof(norm) - 1] = 0;
+    path_normalize_inplace(norm);
+    p = norm;
+
     fs_path_resolved_t r;
     if (fs_resolve_path(proc, p, &r) != 0) return -1;
 
     com_printf(COM1_PORT, "[chdir] p='%s' route=%d rel='%s' slot=%d\n",
                p, r.route, r.rel_path, r.mount_slot);
+
+    // Plain "/..." paths on the boot drive resolve to FS_ROUTE_CURRENT. This
+    // route used to fall through to "return -1", so every absolute cd failed.
+    if (r.route == FS_ROUTE_CURRENT) {
+        fs_mount_t *mount = fs_get_mount(r.mount_slot);
+        if (!mount || !mount->valid) return -1;
+        if (!chdir_dir_ok(mount, r.mount_slot, r.rel_path)) return -1;
+        strncpy(proc->cwd, p, sizeof(proc->cwd) - 1);
+        proc->cwd[sizeof(proc->cwd) - 1] = 0;
+        return 0;
+    }
 
     if (r.route == FS_ROUTE_DEVVFS) {
         if (r.devvfs_kind == 0 || r.devvfs_kind == 1) {
@@ -1363,10 +1615,18 @@ int sys_chdir(const char *path) {
         return 0;
     }
 
+    if (r.route == FS_ROUTE_PROCFS) {
+        // only $/proc itself is a directory
+        if (!procfs_is_root(r.rel_path)) return -1;
+        strncpy(proc->cwd, p, sizeof(proc->cwd) - 1);
+        proc->cwd[sizeof(proc->cwd) - 1] = 0;
+        return 0;
+    }
+
     if (r.route == FS_ROUTE_MOUNT) {
         fs_mount_t *mount = fs_get_mount(r.mount_slot);
         if (!mount || !mount->valid) return -1;
-        if (!fs_directory_exists(mount, r.rel_path)) return -1;
+        if (!chdir_dir_ok(mount, r.mount_slot, r.rel_path)) return -1;
         strncpy(proc->cwd, p, sizeof(proc->cwd) - 1);
         proc->cwd[sizeof(proc->cwd) - 1] = 0;
         // current_slot is NOT updated here. It stays pinned to the boot
@@ -1456,9 +1716,16 @@ int sys_opendir(const char *path) {
         return fd_devvfs_opendir_user(r.rel_path);
     }
 
+    if (r.route == FS_ROUTE_PROCFS) {
+        if (!procfs_is_root(r.rel_path)) return -1;   // pid<N> is a file
+        return fd_devvfs_opendir(4);
+    }
+
     int slot = (r.route == FS_ROUTE_MOUNT) ? r.mount_slot : proc->current_slot;
     if (slot < 0) return -1;
 
+    int rc = fs_perm_check(fs_get_mount(slot), r.rel_path, 4);
+    if (rc != 0) return rc;
     return fd_opendir(slot, r.rel_path);
 }
 
@@ -1483,6 +1750,8 @@ int sys_readdir(int fd, char *name_buf, size_t buf_size, int *is_dir, uint32_t *
 
 
 static int sys_vfs_mkfs(const vfs_mkfs_req_t *user_req) {
+    // this is the shitiest code on earth.
+    if (!capable(CAP_RAWDISK)) return -EPERM;
     if (!user_req) return -1;
 
     vfs_mkfs_req_t req;
@@ -1556,6 +1825,7 @@ static void write_le32(uint8_t *p, uint32_t v) {
 }
 
 static int sys_vfs_mbrinit(const vfs_mbrinit_req_t *user_req) {
+    if (!capable(CAP_RAWDISK)) return -EPERM;
     if (!user_req) return -1;
 
     vfs_mbrinit_req_t req;
@@ -1646,11 +1916,13 @@ int sys_raise(int sig) {
 }
 
 /* Install a duplicate of the caller's src_fd into process pid's table at
- * slot fd. Root only; the target slot must be free. The third argument is a
+ * slot fd. Needs CAP_FD_INJECT and at least the target's capabilities; the target slot must be free. The third argument is a
  * descriptor number in the caller, not a pointer. */
 int sys_fd_inject(uint32_t pid, int fd, void *src_fd) {
     process_t *p = process_get_current();
-    if (!p || p->uid != 0) return -EPERM;
+    if (!p || !capable(CAP_FD_INJECT)) return -EPERM;
+    process_t *target = process_get_by_pid(pid);
+    if (target && (target->caps & ~p->caps)) return -EPERM;
     return fd_inject_dup(pid, fd, (int)(intptr_t)src_fd);
 }
 
@@ -1659,7 +1931,7 @@ int sys_userfs_register(const userfs_user_node_t *user_node) {
 
     process_t *p = process_get_current();
     if (!p) return -1;
-    if (p->uid != 0) return -2; /* root only */
+    if (!capable(CAP_SERVICE)) return -2;
 
     userfs_user_node_t req;
     if (usercopy_from_user(&req, user_node, sizeof(req)) != 0) return -1;
@@ -1762,6 +2034,7 @@ static int sys_pidinfo(uint32_t pid, md64api_pid_info_u *out, size_t out_size) {
 
 /* Mount a filesystem on a drive/partition */
 static int sys_mount(int vdrive_id, uint32_t partition_lba, int fs_type) {
+    if (!capable(CAP_MOUNT)) return -EPERM;
     /* Basic validation */
     if (vdrive_id < 0 || vdrive_id >= 16) return -1;
     if (fs_type < 0 || fs_type > 10) return -1;
@@ -1773,6 +2046,7 @@ static int sys_mount(int vdrive_id, uint32_t partition_lba, int fs_type) {
 
 /* Unmount a filesystem slot */
 static int sys_unmount(int slot) {
+    if (!capable(CAP_MOUNT)) return -EPERM;
     if (slot < 0) return -1;
     return fs_unmount_slot(slot);
 }

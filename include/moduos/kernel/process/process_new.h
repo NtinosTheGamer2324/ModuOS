@@ -238,6 +238,18 @@ typedef struct process {
     volatile int     thread_detached;
     uint64_t         fs_base;        // user TLS base (IA32_FS_BASE)
 
+    // Kernel threads that execute FP/SSE code (e.g. the gpu3d worker).
+    // fpu_user makes fpu_lazy.c treat the thread like a user process so its
+    // registers are saved and restored instead of clobbering another task's
+    // live FPU state. cpu_pinned keeps the scheduler from stealing the thread
+    // to another CPU: lazy FPU ownership is per-CPU, and a migrated thread
+    // would restore a stale fpu_state. Appended last: asm and the layout
+    // asserts in process_init_new.c depend on earlier offsets.
+    volatile int     fpu_user;
+    volatile int     cpu_pinned;
+
+    uint64_t         caps;           // capability bits, see security/cap.h
+
 } process_t;
 
 /* The process that owns the shared mm / fd table / environment. */
@@ -299,6 +311,7 @@ int  do_waitpid(int32_t pid, int *status, int options);
 // ---------------------------------------------------------------------------
 
 void     scheduler_init(void);
+int      scheduler_is_enabled(void);
 void     scheduler_add(process_t *p);
 void     scheduler_remove(process_t *p);
 void     schedule(void);

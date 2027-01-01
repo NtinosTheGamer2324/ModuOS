@@ -191,6 +191,11 @@ int exec_run(const char *args, int wait_for_exit) {
     com_write_string(COM1_PORT, "[EXEC] Calling hvfs_read...\n");
     void *buffer = NULL;
     size_t bytes_read = 0;
+    if (fs_perm_check(fs_get_mount(boot_drive_slot), exec_path, 1) != 0) {
+        com_write_string(COM1_PORT, "[EXEC] permission denied\n");
+        free_argv(argv, argc);
+        return -1;
+    }
     int hvrc = hvfs_read(boot_drive_slot, exec_path, &buffer, &bytes_read);
     if (hvrc != 0 || !buffer) {
         com_write_string(COM1_PORT, "[EXEC] hvfs_read FAILED\n");

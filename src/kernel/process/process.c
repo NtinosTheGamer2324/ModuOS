@@ -26,6 +26,7 @@
 // sched_node_in_tree() in scheduler.c correctly returns false for a
 // brand-new process before its first enqueue.
 
+#include "moduos/kernel/security/cap.h"
 #include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/memory/paging.h"
 
@@ -352,6 +353,7 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
     if (!cur || uid_is_kernel(cur->uid)) {
         proc->uid  = proc->euid = proc->suid = 0;
         proc->gid  = proc->egid = proc->sgid = 0;
+        proc->caps = cur ? cur->caps : CAP_ALL; /* boot-time only */
     } else {
         proc->uid  = cur->uid;
         proc->euid = cur->euid;
@@ -359,6 +361,7 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
         proc->gid  = cur->gid;
         proc->egid = cur->egid;
         proc->sgid = cur->sgid;
+        proc->caps = cur->caps;
     }
 
     if (argc > 0 && argv) {
@@ -393,8 +396,15 @@ process_t *process_create_with_args(const char *name, void (*entry_point)(void),
     }
     memset(proc->kernel_stack, 0, KERNEL_STACK_SIZE);
 
-    uint64_t kernel_cr3;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(kernel_cr3));
+    /* Kernel threads run on the master mapping, never on the creator's CR3:
+     * a thread spawned from a syscall would otherwise keep pointing at its
+     * parent's PML4, which is freed when that process exits. The live CR3 is
+     * only a fallback for the window before paging_init sets the master. */
+    uint64_t kernel_cr3 = paging_get_master_cr3() & ~0xFFFULL;
+    if (!kernel_cr3) {
+        __asm__ volatile("mov %%cr3, %0" : "=r"(kernel_cr3));
+        kernel_cr3 &= ~0xFFFULL;
+    }
     proc->page_table = kernel_cr3;
     proc->cr3        = kernel_cr3;
 

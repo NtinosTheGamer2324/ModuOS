@@ -176,8 +176,45 @@ int   munmap(void *addr, size_t length);
  * O_CREAT did not). See the comment history in the old libc.h. */
 #define SHM_O_CREAT 0x0040
 #define SHM_O_EXCL  0x1000
+/* Authenticated segment: private per client, peer identity from the kernel.
+ * See include/moduos/kernel/ipc/shm.h. */
+#define SHM_O_AUTH  0x2000
 int shm_open(const char *name, int oflags, uint32_t mode, uint64_t size);
 int shm_unlink(const char *name);
+
+/* Server side of an SHM_O_AUTH service (needs CAP_SERVICE). */
+typedef struct {
+    uint64_t conn_id;
+    uint32_t pid, uid, euid, gid;
+    uint64_t caps;
+} shm_peer_t;
+int shm_accept(const char *name, shm_peer_t *out); /* handle or -errno */
+int shm_peer(uint64_t conn_id, shm_peer_t *out);   /* 0 or -errno */
+
+/* ---------------- Capabilities ----------------
+ * Mirror of include/moduos/kernel/security/cap.h. uid 0 grants nothing. */
+#define CAP_SETUID     (1ULL << 0)
+#define CAP_KILL       (1ULL << 1)
+#define CAP_RAWDISK    (1ULL << 2)
+#define CAP_MOUNT      (1ULL << 3)
+#define CAP_POWER      (1ULL << 4)
+#define CAP_SERVICE    (1ULL << 5)
+#define CAP_IPC_OWNER  (1ULL << 6)
+#define CAP_NET_RAW    (1ULL << 7)
+#define CAP_USERADMIN  (1ULL << 8)
+#define CAP_FD_INJECT  (1ULL << 9)
+#define CAP_FS_OVERRIDE (1ULL << 10) /* bypass file permissions, chown */
+#define CAP_ALL        ((1ULL << 11) - 1)
+
+uint64_t capget(void);                 /* own capability bits */
+int capdrop(uint64_t keep_mask);       /* remove every bit not in keep_mask */
+/* Set uid, gid and capabilities at once; caps must be a subset of the
+ * caller's. Needs CAP_SETUID. Returns 0, or -1 with errno set. */
+int setcred(uint32_t uid, uint32_t gid, uint64_t caps);
+/* File permissions (MDFS). Return 0, or -1 with errno set. */
+int chmod(const char *path, uint32_t mode);
+int chown(const char *path, uint32_t uid, uint32_t gid);
+int getperm(const char *path, uint32_t out[3]);   /* mode, uid, gid */
 
 /* mmap a device fd (e.g. $/dev/mvc/mvi0). hint=NULL lets the kernel choose.
  * prot: 1=R 2=W 3=RW. Returns MAP_FAILED on error. */

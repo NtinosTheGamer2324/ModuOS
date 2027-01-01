@@ -103,6 +103,8 @@ static int clone_user_address_space(process_t *parent, process_t *child) {
             if (!parent_phys) continue;
             uint64_t pte = paging_get_pte(v);
             if (!(pte & PFLAG_USER)) continue;
+            /* Authenticated SHM is tied to the process that connected. */
+            if (pte & PFLAG_NOINHERIT) continue;
 
             uint64_t child_phys;
 
@@ -136,7 +138,10 @@ static int clone_user_address_space(process_t *parent, process_t *child) {
             /* Map child_phys into the child's address space with the same
              * flags (this preserves PFLAG_SHARED on shared pages too, so a
              * grandchild fork()ing from this child shares correctly as well). */
-            uint64_t flags = (pte & 0xFFFULL) | PFLAG_PRESENT | PFLAG_USER | PFLAG_WRITABLE;
+            /* Private copies are writable; shared pages keep the parent's
+             * protection, or a read-only mapping would become writable. */
+            uint64_t flags = (pte & 0xFFFULL) | PFLAG_PRESENT | PFLAG_USER;
+            if (!(pte & PFLAG_SHARED)) flags |= PFLAG_WRITABLE;
             if (paging_map_range_to_pml4(child_pml4, v, child_phys, 4096, flags) != 0) {
                 phys_free_frame(child_phys);
                 return -ENOMEM;
@@ -194,6 +199,7 @@ int sys_fork_impl(void) {
     child->egid       = parent->egid;
     child->suid       = parent->suid;
     child->sgid       = parent->sgid;
+    child->caps       = parent->caps;
     child->is_user    = 1;
     memcpy(child->signal_actions, parent->signal_actions,
            sizeof(child->signal_actions));

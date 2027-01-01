@@ -1,5 +1,6 @@
 /* process_init_new.c - Process management bring-up: idle (PID 0) and init */
 
+#include "moduos/kernel/security/cap.h"
 #include "moduos/kernel/tty/tty.h"
 #include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/memory/kheap.h"
@@ -66,6 +67,8 @@ void process_management_init(void) {
         process_table[alloc_pid] = NULL;
 
     idle->pid = 0;
+    /* Everything, init included, inherits from here. */
+    idle->caps = CAP_ALL;
     process_table[0] = idle;
     next_pid = 1;
 
