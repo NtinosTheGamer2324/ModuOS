@@ -111,6 +111,15 @@ static void evict_one(int idx) {
     memset(e, 0, sizeof(*e));
 }
 
+void hvfs_cache_drop_mount(int mount_slot) {
+    for (int i = 0; i < HVFS_CACHE_MAX_ENTRIES; i++) {
+        hvfs_cache_entry_t *e = &g_cache[i];
+        if (!e->in_use || e->mount_slot != mount_slot) continue;
+        if (e->refcnt == 0) evict_one(i);
+        else e->mount_slot = -1; /* still referenced: never matches again */
+    }
+}
+
 int hvfs_cache_store(int mount_slot, const char *path, void *buf, size_t size) {
     if (!path || !*path || !buf) return 0;
 

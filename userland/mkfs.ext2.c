@@ -5,7 +5,7 @@
  *   mkfs.ext2 <vdrive_id> <p1|p2|p3|p4> [--label LABEL] [-f]
  *
  * Creates a single-block-group EXT2 filesystem with 4 KiB blocks,
- * 128-byte inodes, 256 inodes, and the root/lost+found directories.
+ * 128-byte inodes, 1024 inodes, and the root/lost+found directories.
  * Without -f, asks for confirmation. Formatting is destructive.
  */
 
@@ -21,7 +21,7 @@
 #define EXT2_BLOCK_SIZE      4096u
 #define SECTORS_PER_BLOCK    (EXT2_BLOCK_SIZE / SECTOR_SIZE)
 #define EXT2_MAGIC           0xEF53u
-#define EXT2_INODES_PER_GROUP 256u
+#define EXT2_INODES_PER_GROUP 1024u
 #define EXT2_INODE_SIZE      128u
 #define EXT2_LABEL_MAX       16u
 #define DEVICE_PATH_MAX      64
@@ -247,7 +247,7 @@ static void make_superblock(uint8_t *sb, uint32_t total_blocks,
     put_le16(sb + 88, EXT2_INODE_SIZE);               /* s_inode_size */
     put_le16(sb + 90, 0);                             /* s_block_group_nr */
     put_le32(sb + 92, 0);                             /* s_feature_compat */
-    put_le32(sb + 96, 0);                             /* s_feature_incompat */
+    put_le32(sb + 96, 2);                             /* s_feature_incompat: FILETYPE */
     put_le32(sb + 100, 0);                            /* s_feature_ro_compat */
 
     for (i = 0; i < 16; ++i)

@@ -27,6 +27,8 @@ int hvfs_cache_lookup(int mount_slot, const char *path, void **outbuf, size_t *o
 int hvfs_cache_store(int mount_slot, const char *path, void *buf, size_t size);
 
 /* Release a cached buffer (decrement refcount). Non-cached buffers can be freed normally. */
+/* Forget every file cached for a mount slot. */
+void hvfs_cache_drop_mount(int mount_slot);
 int hvfs_cache_release(int mount_slot, const char *path, void *buf);
 
 #endif

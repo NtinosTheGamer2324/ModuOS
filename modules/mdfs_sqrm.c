@@ -775,12 +775,110 @@ static int mdfs_lookup_path(const mdfs_mount_t *m, const char *path,
 }
 
 // ---------------------------------------------------------------------------
-// Write path. Mirrors src/fs/MDFS: whole-file overwrite over the direct block
-// map, entry-set directory mutation, and the same v1 on-disk layout for mkfs.
+// Block map: 12 direct 4KiB blocks plus a single-indirect table of 64-bit
+// block numbers (512 entries, ~2 MiB capacity in the v2 inode layout).
+#define MDFS_PTRS_PER_BLOCK (MDFS_BLOCK_SIZE / 8u)
+#define MDFS_MAX_FILE_BLOCKS ((uint64_t)MDFS_MAX_DIRECT + MDFS_PTRS_PER_BLOCK)
+#define MDFS_MAX_FILE_BYTES (MDFS_MAX_FILE_BLOCKS * MDFS_BLOCK_SIZE)
+
+static int mdfs_inode_get_block(const mdfs_mount_t *m, const mdfs_inode_t *ino,
+                                uint64_t bi, uint64_t *out_bno) {
+    if (!m || !ino || !out_bno) return -1;
+    *out_bno = 0;
+    if (bi < MDFS_MAX_DIRECT) {
+        *out_bno = ino->direct[bi];
+        return 0;
+    }
+    uint64_t idx = bi - MDFS_MAX_DIRECT;
+    if (idx >= MDFS_PTRS_PER_BLOCK) return -1;
+    if (!ino->indirect1) return 0;
+
+    uint8_t *blk = (uint8_t *)g_api->kmalloc(MDFS_BLOCK_SIZE);
+    if (!blk) return -1;
+    if (mdfs_block_read(m->vdrive_id, m->start_lba, ino->indirect1, blk) != 0) {
+        g_api->kfree(blk);
+        return -1;
+    }
+    *out_bno = ((const uint64_t *)blk)[idx];
+    g_api->kfree(blk);
+    return 0;
+}
+
+static int mdfs_inode_set_block(const mdfs_mount_t *m, mdfs_inode_t *ino,
+                                uint64_t bi, uint64_t bno) {
+    if (!m || !ino) return -1;
+    if (bi < MDFS_MAX_DIRECT) {
+        ino->direct[bi] = bno;
+        return 0;
+    }
+    uint64_t idx = bi - MDFS_MAX_DIRECT;
+    if (idx >= MDFS_PTRS_PER_BLOCK) return -1;
+
+    uint8_t *blk = (uint8_t *)g_api->kmalloc(MDFS_BLOCK_SIZE);
+    if (!blk) return -1;
+    if (!ino->indirect1) {
+        uint64_t ind = 0;
+        if (mdfs_alloc_block(m, &ind) != 0) {
+            g_api->kfree(blk);
+            return -1;
+        }
+        m_memset(blk, 0, MDFS_BLOCK_SIZE);
+        if (mdfs_block_write(m->vdrive_id, m->start_lba, ind, blk) != 0) {
+            (void)mdfs_free_block(m, ind);
+            g_api->kfree(blk);
+            return -1;
+        }
+        ino->indirect1 = ind;
+    }
+
+    if (mdfs_block_read(m->vdrive_id, m->start_lba, ino->indirect1, blk) != 0) {
+        g_api->kfree(blk);
+        return -1;
+    }
+    ((uint64_t *)blk)[idx] = bno;
+    int rc = mdfs_block_write(m->vdrive_id, m->start_lba, ino->indirect1, blk);
+    g_api->kfree(blk);
+    return rc == 0 ? 0 : -1;
+}
+
+static void mdfs_free_inode_blocks(const mdfs_mount_t *m, mdfs_inode_t *ino) {
+    if (!m || !ino) return;
+    for (uint32_t i = 0; i < MDFS_MAX_DIRECT; i++) {
+        if (ino->direct[i]) {
+            (void)mdfs_free_block(m, ino->direct[i]);
+            ino->direct[i] = 0;
+        }
+    }
+    if (ino->indirect1) {
+        uint64_t ind = ino->indirect1;
+        uint8_t *blk = (uint8_t *)g_api->kmalloc(MDFS_BLOCK_SIZE);
+        if (blk) {
+            if (mdfs_block_read(m->vdrive_id, m->start_lba, ind, blk) == 0) {
+                uint64_t *tbl = (uint64_t *)blk;
+                for (uint32_t i = 0; i < MDFS_PTRS_PER_BLOCK; i++) {
+                    if (tbl[i]) (void)mdfs_free_block(m, tbl[i]);
+                }
+            }
+            g_api->kfree(blk);
+        }
+        (void)mdfs_free_block(m, ind);
+        ino->indirect1 = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Write path. Mirrors src/fs/MDFS: entry-set directory mutation and the same
+// v1 on-disk layout for mkfs. Supports truncate-on-overwrite and offset writes
+// so the FD layer can stream files in chunks.
 static int mdfs_write_file_impl(const mdfs_mount_t *m, const char *path,
-                                const void *buffer, size_t size) {
+                                const void *buffer, size_t size, size_t offset,
+                                int truncate) {
     if (!m || !path || (!buffer && size != 0)) return -1;
     if (path[0] == 0 || (path[0] == '/' && path[1] == 0)) return -2;
+    if (size > 0 &&
+        ((uint64_t)offset > MDFS_MAX_FILE_BYTES ||
+         (uint64_t)size > MDFS_MAX_FILE_BYTES - (uint64_t)offset))
+        return -18;
 
     char parent[256];
     char base[MDFS_MAX_NAME + 1];
@@ -814,54 +912,65 @@ static int mdfs_write_file_impl(const mdfs_mount_t *m, const char *path,
     mdfs_inode_t ino;
     if (mdfs_read_inode(m, ino_num, &ino) != 0) return -10;
 
-    uint8_t *blk = (uint8_t *)g_api->kmalloc(MDFS_BLOCK_SIZE);
-    if (!blk) return -11;
-
-    size_t done = 0;
-    while (done < size) {
-        uint64_t bi = done / MDFS_BLOCK_SIZE;
-        uint64_t boff = done % MDFS_BLOCK_SIZE;
-        if (bi >= MDFS_MAX_DIRECT) {
-            g_api->kfree(blk);
-            return -12;
-        }
-
-        if (ino.direct[bi] == 0) {
-            uint64_t nb = 0;
-            if (mdfs_alloc_block(m, &nb) != 0) {
-                g_api->kfree(blk);
-                return -13;
-            }
-            ino.direct[bi] = nb;
-            m_memset(blk, 0, MDFS_BLOCK_SIZE);
-            if (mdfs_block_write(m->vdrive_id, m->start_lba, nb, blk) != 0) {
-                g_api->kfree(blk);
-                return -14;
-            }
-        }
-
-        uint64_t bno = ino.direct[bi];
-        if (mdfs_block_read(m->vdrive_id, m->start_lba, bno, blk) != 0) {
-            g_api->kfree(blk);
-            return -15;
-        }
-        size_t chunk = MDFS_BLOCK_SIZE - (size_t)boff;
-        if (chunk > (size - done)) chunk = size - done;
-        m_memcpy(blk + boff, (const uint8_t *)buffer + done, chunk);
-        if (mdfs_block_write(m->vdrive_id, m->start_lba, bno, blk) != 0) {
-            g_api->kfree(blk);
-            return -16;
-        }
-        done += chunk;
+    if (truncate) {
+        mdfs_free_inode_blocks(m, &ino);
+        ino.size_bytes = 0;
     }
 
-    ino.size_bytes = size;
-    if (mdfs_write_inode(m, ino_num, &ino) != 0) {
+    uint64_t end_off = (uint64_t)offset + (uint64_t)size;
+    uint64_t new_size = ino.size_bytes;
+    if (size > 0 && end_off > new_size) new_size = end_off;
+
+    uint8_t *blk = NULL;
+    if (size > 0) {
+        blk = (uint8_t *)g_api->kmalloc(MDFS_BLOCK_SIZE);
+        if (!blk) return -11;
+
+        size_t done = 0;
+        while (done < size) {
+            uint64_t fpos = (uint64_t)offset + (uint64_t)done;
+            uint64_t bi = fpos / MDFS_BLOCK_SIZE;
+            size_t boff = (size_t)(fpos % MDFS_BLOCK_SIZE);
+            size_t chunk = MDFS_BLOCK_SIZE - boff;
+            if (chunk > size - done) chunk = size - done;
+
+            uint64_t bno = 0;
+            if (mdfs_inode_get_block(m, &ino, bi, &bno) != 0) {
+                g_api->kfree(blk);
+                return -15;
+            }
+            int existed = (bno != 0);
+            if (!existed) {
+                if (mdfs_alloc_block(m, &bno) != 0) {
+                    g_api->kfree(blk);
+                    return -13;
+                }
+                if (mdfs_inode_set_block(m, &ino, bi, bno) != 0) {
+                    (void)mdfs_free_block(m, bno);
+                    g_api->kfree(blk);
+                    return -14;
+                }
+                m_memset(blk, 0, MDFS_BLOCK_SIZE);
+            } else {
+                if (mdfs_block_read(m->vdrive_id, m->start_lba, bno, blk) != 0) {
+                    g_api->kfree(blk);
+                    return -15;
+                }
+            }
+            m_memcpy(blk + boff, (const uint8_t *)buffer + done, chunk);
+            if (mdfs_block_write(m->vdrive_id, m->start_lba, bno, blk) != 0) {
+                g_api->kfree(blk);
+                return -16;
+            }
+            done += chunk;
+        }
+
         g_api->kfree(blk);
-        return -17;
     }
 
-    g_api->kfree(blk);
+    ino.size_bytes = new_size;
+    if (mdfs_write_inode(m, ino_num, &ino) != 0) return -17;
+
     return 0;
 }
 
@@ -875,7 +984,7 @@ static int mdfs_create_file_impl(const mdfs_mount_t *m, const char *path,
         if (typ != 1) return -2;
         if (!truncate) return 0;
     }
-    return mdfs_write_file_impl(m, path, NULL, 0);
+    return mdfs_write_file_impl(m, path, NULL, 0, 0, truncate ? 1 : 0);
 }
 
 static int mdfs_mkdir_impl(const mdfs_mount_t *m, const char *path) {
@@ -953,9 +1062,7 @@ static int mdfs_rmdir_impl(const mdfs_mount_t *m, const char *path) {
 
     if (mdfs_dir_remove(m, pino, base) != 0) return -11;
 
-    for (uint32_t i = 0; i < MDFS_MAX_DIRECT; i++) {
-        if (din.direct[i]) (void)mdfs_free_block(m, din.direct[i]);
-    }
+    mdfs_free_inode_blocks(m, &din);
 
     mdfs_inode_t z;
     m_memset(&z, 0, sizeof(z));
@@ -988,9 +1095,7 @@ static int mdfs_unlink_impl(const mdfs_mount_t *m, const char *path) {
 
     if (mdfs_dir_remove(m, pino, base) != 0) return -9;
 
-    for (uint32_t i = 0; i < MDFS_MAX_DIRECT; i++) {
-        if (fin.direct[i]) (void)mdfs_free_block(m, fin.direct[i]);
-    }
+    mdfs_free_inode_blocks(m, &fin);
 
     mdfs_inode_t z;
     m_memset(&z, 0, sizeof(z));
@@ -1015,9 +1120,7 @@ static int mdfs_release_inode(const mdfs_mount_t *m, uint32_t ino) {
     mdfs_inode_t in;
     if (mdfs_read_inode(m, ino, &in) != 0) return -1;
 
-    for (uint32_t i = 0; i < MDFS_MAX_DIRECT; i++) {
-        if (in.direct[i]) (void)mdfs_free_block(m, in.direct[i]);
-    }
+    mdfs_free_inode_blocks(m, &in);
 
     mdfs_inode_t z;
     m_memset(&z, 0, sizeof(z));
@@ -1367,17 +1470,23 @@ static int mdfs_read_file(fs_mount_t *mount, const char *path, void *buffer,
     size_t done = 0;
     while (done < to_read) {
         uint64_t bi = done / MDFS_BLOCK_SIZE;
-        uint64_t boff = done % MDFS_BLOCK_SIZE;
-        if (bi >= MDFS_MAX_DIRECT) break;
-        uint64_t bno = ino.direct[bi];
-        if (!bno) break;
-        if (mdfs_block_read(m->vdrive_id, m->start_lba, bno, blk) != 0) {
+        size_t boff = (size_t)(done % MDFS_BLOCK_SIZE);
+        uint64_t bno = 0;
+        if (mdfs_inode_get_block(m, &ino, bi, &bno) != 0) {
             g_api->kfree(blk);
             return -6;
         }
-        size_t chunk = MDFS_BLOCK_SIZE - (size_t)boff;
+        size_t chunk = MDFS_BLOCK_SIZE - boff;
         if (chunk > (to_read - done)) chunk = to_read - done;
-        m_memcpy((uint8_t *)buffer + done, blk + boff, chunk);
+        if (bno) {
+            if (mdfs_block_read(m->vdrive_id, m->start_lba, bno, blk) != 0) {
+                g_api->kfree(blk);
+                return -6;
+            }
+            m_memcpy((uint8_t *)buffer + done, blk + boff, chunk);
+        } else {
+            m_memset((uint8_t *)buffer + done, 0, chunk);
+        }
         done += chunk;
     }
 
@@ -1389,7 +1498,15 @@ static int mdfs_read_file(fs_mount_t *mount, const char *path, void *buffer,
 static int mdfs_write_file(fs_mount_t *mount, const char *path,
                            const void *buffer, size_t size) {
     if (!mount || !mount->valid || !mdfs_valid_handle(mount->handle)) return -1;
-    return mdfs_write_file_impl(&g_mdfs[mount->handle], path, buffer, size);
+    return mdfs_write_file_impl(&g_mdfs[mount->handle], path, buffer, size,
+                                0, 1);
+}
+
+static int mdfs_write_file_at(fs_mount_t *mount, const char *path,
+                              const void *buffer, size_t size, size_t offset) {
+    if (!mount || !mount->valid || !mdfs_valid_handle(mount->handle)) return -1;
+    return mdfs_write_file_impl(&g_mdfs[mount->handle], path, buffer, size,
+                                offset, 0);
 }
 
 static int mdfs_create_file(fs_mount_t *mount, const char *path, int truncate) {
@@ -1528,6 +1645,41 @@ static void mdfs_closedir(fs_dir_t *dir) {
     g_api->kfree(dir);
 }
 
+/* inode.flags bit: permission bits were set explicitly. Older inodes (and the
+ * root made by mkfs) don't have it and read as 0755. */
+#define MDFS_INODE_HAS_PERMS 1u
+
+static int mdfs_get_perm(fs_mount_t *mount, const char *path, uint32_t *mode,
+                         uint32_t *uid, uint32_t *gid) {
+    if (!mount || !mount->valid || !mdfs_valid_handle(mount->handle)) return -1;
+    mdfs_mount_t *m = &g_mdfs[mount->handle];
+    uint32_t n = 0;
+    uint8_t typ = 0;
+    mdfs_inode_t in;
+    if (mdfs_lookup_path(m, path, &n, &typ) != 0) return -2;
+    if (mdfs_read_inode(m, n, &in) != 0) return -1;
+    *mode = (in.flags & MDFS_INODE_HAS_PERMS) ? (in.mode & 07777u) : 0755u;
+    *uid = in.uid;
+    *gid = in.gid;
+    return 0;
+}
+
+static int mdfs_set_perm(fs_mount_t *mount, const char *path, uint32_t mode,
+                         uint32_t uid, uint32_t gid) {
+    if (!mount || !mount->valid || !mdfs_valid_handle(mount->handle)) return -1;
+    mdfs_mount_t *m = &g_mdfs[mount->handle];
+    uint32_t n = 0;
+    uint8_t typ = 0;
+    mdfs_inode_t in;
+    if (mdfs_lookup_path(m, path, &n, &typ) != 0) return -2;
+    if (mdfs_read_inode(m, n, &in) != 0) return -1;
+    in.mode = (uint16_t)((in.mode & 0xF000u) | (mode & 07777u));
+    in.flags |= MDFS_INODE_HAS_PERMS;
+    in.uid = uid;
+    in.gid = gid;
+    return mdfs_write_inode(m, n, &in) != 0 ? -1 : 0;
+}
+
 static const fs_ext_driver_ops_t g_mdfs_ops = {
     .probe = mdfs_probe,
     .mount = mdfs_mount,
@@ -1536,6 +1688,7 @@ static const fs_ext_driver_ops_t g_mdfs_ops = {
     .read_file = mdfs_read_file,
     .write_file = mdfs_write_file,
     .create_file = mdfs_create_file,
+    .write_file_at = mdfs_write_file_at,
     .stat = mdfs_stat,
     .file_exists = mdfs_file_exists,
     .directory_exists = mdfs_dir_exists,
@@ -1547,6 +1700,8 @@ static const fs_ext_driver_ops_t g_mdfs_ops = {
     .opendir = mdfs_opendir,
     .readdir = mdfs_readdir,
     .closedir = mdfs_closedir,
+    .get_perm = mdfs_get_perm,
+    .set_perm = mdfs_set_perm,
 };
 
 int sqrm_module_init(const sqrm_kernel_api_t *api) {

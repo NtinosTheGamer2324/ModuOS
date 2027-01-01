@@ -67,7 +67,6 @@ typedef struct {
     int is_tree;
     const devfs_device_ops_t *ops;
     void *opened_ctx;
-    int   gfx_client;      /* opened a graphics device: owns its VT's display */
     union {
         devfs_node_t  *node;   /* tree device  */
         devfs_device_t *legacy; /* legacy flat  */
@@ -82,24 +81,34 @@ static int            g_inited = 0;
 
 /* ── Input device state ──────────────────────────────────────────────── */
 
-typedef struct {
-    char buf[512];
-    volatile uint32_t r;
-    volatile uint32_t w;
-    volatile uint32_t count;
+/*
+ * Each open of an input node gets its own queue, so readers cannot take each
+ * other's input and O_NONBLOCK stays private to the handle. g_input_lock
+ * guards the reader lists and every queue: producers run in IRQ context and
+ * readers may be on another CPU.
+ */
+typedef struct input_reader {
+    struct input_reader *next;
+    struct input_reader **list; /* list this reader is linked on */
     int flags;
-} devfs_kbd_stream_t;
-
-typedef struct {
-    Event buf[128];
-    volatile uint32_t r;
-    volatile uint32_t w;
+    uint32_t item_size;
+    uint32_t capacity;
+    uint32_t head;              /* oldest queued item */
     volatile uint32_t count;
-    int flags;
-} devfs_event_stream_t;
+    uint8_t data[];
+} input_reader_t;
 
-static devfs_kbd_stream_t   g_kbd0;
-static devfs_event_stream_t g_evt0;
+#define KBD_QUEUE_CHARS   512u
+#define EVENT_QUEUE_ITEMS 128u
+
+static input_reader_t *g_kbd_readers;
+static input_reader_t *g_event_readers;
+static spinlock_t g_input_lock = {
+    .v = 0,
+#ifdef SPINLOCK_DEBUG
+    .owner_cpu = (uint64_t)-1,
+#endif
+};
 
 /* ── Node helpers ────────────────────────────────────────────────────── */
 
@@ -353,15 +362,16 @@ static devfs_node_t *devfs_find_path_node(const char *path) {
     return cur;
 }
 
-/* ── Helper: apply open flags to well-known stream devices ──────────── */
-
-static void devfs_apply_open_flags(const devfs_device_ops_t *ops,
-                                   void *dev_ctx, int flags) {
-    if (!ops || !ops->name || !dev_ctx) return;
-    if (strcmp(ops->name, "kbd0")   == 0)
-        ((devfs_kbd_stream_t   *)dev_ctx)->flags = flags;
-    else if (strcmp(ops->name, "event0") == 0)
-        ((devfs_event_stream_t *)dev_ctx)->flags = flags;
+int devfs_unregister_path(const char *path) {
+    devfs_node_t *n = devfs_find_path_node(path);
+    if (!n || n->type != DEVFS_NODE_DEV || !n->parent) return -1;
+    for (devfs_node_t **link = &n->parent->children; *link; link = &(*link)->next) {
+        if (*link == n) {
+            *link = n->next;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 /* ── Public: open ────────────────────────────────────────────────────── */
@@ -370,8 +380,6 @@ void *devfs_open(const char *name, int flags) {
     devfs_init_once();
     devfs_device_t *d = devfs_find(name);
     if (!d) return NULL;
-
-    devfs_apply_open_flags(d->ops, d->ctx, flags);
 
     devfs_handle_t *h = (devfs_handle_t *)kmalloc(sizeof(devfs_handle_t));
     if (!h) return NULL;
@@ -390,8 +398,6 @@ void *devfs_open_path(const char *path, int flags) {
     devfs_node_t *n = devfs_find_path_node(path);
     if (!n || n->type != DEVFS_NODE_DEV || !n->ops) return NULL;
 
-    devfs_apply_open_flags(n->ops, n->ctx, flags);
-
     devfs_handle_t *h = (devfs_handle_t *)kmalloc(sizeof(devfs_handle_t));
     if (!h) return NULL;
     h->flags      = flags;
@@ -401,14 +407,6 @@ void *devfs_open_path(const char *path, int flags) {
                   ? h->ops->open(n->ctx, flags)
                   : n->ctx;
     h->u.node     = n;
-    h->gfx_client = 0;
-    /* A process that opens the GPU/MVC device is about to draw on the
-     * framebuffer itself: put its VT into KD_GRAPHICS so the text
-     * renderer stays out of the way until the last client closes. */
-    if (n->name && n->name[0]=='m' && n->name[1]=='v' && n->name[2]=='i' && tty_is_ready()) {
-        h->gfx_client = 1;
-        vt_graphics_client_open();
-    }
     return h;
 }
 
@@ -458,7 +456,6 @@ int devfs_close(void *handle) {
     if (!h) return -1;
     if (h->ops && h->ops->close)
         h->ops->close(h->opened_ctx);
-    if (h->gfx_client) vt_graphics_client_close();
     kfree(h);
     return 0;
 }
@@ -622,62 +619,98 @@ int devfs_list_next(int *cookie, char *name_buf, size_t buf_size) {
    Input devices  ─  $/dev/input/kbd0  and  $/dev/input/event0
    ══════════════════════════════════════════════════════════════════════ */
 
-static void kbd_stream_push(devfs_kbd_stream_t *s, char c) {
-    if (!s) return;
-    uint64_t f = irq_save();
-    uint32_t cap = (uint32_t)(sizeof(s->buf) / sizeof(s->buf[0]));
-    if (s->count < cap) {
-        s->buf[s->w] = c;
-        s->w = (s->w + 1) % cap;
-        s->count++;
+static input_reader_t *input_reader_create(input_reader_t **list, int flags,
+                                           uint32_t item_size,
+                                           uint32_t capacity) {
+    size_t size = sizeof(input_reader_t) + (size_t)item_size * capacity;
+    input_reader_t *reader = (input_reader_t *)kmalloc(size);
+    if (!reader) return NULL;
+    memset(reader, 0, size);
+    reader->list = list;
+    reader->flags = flags;
+    reader->item_size = item_size;
+    reader->capacity = capacity;
+
+    uint64_t f;
+    spinlock_lock_irqsave(&g_input_lock, &f);
+    reader->next = *list;
+    *list = reader;
+    spinlock_unlock_irqrestore(&g_input_lock, f);
+    return reader;
+}
+
+/*
+ * Appends items to every reader on a list. A reader without room for all of
+ * them gets none, so a slow reader never sees half an escape sequence.
+ */
+static void input_broadcast(input_reader_t **list, const void *items,
+                            uint32_t n) {
+    uint64_t f;
+    spinlock_lock_irqsave(&g_input_lock, &f);
+    for (input_reader_t *r = *list; r; r = r->next) {
+        if (r->capacity - r->count < n) continue;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t slot = (r->head + r->count) % r->capacity;
+            memcpy(r->data + (size_t)slot * r->item_size,
+                   (const uint8_t *)items + (size_t)i * r->item_size,
+                   r->item_size);
+            r->count++;
+        }
     }
-    irq_restore(f);
+    spinlock_unlock_irqrestore(&g_input_lock, f);
 }
 
-static int kbd_stream_pop(devfs_kbd_stream_t *s, char *out) {
-    if (!s || !out) return 0;
-    uint64_t f = irq_save();
-    if (s->count == 0) { irq_restore(f); return 0; }
-    *out = s->buf[s->r];
-    s->r = (s->r + 1) % (uint32_t)(sizeof(s->buf) / sizeof(s->buf[0]));
-    s->count--;
-    irq_restore(f);
-    return 1;
-}
-
-static void evt_stream_push(devfs_event_stream_t *s, const Event *e) {
-    if (!s || !e) return;
-    uint64_t f = irq_save();
-    uint32_t cap = (uint32_t)(sizeof(s->buf) / sizeof(s->buf[0]));
-    if (s->count < cap) {
-        s->buf[s->w] = *e;
-        s->w = (s->w + 1) % cap;
-        s->count++;
+static int input_reader_pop(input_reader_t *r, void *out) {
+    uint64_t f;
+    int popped = 0;
+    spinlock_lock_irqsave(&g_input_lock, &f);
+    if (r->count) {
+        memcpy(out, r->data + (size_t)r->head * r->item_size, r->item_size);
+        r->head = (r->head + 1) % r->capacity;
+        r->count--;
+        popped = 1;
     }
-    irq_restore(f);
+    spinlock_unlock_irqrestore(&g_input_lock, f);
+    return popped;
 }
 
-static int evt_stream_pop(devfs_event_stream_t *s, Event *out) {
-    if (!s || !out) return 0;
-    uint64_t f = irq_save();
-    if (s->count == 0) { irq_restore(f); return 0; }
-    *out = s->buf[s->r];
-    s->r = (s->r + 1) % (uint32_t)(sizeof(s->buf) / sizeof(s->buf[0]));
-    s->count--;
-    irq_restore(f);
-    return 1;
+static int dev_input_close(void *ctx) {
+    input_reader_t *reader = (input_reader_t *)ctx;
+    if (!reader) return 0;
+
+    uint64_t f;
+    spinlock_lock_irqsave(&g_input_lock, &f);
+    for (input_reader_t **link = reader->list; *link; link = &(*link)->next) {
+        if (*link == reader) {
+            *link = reader->next;
+            break;
+        }
+    }
+    spinlock_unlock_irqrestore(&g_input_lock, f);
+    kfree(reader);
+    return 0;
+}
+
+static void *dev_kbd_open(void *ctx, int flags) {
+    return input_reader_create((input_reader_t **)ctx, flags,
+                               sizeof(char), KBD_QUEUE_CHARS);
+}
+
+static void *dev_evt_open(void *ctx, int flags) {
+    return input_reader_create((input_reader_t **)ctx, flags,
+                               sizeof(Event), EVENT_QUEUE_ITEMS);
 }
 
 static ssize_t dev_kbd_read(void *ctx, void *buf, size_t count) {
-    devfs_kbd_stream_t *s = (devfs_kbd_stream_t *)ctx;
-    if (!s || !buf) return -1;
-    if ((s->flags & O_NONBLOCK) && s->count == 0) return 0;
-    while (s->count == 0) hlt_wait_preserve_if();
+    input_reader_t *r = (input_reader_t *)ctx;
+    if (!r || !buf) return -1;
+    if ((r->flags & O_NONBLOCK) && r->count == 0) return 0;
+    while (r->count == 0) hlt_wait_preserve_if();
     char *out = (char *)buf;
     size_t n = 0;
     while (n < count) {
         char c;
-        if (!kbd_stream_pop(s, &c)) break;
+        if (!input_reader_pop(r, &c)) break;
         out[n++] = c;
         if (c == '\n') break;
     }
@@ -685,44 +718,42 @@ static ssize_t dev_kbd_read(void *ctx, void *buf, size_t count) {
 }
 
 static ssize_t dev_evt_read(void *ctx, void *buf, size_t count) {
-    devfs_event_stream_t *s = (devfs_event_stream_t *)ctx;
-    if (!s || !buf) return -1;
-    if ((s->flags & O_NONBLOCK) && s->count == 0) return 0;
+    input_reader_t *r = (input_reader_t *)ctx;
+    if (!r || !buf) return -1;
+    if ((r->flags & O_NONBLOCK) && r->count == 0) return 0;
     if (count < sizeof(Event)) return -2;
-    while (s->count == 0) hlt_wait_preserve_if();
+    while (r->count == 0) hlt_wait_preserve_if();
     Event e;
-    if (!evt_stream_pop(s, &e)) return 0;
+    if (!input_reader_pop(r, &e)) return 0;
     memcpy(buf, &e, sizeof(Event));
     return (ssize_t)sizeof(Event);
 }
 
 static const devfs_device_ops_t g_dev_kbd0_ops = {
     .name  = "kbd0",
+    .open  = dev_kbd_open,
     .read  = dev_kbd_read,
     .write = NULL,
-    .close = NULL,
+    .close = dev_input_close,
     .mmap  = NULL,
 };
 
 static const devfs_device_ops_t g_dev_evt0_ops = {
     .name  = "event0",
+    .open  = dev_evt_open,
     .read  = dev_evt_read,
     .write = NULL,
-    .close = NULL,
+    .close = dev_input_close,
     .mmap  = NULL,
 };
 
 int devfs_input_init(void) {
     devfs_init_once();
-    memset(&g_kbd0, 0, sizeof(g_kbd0));
-    memset(&g_evt0, 0, sizeof(g_evt0));
-    g_kbd0.flags = 0;
-    g_evt0.flags = 0;
     devfs_owner_t owner = { .kind = DEVFS_OWNER_KERNEL, .id = "kernel" };
 
     devfs_mkdir_p("input", owner);
-    int r1 = devfs_register_path("input/kbd0",   &g_dev_kbd0_ops, &g_kbd0, owner);
-    int r2 = devfs_register_path("input/event0", &g_dev_evt0_ops, &g_evt0, owner);
+    int r1 = devfs_register_path("input/kbd0",   &g_dev_kbd0_ops, &g_kbd_readers, owner);
+    int r2 = devfs_register_path("input/event0", &g_dev_evt0_ops, &g_event_readers, owner);
     if (r1 != 0) return r1;
     if (r2 != 0) return r2;
     com_write_string(COM1_PORT,
@@ -740,7 +771,7 @@ void devfs_input_push_event(const Event *e) {
      * keyboard (line discipline) instead of the legacy kbd0 byte stream. */
     unsigned tflags = tty_input_event(e);
 
-    if (!(tflags & TTY_EV_NO_EVENT0)) evt_stream_push(&g_evt0, e);
+    if (!(tflags & TTY_EV_NO_EVENT0)) input_broadcast(&g_event_readers, e, 1);
 
     if (e->type != EVENT_KEY_PRESSED) return;
     if (tflags & TTY_EV_NO_KBD0) return;
@@ -761,15 +792,14 @@ void devfs_input_push_event(const Event *e) {
         default: break;
     }
     if (seq) {
-        for (const char *p = seq; *p; ++p)
-            kbd_stream_push(&g_kbd0, *p);
+        input_broadcast(&g_kbd_readers, seq, (uint32_t)strlen(seq));
         return;
     }
 
     char c = e->data.keyboard.ascii;
     if (e->data.keyboard.keycode == KEY_ENTER    && c == 0) c = '\n';
     if (e->data.keyboard.keycode == KEY_BACKSPACE && c == 0) c = '\b';
-    if (c) kbd_stream_push(&g_kbd0, c);
+    if (c) input_broadcast(&g_kbd_readers, &c, 1);
 }
 
 /* ══════════════════════════════════════════════════════════════════════

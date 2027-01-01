@@ -146,6 +146,16 @@ typedef struct fs_ext_driver_ops {
     fs_dir_t* (*opendir)(fs_mount_t *mount, const char *path);
     int (*readdir)(fs_dir_t *dir, fs_dirent_t *entry);
     void (*closedir)(fs_dir_t *dir);
+
+    // Permissions (optional; currently only used for mdfs). 0 ok, -2 not found.
+    int (*get_perm)(fs_mount_t *mount, const char *path, uint32_t *mode, uint32_t *uid, uint32_t *gid);
+    int (*set_perm)(fs_mount_t *mount, const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
+
+    // Write `size` bytes at `offset` without truncating existing data. If the
+    // file does not exist it is created; if the write extends past the current
+    // size the file grows. Appended to preserve the layout of existing drivers.
+    int (*write_file_at)(fs_mount_t *mount, const char *path, const void *buffer,
+                         size_t size, size_t offset);
 } fs_ext_driver_ops_t;
 
 // Register external filesystem driver (string-based). Built-ins always win; external drivers are tried only after.
@@ -165,6 +175,9 @@ int fs_mount_drive(int vdrive_id, uint32_t partition_lba, fs_type_t type);
  * @return: 0 on success, negative on error
  */
 int fs_unmount_slot(int slot);
+
+/* Unmount everything on a drive that has been removed. */
+void fs_unmount_vdrive(int vdrive_id);
 
 /**
  * Get mount handle by slot ID
@@ -311,6 +324,14 @@ int fs_rmdir(fs_mount_t* mount, const char* path);
 int fs_unlink(fs_mount_t* mount, const char* path);
 
 // Rename old_path to new_path within one mount. Returns 0 on success.
+/* Permissions. want: 4 read, 2 write, 1 execute/search. 0 or -EACCES. */
+int fs_perm_check(fs_mount_t *mount, const char *path, int want);
+/* May the caller add (removing=0) or remove/replace (1) this directory entry? */
+int fs_perm_check_entry(fs_mount_t *mount, const char *path, int removing);
+int fs_perm_get(fs_mount_t *mount, const char *path, uint32_t *mode, uint32_t *uid, uint32_t *gid);
+int fs_perm_set(fs_mount_t *mount, const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
+void fs_perm_new(fs_mount_t *mount, const char *path);
+
 int fs_rename(fs_mount_t* mount, const char* old_path, const char* new_path);
 
 /**

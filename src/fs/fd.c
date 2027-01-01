@@ -17,6 +17,7 @@
 #include "moduos/fs/path.h"
 #include "moduos/fs/devfs.h"
 #include "moduos/fs/userfs.h"
+#include "moduos/fs/procfs.h"
 #include "moduos/drivers/graphics/VGA.h"
 #include "moduos/kernel/errno.h"
 
@@ -70,6 +71,7 @@ struct fd_file {
     int is_devvfs;
     int is_devfs;
     int is_userfs;
+    int is_procfs;            /* cached_data is a kmalloc'd procfs snapshot */
 
     /* Write coalescing buffer (large sequential writes). */
     uint8_t *wbuf;
@@ -89,7 +91,7 @@ _Static_assert(MAX_FDS == PROCESS_MAX_FDS, "MAX_FDS must match PROCESS_MAX_FDS")
 #define FD_WRITEBUF_MAX_CAP     (4u * 1024u * 1024u) /* 4MiB */
 
 typedef struct {
-    int kind;   /* 0=$/, 1=$/mnt, 2=$/dev, 3=$/user */
+    int kind;   /* 0=$/, 1=$/mnt, 2=$/dev, 3=$/user, 4=$/proc */
     int index;
     int cookie; /* devfs/userfs listing cursor */
     char dev_path[128];
@@ -127,9 +129,14 @@ static int file_flush_wbuf(fd_file_t *f) {
     return 0;
 }
 
-/* Runs once, when the last descriptor referencing f goes away. */
-static void file_release(fd_file_t *f) {
-    (void)file_flush_wbuf(f);
+/* Runs once, when the last descriptor referencing f goes away. Returns the
+ * final flush status for close(); teardown always completes. */
+static int file_release(fd_file_t *f) {
+    int frc = file_flush_wbuf(f);
+    if (frc != 0) {
+        com_printf(COM1_PORT, "[FD] final flush failed: %s rc=%d\n",
+                   f->path, frc);
+    }
 
     if (f->wbuf) kfree(f->wbuf);
 
@@ -149,17 +156,21 @@ static void file_release(fd_file_t *f) {
             devfs_close(f->cached_data);
         } else if (f->is_userfs) {
             userfs_close(f->cached_data);
+        } else if (f->is_procfs) {
+            kfree(f->cached_data);
         } else if (!hvfs_cache_release(f->mount_slot, f->path, f->cached_data)) {
             kfree(f->cached_data);
         }
     }
 
     kfree(f);
+    return frc;
 }
 
-static void file_put(fd_file_t *f) {
+static int file_put(fd_file_t *f) {
     if (__atomic_sub_fetch(&f->refcount, 1, __ATOMIC_ACQ_REL) == 0)
-        file_release(f);
+        return file_release(f);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -283,6 +294,43 @@ int fd_open_userfs(const char *node, int flags) {
     return fd_open_node(node, flags, 0);
 }
 
+/* Open a $/proc file. The text is rendered once here, so the descriptor then
+ * behaves like any other read-only in-memory file (read, lseek, dup, fork). */
+int fd_open_procfs(const char *rel_path, int flags) {
+    if (!rel_path) return -1;
+    if (!process_get_current()) return -1;
+
+    /* ProcFS is read-only. */
+    if ((flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0)
+        return -EACCES;
+
+    uint32_t pid;
+    if (procfs_parse_pid(rel_path, &pid) != 0) return -ENOENT;
+    if (!fd_has_free_slot()) return -EMFILE;
+
+    size_t len = 0;
+    char *snap = procfs_snapshot(pid, &len);
+    if (!snap) return -ENOENT;
+
+    fd_file_t *f = file_alloc();
+    if (!f) {
+        kfree(snap);
+        return -ENOMEM;
+    }
+
+    snprintf(f->path, sizeof(f->path), "$/proc/pid%u", (unsigned)pid);
+    f->mount_slot = -1;
+    f->position = 0;
+    f->file_size = len;
+    f->flags = FD_FLAG_READ;
+    f->pid = fd_cur_pid();
+    f->cached_data = snap;
+    f->is_procfs = 1;
+    f->type = FD_TYPE_FILE;
+
+    return fd_install(f);
+}
+
 /* Open file - uses HVFS to cache file contents */
 int fd_open(int mount_slot, const char* path, int flags, int mode) {
     (void)mode;
@@ -333,8 +381,12 @@ int fd_open(int mount_slot, const char* path, int flags, int mode) {
         (fd_flags & FD_FLAG_WRITE) && m->ext_ops && m->ext_ops->create_file) {
         int tr = (flags & O_TRUNC) ? 1 : 0;
         int fl = fs_lock();
-        (void)m->ext_ops->create_file(m, path, tr);
+        int crc = m->ext_ops->create_file(m, path, tr);
         fs_unlock(fl);
+        if (crc != 0) {
+            file_put(f);
+            return (crc < 0) ? crc : -1;
+        }
     }
 
     return fd_install(f);
@@ -375,6 +427,30 @@ void fd_rename_path(int mount_slot, const char *old_path,
     spinlock_unlock_irqrestore(&g_fd_lock, fd_flags);
 }
 
+int fd_mount_slot_busy(int mount_slot) {
+    int busy = 0;
+    uint64_t fd_flags, table_flags;
+    spinlock_lock_irqsave(&g_fd_lock, &fd_flags);
+    process_table_lock_irqsave(&table_flags);
+    for (int i = 0; i < MAX_PROCESSES && !busy; i++) {
+        process_t *p = process_table[i];
+        if (!p) continue;
+        p = process_group_leader(p);
+        if (!p || !p->fd_ready) continue;
+        for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
+            fd_file_t *f = p->fd_table[fd];
+            if (f && f->mount_slot == mount_slot &&
+                (f->type == FD_TYPE_FILE || f->type == FD_TYPE_DIR)) {
+                busy = 1;
+                break;
+            }
+        }
+    }
+    process_table_unlock_irqrestore(table_flags);
+    spinlock_unlock_irqrestore(&g_fd_lock, fd_flags);
+    return busy;
+}
+
 /* ------------------------------------------------------------------ */
 /* Close / dup / fork                                                  */
 /* ------------------------------------------------------------------ */
@@ -388,8 +464,7 @@ int fd_close(int fd) {
     spinlock_lock(&g_fd_lock);
     fd_proc_table(process_get_current())[fd] = NULL;
     spinlock_unlock(&g_fd_lock);
-    file_put(f);
-    return 0;
+    return file_put(f);
 }
 
 int fd_dup(int oldfd) {
@@ -862,7 +937,7 @@ int fd_devvfs_opendir_user(const char *user_subpath) {
 }
 
 int fd_devvfs_opendir(int kind) {
-    if (kind != 0 && kind != 1 && kind != 3) return -1;
+    if (kind != 0 && kind != 1 && kind != 3 && kind != 4) return -1;
     return fd_devvfs_open(kind, NULL, NULL);
 }
 
@@ -878,8 +953,8 @@ int fd_readdir(int fd, char* name_buf, size_t buf_size, int* is_dir, uint32_t* s
 
         if (h->kind == 0) {
             // $/: DEVVFS root
-            const char *names[] = {"dev", "mnt", "user"};
-            const int n_names = 3;
+            const char *names[] = {"dev", "mnt", "user", "proc"};
+            const int n_names = 4;
             if (h->index >= n_names) return 0;
             strncpy(name_buf, names[h->index], buf_size - 1);
             name_buf[buf_size - 1] = 0;
@@ -928,6 +1003,18 @@ int fd_readdir(int fd, char* name_buf, size_t buf_size, int* is_dir, uint32_t* s
             // authoritative; synthesizing names as well would list drives twice.
             int d_is_dir = 0;
             int rc = devfs_list_dir_next(h->dev_path, &h->cookie, name_buf, buf_size, &d_is_dir);
+            if (rc == 1) {
+                if (is_dir) *is_dir = d_is_dir;
+                if (size) *size = 0;
+                return 1;
+            }
+            return 0;
+        }
+
+        if (h->kind == 4) {
+            // $/proc: one file per live process (pid<N>)
+            int d_is_dir = 0;
+            int rc = procfs_list_dir_next(&h->cookie, name_buf, buf_size, &d_is_dir);
             if (rc == 1) {
                 if (is_dir) *is_dir = d_is_dir;
                 if (size) *size = 0;

@@ -1021,67 +1021,139 @@ static int fat_update_entry(const fatt32_mount_t *m, const char *path,
     return rc;
 }
 
+static int fat_chain_len(const fatt32_mount_t *m, uint32_t first,
+                         uint32_t *out_len, uint32_t *out_tail) {
+    *out_len = 0;
+    *out_tail = 0;
+    if (first < 2 || first >= FAT32_EOC) return 0;
+
+    uint32_t c = first;
+    uint32_t n = 0;
+    uint32_t tail = 0;
+    uint32_t guard = m->cluster_count + 2u;
+    while (c >= 2 && c < FAT32_EOC && guard--) {
+        n++;
+        tail = c;
+        uint32_t next = 0;
+        if (fat_get_fat_entry(m, c, &next) != 0) return -1;
+        if (next < 2 || next >= FAT32_EOC || next == c) break;
+        c = next;
+    }
+    *out_len = n;
+    *out_tail = tail;
+    return 0;
+}
+
 static int fat_write_file_impl(const fatt32_mount_t *m, const char *path,
-                               const void *data, size_t size) {
-    if (!path || (!data && size != 0)) return -1;
+                               const void *data, size_t size, size_t offset,
+                               int truncate) {
+    if (!m || !path || (!data && size != 0)) return -1;
     uint32_t cs = fat_cluster_size(m);
     if (!cs) return -2;
-
-    uint32_t need = 0;
-    if (size > 0) need = (uint32_t)((size + cs - 1) / cs);
-    if (need == 0) need = 0;
+    if (offset > 0xFFFFFFFFu || size > (size_t)(0xFFFFFFFFu - offset))
+        return -1; // FAT directory entry size is 32-bit
 
     fatt32_ent_t fe;
     int have = (fat_resolve(m, path, &fe) == 0);
     if (have && fe.is_directory) return -3;
 
-    uint32_t first = 0;
-    if (have && fe.cluster >= 2) (void)fat_free_chain(m, fe.cluster);
-    if (need > 0 && fat_alloc_chain(m, need, &first) != 0) return -4;
+    uint32_t old_size = have ? fe.size : 0;
+    uint32_t first = have ? fe.cluster : 0;
+    if (have && truncate) {
+        if (first >= 2) (void)fat_free_chain(m, first);
+        first = 0;
+        old_size = 0;
+    }
+    if (first < 2 || first >= FAT32_EOC) first = 0;
+
+    uint64_t end_off = (uint64_t)offset + (uint64_t)size;
+    uint64_t new_size64 = old_size;
+    if (size > 0 && end_off > new_size64) new_size64 = end_off;
+    if (new_size64 > 0xFFFFFFFFu) return -1;
+    uint32_t new_size = (uint32_t)new_size64;
+    uint32_t need = new_size
+                        ? (uint32_t)((new_size64 + cs - 1) / cs)
+                        : 0;
+
+    char parent[256];
+    const char *leaf = NULL;
+    uint32_t dir = 0;
+    if (!have) {
+        if (fat_split_path(path, parent, sizeof(parent), &leaf) != 0)
+            return -5;
+        if (fat_parent_cluster(m, parent, &dir) != 0) return -6;
+    }
+
+    if (first) {
+        uint32_t have_len = 0;
+        uint32_t tail = 0;
+        if (fat_chain_len(m, first, &have_len, &tail) != 0) return -4;
+        if (have_len < need) {
+            uint32_t add_first = 0;
+            if (fat_alloc_chain(m, need - have_len, &add_first) != 0)
+                return -4;
+            if (fat_set_fat_entry(m, tail, add_first) != 0) {
+                (void)fat_free_chain(m, add_first);
+                return -11;
+            }
+        }
+    } else if (need > 0) {
+        if (fat_alloc_chain(m, need, &first) != 0) return -4;
+    }
 
     if (!have) {
-        char parent[256];
-        const char *leaf = NULL;
-        if (fat_split_path(path, parent, sizeof(parent), &leaf) != 0) {
-            if (first) (void)fat_free_chain(m, first);
-            return -5;
-        }
-        uint32_t dir = 0;
-        if (fat_parent_cluster(m, parent, &dir) != 0) {
-            if (first) (void)fat_free_chain(m, first);
-            return -6;
-        }
-        if (fat_write_entry_set(m, dir, leaf, first, (uint32_t)size, 0x20) !=
-            0) {
+        if (fat_write_entry_set(m, dir, leaf, first, new_size, 0x20) != 0) {
             if (first) (void)fat_free_chain(m, first);
             return -7;
         }
     } else {
-        (void)fat_update_entry(m, path, first, (uint32_t)size);
+        if (fat_update_entry(m, path, first, new_size) != 0) return -8;
     }
 
     if (size == 0) return 0;
 
     uint8_t *buf = (uint8_t *)g_api->kmalloc(cs);
-    if (!buf) return -8;
+    if (!buf) return -9;
+
+    uint64_t start_idx = (uint64_t)offset / cs;
+    uint32_t c = first;
+    for (uint64_t i = 0; i < start_idx; i++) {
+        uint32_t next = 0;
+        if (c < 2 || c >= FAT32_EOC) { g_api->kfree(buf); return -12; }
+        if (fat_get_fat_entry(m, c, &next) != 0) {
+            g_api->kfree(buf);
+            return -13;
+        }
+        if (next < 2 || next >= FAT32_EOC) { g_api->kfree(buf); return -12; }
+        c = next;
+    }
 
     size_t done = 0;
-    uint32_t c = first;
+    size_t boff = (size_t)((uint64_t)offset % cs);
     uint32_t guard = m->cluster_count + 2u;
-    while (c >= 2 && c < FAT32_EOC && done < size && guard--) {
-        m_memset(buf, 0, cs);
-        size_t chunk = cs;
+    while (done < size && guard--) {
+        if (c < 2 || c >= FAT32_EOC) { g_api->kfree(buf); return -12; }
+        if (fat_read_cluster(m, c, buf) != 0) {
+            g_api->kfree(buf);
+            return -14;
+        }
+        size_t chunk = cs - boff;
         if (chunk > size - done) chunk = size - done;
-        m_memcpy(buf, (const uint8_t *)data + done, chunk);
+        m_memcpy(buf + boff, (const uint8_t *)data + done, chunk);
         if (fat_write_cluster(m, c, buf) != 0) {
             g_api->kfree(buf);
-            return -9;
+            return -15;
         }
         done += chunk;
+        boff = 0;
 
+        if (done >= size) break;
         uint32_t next = 0;
-        if (fat_get_fat_entry(m, c, &next) != 0) break;
-        if (next >= FAT32_EOC || next == c) break;
+        if (fat_get_fat_entry(m, c, &next) != 0) {
+            g_api->kfree(buf);
+            return -16;
+        }
+        if (next < 2 || next >= FAT32_EOC) { g_api->kfree(buf); return -12; }
         c = next;
     }
 
@@ -1618,7 +1690,15 @@ static int fat_read_file(fs_mount_t *mount, const char *path, void *buffer,
 static int fat_write_file(fs_mount_t *mount, const char *path,
                           const void *buffer, size_t size) {
     if (!mount || !mount->valid || !fat_valid_handle(mount->handle)) return -1;
-    return fat_write_file_impl(&g_mounts[mount->handle], path, buffer, size);
+    return fat_write_file_impl(&g_mounts[mount->handle], path, buffer, size,
+                               0, 1);
+}
+
+static int fat_write_file_at(fs_mount_t *mount, const char *path,
+                             const void *buffer, size_t size, size_t offset) {
+    if (!mount || !mount->valid || !fat_valid_handle(mount->handle)) return -1;
+    return fat_write_file_impl(&g_mounts[mount->handle], path, buffer, size,
+                               offset, 0);
 }
 
 static int fat_create_file(fs_mount_t *mount, const char *path, int truncate) {
@@ -1631,7 +1711,7 @@ static int fat_create_file(fs_mount_t *mount, const char *path, int truncate) {
         if (e.is_directory) return -3;
         if (!truncate) return 0;
     }
-    return fat_write_file_impl(m, path, NULL, 0);
+    return fat_write_file_impl(m, path, NULL, 0, 0, 1);
 }
 
 static int fat_stat(fs_mount_t *mount, const char *path, fs_file_info_t *info) {
@@ -1745,6 +1825,7 @@ static const fs_ext_driver_ops_t g_fat_ops = {
     .read_file = fat_read_file,
     .write_file = fat_write_file,
     .create_file = fat_create_file,
+    .write_file_at = fat_write_file_at,
     .stat = fat_stat,
     .file_exists = fat_file_exists,
     .directory_exists = fat_dir_exists,
@@ -1764,7 +1845,7 @@ int sqrm_module_init(const sqrm_kernel_api_t *api) {
     if (!api->fs_register_driver) return -2;
     if (!api->block_get_handle_for_vdrive || !api->block_read) return -3;
 
-    int r = api->fs_register_driver("fatt32", &g_fat_ops);
+    int r = api->fs_register_driver("fat32", &g_fat_ops);
     if (api->com_write_string) {
         api->com_write_string(COM1_PORT, "[SQRM-FAT32] registered rc=");
         char nb[16];

@@ -101,6 +101,9 @@ int devfs_mkdir_p(const char *path, devfs_owner_t owner);
 /* Register a device node at an arbitrary DEVFS path relative to $/dev.
  * Example: "mvc/mvi0" => $/dev/mvc/mvi0
  * Intermediate directories are created automatically. */
+/* Hides a device node. Node memory is kept: open handles still point at it. */
+int devfs_unregister_path(const char *path);
+
 int devfs_register_path(const char *path, const devfs_device_ops_t *ops,
                         void *ctx, devfs_owner_t owner);
 

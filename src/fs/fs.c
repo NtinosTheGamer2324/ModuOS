@@ -1,9 +1,12 @@
 //fs.c - Kernel-owned mount table with FORMAT support
 #include "moduos/fs/fs.h"
+#include "moduos/fs/fd.h"
+#include "moduos/fs/hvfs_cache.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/spinlock.h"
 #include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/errno.h"
+#include "moduos/kernel/security/cap.h"
 #include "moduos/kernel/memory/string.h"
 #include "moduos/arch/AMD64/interrupts/timer.h"
 
@@ -284,7 +287,9 @@ void fs_init(void) {
 /* Find free slot */
 static int find_free_slot(void) {
     for (int i = 0; i < MAX_MOUNTS; i++) {
-        if (!mount_table[i].in_use) return i;
+        /* Open files name a mount by slot number, so a slot whose volume
+         * went away stays reserved until they are closed. */
+        if (!mount_table[i].in_use && !fd_mount_slot_busy(i)) return i;
     }
     return -1;
 }
@@ -344,7 +349,7 @@ int fs_format(int vdrive_id, uint32_t partition_lba, uint32_t partition_sectors,
     VGA_Write(volume_label ? volume_label : "NO NAME");
     VGA_Write("...\n");
     
-    int result = fs_ext_mkfs("fatt32", vdrive_id, partition_lba,
+    int result = fs_ext_mkfs("fat32", vdrive_id, partition_lba,
                              partition_sectors, volume_label);
     (void)sectors_per_cluster; /* cluster size is derived from volume size */
     
@@ -365,7 +370,7 @@ int fs_format(int vdrive_id, uint32_t partition_lba, uint32_t partition_sectors,
 }
 
 /* Mount filesystem - USES vDrive! */
-int fs_mount_drive(int vdrive_id, uint32_t partition_lba, fs_type_t type) {
+static int fs_mount_drive_locked(int vdrive_id, uint32_t partition_lba, fs_type_t type) {
     fs_init();
     
     /* Validate vDrive */
@@ -479,8 +484,23 @@ int fs_mount_drive(int vdrive_id, uint32_t partition_lba, fs_type_t type) {
     return slot;
 }
 
+int fs_mount_drive(int vdrive_id, uint32_t partition_lba, fs_type_t type) {
+    int token = fs_lock();
+    int rc = fs_mount_drive_locked(vdrive_id, partition_lba, type);
+    fs_unlock(token);
+    return rc;
+}
+
+void fs_unmount_vdrive(int vdrive_id) {
+    for (int slot = 0; slot < MAX_MOUNTS; slot++) {
+        if (mount_table[slot].in_use && mount_table[slot].vdrive_id == vdrive_id) {
+            (void)fs_unmount_slot(slot);
+        }
+    }
+}
+
 /* Unmount by slot ID */
-int fs_unmount_slot(int slot) {
+static int fs_unmount_slot_locked(int slot) {
     fs_init();
     
     if (slot < 0 || slot >= MAX_MOUNTS || !mount_table[slot].in_use) {
@@ -496,6 +516,7 @@ int fs_unmount_slot(int slot) {
     
     mount_table[slot].in_use = 0;
     mount_table[slot].mount.valid = 0;
+    hvfs_cache_drop_mount(slot);
     
     com_write_string(COM1_PORT, "[FS] Unmounted slot ");
     char slot_str[4];
@@ -505,6 +526,13 @@ int fs_unmount_slot(int slot) {
     com_write_string(COM1_PORT, "\n");
     
     return 0;
+}
+
+int fs_unmount_slot(int slot) {
+    int token = fs_lock();
+    int rc = fs_unmount_slot_locked(slot);
+    fs_unlock(token);
+    return rc;
 }
 
 /* Get mount by slot ID */
@@ -676,7 +704,11 @@ void fs_yield_point(void) {
         process_yield();
 }
 
-#define FSCALL(expr) ({ int _fl = fs_lock(); __typeof__(expr) _fr = (expr); fs_unlock(_fl); _fr; })
+/* The volume can be unplugged while we wait for the lock, so validity is
+ * checked again once it is held. */
+#define FSCALL(m, fail, expr) ({ int _fl = fs_lock(); \
+    __typeof__(expr) _fr = (m)->valid ? (expr) : (fail); \
+    fs_unlock(_fl); _fr; })
 
 int fs_read_file(fs_mount_t* mount, const char* path, void* buffer, 
                  size_t buffer_size, size_t* bytes_read) {
@@ -694,7 +726,7 @@ int fs_read_file(fs_mount_t* mount, const char* path, void* buffer,
         !mount->ext_ops->read_file) {
         return -3;
     }
-    result = FSCALL(mount->ext_ops->read_file(mount, path, buffer, buffer_size, &size));
+    result = FSCALL(mount, -1, mount->ext_ops->read_file(mount, path, buffer, buffer_size, &size));
 
     if (bytes_read) *bytes_read = size;
 
@@ -716,7 +748,12 @@ int fs_read_file(fs_mount_t* mount, const char* path, void* buffer,
 }
 
 int fs_write_file(fs_mount_t* mount, const char* path, const void* buffer, size_t size) {
-    return fs_write_file_at(mount, path, buffer, size, 0);
+    if (!mount || !mount->valid || !path || (!buffer && size != 0)) {
+        return -1;
+    }
+    if (mount->type != FS_TYPE_EXTERNAL) return -3;
+    if (!mount->ext_ops || !mount->ext_ops->write_file) return -4;
+    return FSCALL(mount, -1, mount->ext_ops->write_file(mount, path, buffer, size));
 }
 
 int fs_write_file_at(fs_mount_t* mount, const char* path, const void* buffer, size_t size, size_t offset) {
@@ -727,11 +764,18 @@ int fs_write_file_at(fs_mount_t* mount, const char* path, const void* buffer, si
     uint64_t t0 = 0;
     if (g_fs_trace) t0 = get_system_ticks();
 
-    /* External FS drivers expose whole-file overwrite only (no offset writes). */
     if (mount->type != FS_TYPE_EXTERNAL) return -3;
-    if (offset != 0) return -10;
-    if (!mount->ext_ops || !mount->ext_ops->write_file) return -4;
-    int rc = FSCALL(mount->ext_ops->write_file(mount, path, buffer, size));
+    if (!mount->ext_ops) return -4;
+
+    int rc;
+    if (mount->ext_ops->write_file_at) {
+        rc = FSCALL(mount, -1,
+                    mount->ext_ops->write_file_at(mount, path, buffer, size, offset));
+    } else if (offset == 0 && mount->ext_ops->write_file) {
+        rc = FSCALL(mount, -1, mount->ext_ops->write_file(mount, path, buffer, size));
+    } else {
+        return -10;
+    }
 
     if (g_fs_trace) {
         uint64_t t1 = get_system_ticks();
@@ -762,7 +806,7 @@ int fs_stat(fs_mount_t* mount, const char* path, fs_file_info_t* info) {
         !mount->ext_ops->stat) {
         return -4;
     }
-    return FSCALL(mount->ext_ops->stat(mount, path, info));
+    return FSCALL(mount, -1, mount->ext_ops->stat(mount, path, info));
 }
 
 int fs_file_exists(fs_mount_t* mount, const char* path) {
@@ -806,7 +850,7 @@ int fs_directory_exists(fs_mount_t* mount, const char* path) {
         !mount->ext_ops->directory_exists) {
         return 0;
     }
-    return FSCALL(mount->ext_ops->directory_exists(mount, path));
+    return FSCALL(mount, 0, mount->ext_ops->directory_exists(mount, path));
 }
 
 int fs_mkdir(fs_mount_t* mount, const char* path) {
@@ -814,7 +858,7 @@ int fs_mkdir(fs_mount_t* mount, const char* path) {
 
     if (mount->type != FS_TYPE_EXTERNAL) return -3;
     if (mount->ext_ops && mount->ext_ops->mkdir) {
-        return FSCALL(mount->ext_ops->mkdir(mount, path));
+        return FSCALL(mount, -1, mount->ext_ops->mkdir(mount, path));
     }
     return -4;
 }
@@ -824,7 +868,7 @@ int fs_rmdir(fs_mount_t* mount, const char* path) {
 
     if (mount->type != FS_TYPE_EXTERNAL) return -3;
     if (mount->ext_ops && mount->ext_ops->rmdir) {
-        return FSCALL(mount->ext_ops->rmdir(mount, path));
+        return FSCALL(mount, -1, mount->ext_ops->rmdir(mount, path));
     }
     return -4;
 }
@@ -834,7 +878,7 @@ int fs_unlink(fs_mount_t* mount, const char* path) {
 
     if (mount->type != FS_TYPE_EXTERNAL) return -3;
     if (mount->ext_ops && mount->ext_ops->unlink) {
-        return FSCALL(mount->ext_ops->unlink(mount, path));
+        return FSCALL(mount, -1, mount->ext_ops->unlink(mount, path));
     }
     return -4;
 }
@@ -844,7 +888,7 @@ int fs_rename(fs_mount_t* mount, const char* old_path, const char* new_path) {
 
     if (mount->type != FS_TYPE_EXTERNAL) return -3;
     if (mount->ext_ops && mount->ext_ops->rename) {
-        return FSCALL(mount->ext_ops->rename(mount, old_path, new_path));
+        return FSCALL(mount, -1, mount->ext_ops->rename(mount, old_path, new_path));
     }
     return -4;
 }
@@ -899,7 +943,7 @@ fs_dir_t* fs_opendir(fs_mount_t* mount, const char* path) {
     }
 
     /* The driver allocates and owns its fs_dir_t. */
-    return FSCALL(mount->ext_ops->opendir(mount, path));
+    return FSCALL(mount, NULL, mount->ext_ops->opendir(mount, path));
 }
 
 
@@ -910,7 +954,7 @@ int fs_readdir(fs_dir_t* dir, fs_dirent_t* entry) {
         !dir->mount->ext_ops->readdir) {
         return -1;
     }
-    return FSCALL(dir->mount->ext_ops->readdir(dir, entry));
+    return FSCALL(dir->mount, -1, dir->mount->ext_ops->readdir(dir, entry));
 }
 
 void fs_closedir(fs_dir_t* dir) {
@@ -921,4 +965,84 @@ void fs_closedir(fs_dir_t* dir) {
         return;
     }
     kfree(dir);
+}
+/* --- PERMISSIONS --------------------------------------------------------
+ * Policy lives here; the driver only stores mode/uid/gid. Filesystems without
+ * ownership (FAT, ISO, ...) are unrestricted. Checked at the syscall boundary,
+ * so the kernel's own file loads are not affected. */
+static int fs_has_perms(fs_mount_t *m) {
+    /* By name: modules built against the old ops struct lack these fields. */
+    return m && m->valid && m->type == FS_TYPE_EXTERNAL && m->ext_ops &&
+           strcmp(m->ext_name, "mdfs") == 0 && m->ext_ops->get_perm && m->ext_ops->set_perm;
+}
+
+/* 0 ok, 1 filesystem has no permissions, <0 error. */
+int fs_perm_get(fs_mount_t *m, const char *path, uint32_t *mode, uint32_t *uid, uint32_t *gid) {
+    if (!fs_has_perms(m)) return 1;
+    int rc = FSCALL(m, -1, m->ext_ops->get_perm(m, path, mode, uid, gid));
+    return rc == 0 ? 0 : (rc == -2 ? -ENOENT : -EACCES);
+}
+
+int fs_perm_set(fs_mount_t *m, const char *path, uint32_t mode, uint32_t uid, uint32_t gid) {
+    if (!fs_has_perms(m)) return -ENOSYS;
+    return FSCALL(m, -1, m->ext_ops->set_perm(m, path, mode, uid, gid)) == 0 ? 0 : -EIO;
+}
+
+static int fs_perm_one(fs_mount_t *m, const char *path, int want) {
+    uint32_t mode = 0, uid = 0, gid = 0;
+    process_t *p = process_get_current();
+    int rc = fs_perm_get(m, path, &mode, &uid, &gid);
+    /* Missing files are allowed through so the operation reports ENOENT. */
+    if (rc == 1 || rc == -ENOENT) return 0;
+    if (rc != 0 || !p) return rc;
+    uint32_t bits = p->euid == uid ? mode >> 6 : (p->egid == gid ? mode >> 3 : mode);
+    return (bits & (uint32_t)want) == (uint32_t)want ? 0 : -EACCES;
+}
+
+int fs_perm_check(fs_mount_t *m, const char *path, int want) {
+    if (!process_get_current() || capable(CAP_FS_OVERRIDE) || !fs_has_perms(m)) return 0;
+    char dir[256];
+    size_t n = strlen(path);
+    if (n >= sizeof(dir)) return -EACCES;
+    if (n == 0 || strcmp(path, "/") == 0) return fs_perm_one(m, "/", want);
+
+    /* Every directory on the way needs search permission. */
+    int rc = fs_perm_one(m, "/", 1);
+    for (size_t i = 1; rc == 0 && i < n; i++) {
+        if (path[i] != '/') continue;
+        memcpy(dir, path, i);
+        dir[i] = 0;
+        rc = fs_perm_one(m, dir, 1);
+    }
+    if (rc == 0 && want) rc = fs_perm_one(m, path, want);
+    return rc;
+}
+
+int fs_perm_check_entry(fs_mount_t *m, const char *path, int removing) {
+    if (!process_get_current() || capable(CAP_FS_OVERRIDE) || !fs_has_perms(m)) return 0;
+    char parent[256];
+    size_t n = strlen(path);
+    if (n >= sizeof(parent)) return -EACCES;
+    memcpy(parent, path, n + 1);
+    while (n && parent[n - 1] != '/') n--;
+    if (n > 1) n--;
+    parent[n] = 0;
+    if (!n) strcpy(parent, "/");
+
+    int rc = fs_perm_check(m, parent, 3);
+    if (rc != 0 || !removing) return rc;
+
+    /* Sticky directory (e.g. 1777): only the file or directory owner may remove. */
+    uint32_t dm = 0, du = 0, dg = 0, fm = 0, fu = 0, fg = 0;
+    uint32_t me = process_get_current()->euid;
+    if (fs_perm_get(m, parent, &dm, &du, &dg) == 0 && (dm & 01000) && me != du &&
+        fs_perm_get(m, path, &fm, &fu, &fg) == 0 && me != fu)
+        return -EACCES;
+    return 0;
+}
+
+/* Stamp a freshly created file or directory with its creator. */
+void fs_perm_new(fs_mount_t *m, const char *path) {
+    process_t *p = process_get_current();
+    if (p && fs_has_perms(m)) (void)fs_perm_set(m, path, 0755, p->euid, p->egid);
 }

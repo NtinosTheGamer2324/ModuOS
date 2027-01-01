@@ -302,6 +302,16 @@ int fs_resolve_path(struct process *proc, const char *path, fs_path_resolved_t *
         return 0;
     }
 
+    if (is_virtual && str_ieq(comp, "proc")) {
+        out->route = FS_ROUTE_PROCFS;
+        out->rel_path[0] = '/';
+        out->rel_path[1] = 0;
+        if (*rest) {
+            strncat(out->rel_path, rest, sizeof(out->rel_path) - 2);
+        }
+        return 0;
+    }
+
     // Fallback: If no special component matched, treat it as relative to current_slot
     // (but keep the full path if it started with '/')
     if (path[0] == '/') {
