@@ -1,7 +1,7 @@
 /*
  * QXL Main Header - Include all QXL subsystem headers
  *
- * Copyright (c) 2026 NTSoftware
+ * Copyright (c) 2027 NTSoftware
  *
  * These headers were reverse-engineered and implemented based on
  * incomplete documentation and device behavior.
