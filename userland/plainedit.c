@@ -66,7 +66,7 @@ static void on_file_menu(tk_ui_t *ui_ctx, int id, void *user)
                     }
                     fclose(f);
                 } else {
-                    tk_msgbox(ui_ctx, "Error", "Could not open file for reading.", TK_MB_OK);
+                    tk_msgbox(ui_ctx, "Error", "Could not open file for reading.", TK_MB_OK | TK_MB_ICONERROR);
                 }
             }
         }
@@ -91,7 +91,7 @@ static void on_file_menu(tk_ui_t *ui_ctx, int id, void *user)
             is_modified = 0;
             update_status();
         } else {
-            tk_msgbox(ui_ctx, "Error", "Could not save file.", TK_MB_OK);
+            tk_msgbox(ui_ctx, "Error", "Could not save file.", TK_MB_OK | TK_MB_ICONERROR);
         }
     } else if (id == 4) { /* Exit */
         if (is_modified) {

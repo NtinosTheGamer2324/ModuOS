@@ -24,7 +24,7 @@
  * Input: each window gets TWO further fixed-size SHM segments, both
  * created by mdw at CREATE time and both independent of w/h --
  *   key_shm_name   -> wm_key_ring_t    (key presses)
- *   mouse_shm_name -> wm_mouse_ring_t  (mouse move/press/release/enter/leave)
+ *   mouse_shm_name -> wm_mouse_ring_t  (mouse move/press/release/enter/leave/wheel)
  * Neither touches the pixel ABI, and a client that ignores them behaves
  * exactly as it did before they existed.
  *
@@ -74,9 +74,9 @@
  * client is the sole reader: a lock-free SPSC ring needs only atomic
  * head/tail, no spinlock, so polling it costs nothing on the hot path.
  *
- * Only key-press events reach the ring; key-release is not forwarded
- * (no client in this codebase needs it yet, and it halves the traffic
- * a terminal has to filter through). WM-level shortcuts (window-switch
+ * Only key-press events reach the ring unless the window asked for
+ * WM_FLAG_KEY_RELEASES at CREATE (then releases follow, marked in
+ * released[]; see below). WM-level shortcuts (window-switch
  * Tab, compositor quit) are consumed by mdw and never reach the ring.
  */
 #define WM_KEY_RING_SIZE 64
@@ -88,30 +88,60 @@ typedef struct {
     volatile uint32_t head; /* mdw writes here */
     volatile uint32_t tail; /* client writes here (after consuming) */
     KeyboardEventData keys[WM_KEY_RING_SIZE];
+    /* Appended LAST so every older offset is unchanged. released[i] is 1 when
+     * keys[i] is a key RELEASE, 0 for a press. Releases are only ever put in
+     * the ring of a window created with WM_FLAG_KEY_RELEASES (see below), so
+     * a client that never asks for them keeps seeing presses only, and can
+     * keep using wm_key_ring_pop() without ever looking at this array. */
+    uint8_t released[WM_KEY_RING_SIZE];
 } wm_key_ring_t;
 
-/* Client side: pop one key if available. Returns 1 and fills *out, or
- * 0 if the ring is empty. Safe to call every frame/tick. */
-static inline int wm_key_ring_pop(wm_key_ring_t *ring, KeyboardEventData *out) {
+/* CREATE flag: also deliver key RELEASES to this window's key ring. Use
+ * wm_key_ring_pop_ex() and check *released, or you will treat every release
+ * as another press. Releases go to the focused window only (never to
+ * windowless key feeds), and the Tab release is withheld because Tab is
+ * consumed by mdw for focus switching. If focus moves away while a key is
+ * down the window never sees that release, so a client that tracks "held"
+ * keys should clear them when wm_win_info_t.focused goes to 0. */
+#define WM_FLAG_KEY_RELEASES (1u << 9)
+
+/* Client side: pop one key event if available. Returns 1 and fills *out
+ * (and *released: 1 = key release, 0 = press), or 0 if the ring is empty.
+ * Safe to call every frame/tick. */
+static inline int wm_key_ring_pop_ex(wm_key_ring_t *ring, KeyboardEventData *out, int *released) {
     uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
     uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
     if (tail == head) return 0; /* empty */
     *out = ring->keys[tail % WM_KEY_RING_SIZE];
+    if (released) *released = ring->released[tail % WM_KEY_RING_SIZE] ? 1 : 0;
     __atomic_store_n(&ring->tail, tail + 1, __ATOMIC_RELEASE);
     return 1;
 }
 
-/* mdw side: push one key. Drops the oldest entry (advances tail) if
- * the client isn't draining fast enough -- a stalled client shouldn't
- * be able to wedge the compositor's key delivery. */
-static inline void wm_key_ring_push(wm_key_ring_t *ring, const KeyboardEventData *k) {
+/* Same, for clients that only want presses (the original behaviour). A
+ * window that did NOT ask for WM_FLAG_KEY_RELEASES never has releases in its
+ * ring, so nothing changes for it. */
+static inline int wm_key_ring_pop(wm_key_ring_t *ring, KeyboardEventData *out) {
+    return wm_key_ring_pop_ex(ring, out, (int *)0);
+}
+
+/* mdw side: push one key event (released = 1 for a release). Drops the
+ * oldest entry (advances tail) if the client isn't draining fast enough --
+ * a stalled client shouldn't be able to wedge the compositor's key delivery. */
+static inline void wm_key_ring_push_ex(wm_key_ring_t *ring, const KeyboardEventData *k, int released) {
     uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_RELAXED);
     uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
     if (head - tail >= WM_KEY_RING_SIZE) {
         __atomic_store_n(&ring->tail, tail + 1, __ATOMIC_RELEASE); /* drop oldest */
     }
     ring->keys[head % WM_KEY_RING_SIZE] = *k;
+    ring->released[head % WM_KEY_RING_SIZE] = released ? 1 : 0;
     __atomic_store_n(&ring->head, head + 1, __ATOMIC_RELEASE);
+}
+
+/* mdw side: push a key press. */
+static inline void wm_key_ring_push(wm_key_ring_t *ring, const KeyboardEventData *k) {
+    wm_key_ring_push_ex(ring, k, 0);
 }
 
 /* -- Per-window mouse input ring -------------------------------------
@@ -139,6 +169,9 @@ static inline void wm_key_ring_push(wm_key_ring_t *ring, const KeyboardEventData
  *     leaves without having to poll.
  *   - Only the focused/raised window gets presses; a press also raises
  *     and focuses, exactly as before.
+ *   - WHEEL goes to the content window under the pointer (the lock
+ *     surface while locked), with sign convention >0 = up/away. WM drag/
+ *     resize gestures swallow it like moves.
  */
 #define WM_MOUSE_RING_SIZE 64
 
@@ -147,6 +180,12 @@ static inline void wm_key_ring_push(wm_key_ring_t *ring, const KeyboardEventData
 #define WM_MOUSE_UP     3
 #define WM_MOUSE_ENTER  4
 #define WM_MOUSE_LEAVE  5
+#define WM_MOUSE_WHEEL  6   /* wheel delta in event.wheel: >0 = up/away */
+#define WM_MOUSE_REL    7   /* captured window only (WM_CMD_SET_CAPTURE): x/y are the
+                               raw motion since the last event (+x right, +y down),
+                               not a position */
+#define WM_MOUSE_CAPTURE_LOST 8 /* mdw ended the capture itself (focus lost, lock,
+                               ...); the window is no longer captured */
 
 /* Button mask bits — same bit order the kernel's MouseEventData uses. */
 #define WM_MBTN_LEFT    0x1u
@@ -158,6 +197,7 @@ typedef struct {
     int32_t  x, y;     /* content-space position                            */
     uint32_t buttons;  /* full button mask AFTER this event                 */
     uint32_t changed;  /* DOWN/UP: which button(s) changed. 0 otherwise.    */
+    int32_t  wheel;    /* WHEEL: signed notches (>0 = up/away). 0 otherwise. */
 } wm_mouse_event_t;
 
 typedef struct {
@@ -335,6 +375,28 @@ static inline void wm_mouse_ring_push(wm_mouse_ring_t *ring, const wm_mouse_even
 /* Titlebar with no buttons at all (title + drag only). */
 #define WM_FLAG_NO_BUTTONS  (WM_FLAG_NO_MAXIMIZE | WM_FLAG_NO_MINIMIZE | WM_FLAG_NO_CLOSE)
 
+/* -- Shared GPU content surface -----------------------------------------
+ * WM_CMD_SET_SURFACE tells a GPU-capable compositor to sample the window's
+ * content from an exported GPU3D image BO (req.surface) instead of uploading
+ * the SHM buffer. The compositor imports the BO by share_id and validates
+ * geometry/format against the window's current content size. A compositor
+ * without this path (or a rejected request) answers success=0; the client
+ * keeps using the SHM buffer and CPU readback. */
+#define WM_CMD_SET_SURFACE 17
+
+/* -- Relative mouse capture ----------------------------------------------
+ * WM_CMD_SET_CAPTURE (req.win_id, req.flags = 1 capture / 0 release), for
+ * games and 3D views that need unbounded mouse look. Only the focused window
+ * can capture (success=0 otherwise). While captured mdw
+ *   - hides the cursor and leaves it where it was (it reappears there),
+ *   - sends WM_MOUSE_REL events (raw dx/dy in x/y) instead of MOVE,
+ *   - sends button DOWN/UP and wheel events to the window wherever the
+ *     pointer is, and keeps the window manager's own mouse handling quiet.
+ * mdw releases the capture by itself when the window closes, loses focus or
+ * the screen locks, and posts WM_MOUSE_CAPTURE_LOST so the client can update
+ * its state. A client should also release on Esc / pause. */
+#define WM_CMD_SET_CAPTURE 18
+
 /* -- Screen lock -------------------------------------------------------
  * WM_FLAG_LOCK creates the lock surface: a chrome-less window that covers the
  * whole screen (req.w/req.h are NOT a size, see the token below), is drawn
@@ -401,7 +463,16 @@ typedef struct {
                            checks so a crashed client's window gets reclaimed -- NOT a
                            security boundary, it's self-reported. 0 means "don't track". */
     uint32_t dock_edge;/* CREATE, WM_FLAG_DOCK only: WM_DOCK_EDGE_* */
-    char     title[64];/* CREATE only */
+    union {
+        char     title[64];/* CREATE only */
+        struct {
+            /* Split so the union keeps 4-byte alignment and wm_request_t
+             * stays 100 bytes; wm_response_t follows it in wm_shm_t. */
+            uint32_t surface_id_lo, surface_id_hi;/* GPU3D BO share_id */
+            uint32_t width, height, format;/* GPU3D_FMT_* */
+            uint32_t reserved[11];/* keep the union exactly 64 bytes */
+        } surface;         /* SET_SURFACE only */
+    };
 } wm_request_t;
 
 /* One entry in a WM_CMD_LIST_WINDOWS snapshot.
@@ -521,7 +592,7 @@ static inline void wm_ipc_set_state(wm_shm_t *shm, wm_slot_state_t s) {
  * setup. Returns NULL on failure (caller should treat like the old
  * userfs_register() failure path -- fatal for mdw). */
 static inline wm_shm_t *wm_ipc_create(void) {
-    int h = shm_open(WM_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT, 0644, sizeof(wm_shm_t));
+    int h = shm_open(WM_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT, 0666, sizeof(wm_shm_t));
     if (h < 0) return NULL;
     wm_shm_t *shm = (wm_shm_t *)mmap(NULL, sizeof(wm_shm_t), PROT_R | PROT_W, MAP_SHARED, h);
     if (shm == MAP_FAILED) return NULL;
@@ -590,6 +661,15 @@ static inline int wm_damage(wm_shm_t *mb, int win_id, int x, int y, int w, int h
     wm_request_t req; memset(&req, 0, sizeof(req));
     req.cmd = WM_CMD_DAMAGE; req.win_id = win_id;
     req.x = x; req.y = y; req.w = (uint32_t)w; req.h = (uint32_t)h;
+    wm_response_t resp;
+    if (wm_ipc_call(mb, &req, &resp, 3000) != 0) return -1;
+    return resp.success ? 0 : -1;
+}
+
+/* Capture (on=1) or release (on=0) the relative mouse. Returns 0 on success. */
+static inline int wm_set_capture(wm_shm_t *mb, int win_id, int on) {
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_SET_CAPTURE; req.win_id = win_id; req.flags = on ? 1u : 0u;
     wm_response_t resp;
     if (wm_ipc_call(mb, &req, &resp, 3000) != 0) return -1;
     return resp.success ? 0 : -1;
@@ -681,6 +761,22 @@ static inline int wm_resize(wm_shm_t *mb, int win_id, int w, int h, wm_response_
     wm_response_t local, *r = out_resp ? out_resp : &local;
     if (wm_ipc_call(mb, &req, r, 3000) != 0) return -1;
     return r->success ? 0 : -1;
+}
+
+/* Bind the window's content to a shared GPU3D image BO. Returns 0 when the
+ * compositor accepted it, -1 otherwise (caller keeps CPU readback path). */
+static inline int wm_set_surface(wm_shm_t *mb, int win_id, uint64_t surface_id,
+                                 uint32_t width, uint32_t height, uint32_t format) {
+    wm_request_t req; memset(&req, 0, sizeof(req));
+    req.cmd = WM_CMD_SET_SURFACE; req.win_id = win_id;
+    req.surface.surface_id_lo = (uint32_t)surface_id;
+    req.surface.surface_id_hi = (uint32_t)(surface_id >> 32);
+    req.surface.width = width;
+    req.surface.height = height;
+    req.surface.format = format;
+    wm_response_t resp;
+    if (wm_ipc_call(mb, &req, &resp, 3000) != 0) return -1;
+    return resp.success ? 0 : -1;
 }
 
 /* Raise + focus any window (restores it first if minimized). This is

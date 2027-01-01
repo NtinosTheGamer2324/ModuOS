@@ -3,17 +3,17 @@
 // userFS invoke() proved unreliable for this service, so requests travel
 // through a single-slot SHM mailbox, the same scheme netd uses.
 //
-// The mailbox carries no trustworthy caller identity: any process can map
-// the segment and write any field. Authorization therefore never depends on
-// who the caller claims to be. Every privileged command carries proof of
-// credentials (admin_user/admin_pass for a uid 0 account, or the target
-// user's current password), and LOGIN only reports the uid/gid; the client
-// applies them itself with setgid()/setuid(), so userctl never changes
-// another process's credentials.
+// The mailbox is an SHM_O_AUTH service: every client gets a private segment
+// (nobody else can read passwords or forge replies) and userctl learns the
+// caller's uid and capabilities from the kernel. Administrative commands need
+// CAP_USERADMIN, held by the caller or proven with an admin account's
+// password. LOGIN only reports uid/gid/caps; the client applies them itself
+// with setcred().
 //
 // Server (userctl):
-//   shm_open(UCTL_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL)
-//   mmap once, then answer UCTL_SLOT_REQUEST_PENDING with RESPONSE_READY.
+//   shm_open(UCTL_IPC_SHM_NAME, SHM_O_AUTH | O_RDWR | SHM_O_CREAT | SHM_O_EXCL)
+//   shm_accept() each client, mmap its segment, then answer
+//   UCTL_SLOT_REQUEST_PENDING with RESPONSE_READY.
 // Client:
 //   uctl_attach() once, then uctl_call() per request.
 
@@ -42,6 +42,8 @@ typedef enum {
                                /* No credentials: a login screen needs the names
                                 * before anyone has authenticated. Returns the
                                 * name only, never uid/gid/groups.              */
+    UCTL_CMD_GETCAPS     = 7,  /* arg_user                      -> caps        */
+    UCTL_CMD_SETCAPS     = 8,  /* arg_user, intarg = caps, [admin_*]           */
 } uctl_cmd_t;
 
 typedef struct {
@@ -58,6 +60,7 @@ typedef struct {
     int      status;             /* 0 on success, -errno otherwise */
     uint64_t uid;
     uint64_t gid;
+    uint64_t caps;               /* LOGIN, GETCAPS */
     char     name[UCTL_NAME_MAX];
     char     groups[UCTL_GROUPS_MAX];
 } uctl_response_t;
@@ -116,7 +119,7 @@ static inline int uctl_transition(uctl_shm_t *shm, uctl_slot_state_t from,
 
 /* Maps the service mailbox. Returns NULL when userctl is not running. */
 static inline uctl_shm_t *uctl_attach(void) {
-    int h = shm_open(UCTL_IPC_SHM_NAME, O_RDWR, 0, 0);
+    int h = shm_open(UCTL_IPC_SHM_NAME, O_RDWR | SHM_O_AUTH, 0, 0);
     if (h < 0) return NULL;
     void *m = mmap(NULL, sizeof(uctl_shm_t), PROT_R | PROT_W, MAP_SHARED, h);
     return (m == MAP_FAILED) ? NULL : (uctl_shm_t *)m;

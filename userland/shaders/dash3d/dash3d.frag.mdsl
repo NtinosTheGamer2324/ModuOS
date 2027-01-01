@@ -1,0 +1,54 @@
+shader fragment;
+
+in float3 v_n : 0;
+in float3 v_c : 1;
+in float  v_fog : 2;
+
+float hash2(float2 p) {
+    return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float noise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash2(i);
+    float b = hash2(i + float2(1.0, 0.0));
+    float c = hash2(i + float2(0.0, 1.0));
+    float d = hash2(i + float2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float3 sky_color(float3 ray, float wind) {
+    float3 dir = normalize(ray);
+    float h = max(dir.y, 0.0);
+    float3 c = mix(float3(0.72, 0.82, 0.88),
+                   float3(0.08, 0.27, 0.58), smoothstep(0.0, 0.88, h));
+
+    float2 uv = dir.xz / (h + 0.28);
+    uv = uv * 3.2 + float2(wind * 0.035, wind * 0.012);
+    float cloud = noise2(uv) * 0.68 + noise2(uv * 2.7) * 0.32;
+    float cover = smoothstep(0.57, 0.78, cloud) * smoothstep(0.04, 0.28, h);
+    c = mix(c, float3(0.91, 0.94, 0.96), cover * 0.72);
+
+    float sun = max(dot(dir, normalize(float3(-0.46, 0.36, 0.81))), 0.0);
+    c += float3(1.0, 0.73, 0.42) * pow(sun, 42.0) * 0.7;
+    c += float3(1.0, 0.78, 0.54) * pow(sun, 8.0) * 0.09;
+    return c;
+}
+
+void main() {
+    if (v_c.x > 5.5) {
+        color = float4(sky_color(v_n, v_c.y), 1.0);
+    } else {
+        float3 n = normalize(v_n);
+        float3 l = normalize(float3(-0.45, 0.85, -0.35));
+        float diff = max(dot(n, l), 0.0);
+        float3 c = v_c * (0.38 + 0.78 * diff);
+
+        float f = clamp(v_fog, 0.0, 1.0);
+        f = f * f;
+        c = mix(c, float3(0.57, 0.72, 0.82), f);
+        color = float4(c, 1.0);
+    }
+}

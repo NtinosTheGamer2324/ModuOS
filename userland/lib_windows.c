@@ -14,6 +14,7 @@ struct win {
     wm_shm_t       *mb;
     int             id;
     int             w, h;
+    int             cx0, cy0, cx1, cy1; /* clip rectangle, default full window */
     uint32_t       *px;
     size_t          px_size;
     char            shm_name[64];
@@ -108,6 +109,7 @@ static win_t *win_open_req(const wm_request_t *req, int w, int h) {
     win->mb = g_mb;
     win->id = resp.win_id;
     win->w = w; win->h = h;
+    win->cx1 = w; win->cy1 = h;
     win->px_size = (size_t)resp.shm_size;
     copy_str(win->shm_name, resp.shm_name, sizeof(win->shm_name));
     win->px   = (uint32_t *)map_shm(resp.shm_name, (size_t)resp.shm_size);
@@ -203,6 +205,7 @@ static void check_remap(win_t *w) {
                 w->px = np;
                 w->px_size = (size_t)info[i].shm_size;
                 w->w = info[i].w; w->h = info[i].h;
+                w->cx0 = 0; w->cy0 = 0; w->cx1 = w->w; w->cy1 = w->h;
                 copy_str(w->shm_name, info[i].shm_name, sizeof(w->shm_name));
                 win_event_t e; memset(&e, 0, sizeof(e));
                 e.type = WIN_EV_RESIZE; e.w = w->w; e.h = w->h;
@@ -237,9 +240,12 @@ int win_poll(win_t *w, win_event_t *ev) {
                 case WM_MOUSE_DOWN:  ev->type = WIN_EV_MOUSE_DOWN;  break;
                 case WM_MOUSE_UP:    ev->type = WIN_EV_MOUSE_UP;    break;
                 case WM_MOUSE_ENTER: ev->type = WIN_EV_MOUSE_ENTER; break;
-                default:             ev->type = WIN_EV_MOUSE_LEAVE; break;
+                case WM_MOUSE_LEAVE: ev->type = WIN_EV_MOUSE_LEAVE; break;
+                case WM_MOUSE_WHEEL: ev->type = WIN_EV_MOUSE_WHEEL; break;
+                default:             break;
             }
             ev->x = m.x; ev->y = m.y; ev->buttons = m.buttons; ev->button = m.changed;
+            ev->wheel = m.wheel;
             return 1;
         }
     }
@@ -256,22 +262,46 @@ int win_poll(win_t *w, win_event_t *ev) {
 
 /* ---- drawing ---- */
 
+void win_set_clip(win_t *w, int x, int y, int rw, int rh) {
+    if (!w) return;
+    int x1 = x + rw, y1 = y + rh;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > w->w) x = w->w;
+    if (y > w->h) y = w->h;
+    if (x1 < x) x1 = x;
+    if (y1 < y) y1 = y;
+    if (x1 > w->w) x1 = w->w;
+    if (y1 > w->h) y1 = w->h;
+    w->cx0 = x; w->cy0 = y; w->cx1 = x1; w->cy1 = y1;
+}
+
+void win_reset_clip(win_t *w) {
+    if (!w) return;
+    w->cx0 = 0; w->cy0 = 0; w->cx1 = w->w; w->cy1 = w->h;
+}
+
 void win_clear(win_t *w, uint32_t c) {
     if (!w || !w->px) return;
-    size_t n = (size_t)w->w * w->h;
-    for (size_t i = 0; i < n; i++) w->px[i] = c;
+    win_fill_rect(w, 0, 0, w->w, w->h, c);
 }
 
 void win_pixel(win_t *w, int x, int y, uint32_t c) {
-    if (!w || !w->px || x < 0 || y < 0 || x >= w->w || y >= w->h) return;
+    if (!w || !w->px) return;
+    if (x < w->cx0 || y < w->cy0 || x >= w->cx1 || y >= w->cy1) return;
     w->px[(size_t)y * w->w + x] = c;
 }
 
 void win_fill_rect(win_t *w, int x, int y, int rw, int rh, uint32_t c) {
-    if (!w || !w->px) return;
-    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = x + rw > w->w ? w->w : x + rw;
-    int y1 = y + rh > w->h ? w->h : y + rh;
+    if (!w || !w->px || rw <= 0 || rh <= 0) return;
+    int x0 = x < w->cx0 ? w->cx0 : x;
+    int y0 = y < w->cy0 ? w->cy0 : y;
+    int x1 = x + rw > w->cx1 ? w->cx1 : x + rw;
+    int y1 = y + rh > w->cy1 ? w->cy1 : y + rh;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w->w) x1 = w->w;
+    if (y1 > w->h) y1 = w->h;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = w->px + (size_t)yy * w->w;
         for (int xx = x0; xx < x1; xx++) row[xx] = c;

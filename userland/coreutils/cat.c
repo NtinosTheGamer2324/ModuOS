@@ -12,7 +12,8 @@ int md_main(long argc, char** argv)
     int fd = open(filename, O_RDONLY, 0);
         
     if (fd < 0) {
-        printf("cat: cannot open '%s': No such file or directory\n", filename);
+        printf("cat: cannot open '%s': %s\n", filename,
+               errno == EACCES ? "Permission denied" : "No such file or directory");
         return 1;
     }
 

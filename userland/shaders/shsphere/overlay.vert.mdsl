@@ -1,0 +1,11 @@
+shader vertex;
+
+in float2 pos;          // location 0: already in clip space
+in float2 uv;           // location 1
+
+out float2 v_uv;        // varying 0
+
+void main() {
+    position = float4(pos, 0.0, 1.0);
+    v_uv = uv;
+}

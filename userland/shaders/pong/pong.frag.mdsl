@@ -1,0 +1,59 @@
+shader fragment;
+
+// pong: two overhead lamps, ball shadow per pixel. Red channel of the colour:
+// +2 unlit (score), +4 table top, +8 floor, otherwise glossy.
+uniform float4 cam;
+uniform float4 yaw;
+uniform float4 proj;
+uniform float4 range;
+uniform float4 fx;      // last bounce x, z, age
+uniform float4 sun_v;
+uniform float4 sun_d;
+uniform float4 ball;    // xyz, w: heat
+
+in float3 v_n : 0;
+in float3 v_c : 1;
+in float3 v_w : 3;
+
+void main() {
+    float3 c = v_c;
+    float3 n = normalize(v_n);
+    float3 lamp = float3(0.0, 2.6, clamp(v_w.z, -0.9, 0.9));
+    float3 l = normalize(lamp - v_w);
+    float3 h = normalize(l + normalize(cam.xyz - v_w));
+    float ndl = max(dot(n, l), 0.0);
+    float ndh = max(dot(n, h), 0.0);
+    float spread = length(v_w.xz * float2(1.0, 0.6));
+    if (v_c.x > 7.5) {
+        c = float3(v_c.x - 8.0, v_c.y, v_c.z);
+        float2 q = abs(v_w.xz) - float2(0.76, 1.37);
+        float under = smoothstep(0.0, 0.7, length(max(q, float2(0.0, 0.0))));
+        float fade = clamp(1.4 - spread * 0.22, 0.1, 1.2);
+        float light = clamp(1.25 - spread * 0.11, 0.45, 1.15);
+        float grain = 0.94 + 0.06 * fract(sin(dot(floor(v_w.xz * 40.0), float2(12.9, 78.2))) * 437.5);
+        c = c * light * grain * (0.45 + 0.55 * under) + float3(1.0, 0.85, 0.8) * (pow(ndh, 12.0) * 0.12);
+    } else if (v_c.x > 3.5) {
+        c = float3(v_c.x - 4.0, v_c.y, v_c.z);
+        float height = max(ball.y, 0.0);
+        float d = length(v_w.xz - ball.xz);
+        float shade = smoothstep(0.015, 0.06 + height * 0.12, d);
+        float dark = clamp(0.65 - height * 0.5, 0.2, 0.65);
+        c = c * (0.55 + 0.6 * ndl) * (1.12 - 0.14 * spread) * (1.0 - dark * (1.0 - shade));
+        // the table mirrors the ball and the lamps
+        float3 r = reflect(normalize(v_w - cam.xyz), n);
+        float3 o = ball.xyz - v_w;
+        float along = max(dot(o, r), 0.0);
+        float miss = length(o - r * along);
+        float3 hot = mix(float3(0.9, 0.95, 1.0), float3(1.0, 0.4, 0.05), ball.w);
+        c = mix(c, hot, (1.0 - smoothstep(0.035, 0.05, miss)) * 0.5);
+        c = c + hot * (0.02 / (0.05 + d * d * 8.0)) * ball.w;
+        c = c + float3(0.8, 0.9, 1.0) * (pow(ndh, 90.0) * 0.45);
+        float wave = abs(length(v_w.xz - fx.xy) - fx.z * 0.8);
+        c = c + float3(0.5, 0.5, 0.5) * ((1.0 - smoothstep(0.004, 0.025, wave)) * clamp(1.0 - fx.z * 2.5, 0.0, 1.0));
+    } else if (v_c.x > 1.5) {
+        c = float3(v_c.x - 2.0, v_c.y, v_c.z);
+    } else {
+        c = v_c * (0.4 + 0.75 * ndl) + float3(1.0, 0.95, 0.85) * (pow(ndh, 60.0) * 0.5);
+    }
+    color = float4(clamp(c, 0.0, 1.0), 1.0);
+}

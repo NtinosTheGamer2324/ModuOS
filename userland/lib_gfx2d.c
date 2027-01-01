@@ -36,7 +36,7 @@
  * above 4 GiB are never silently truncated.  Internally the ring slot
  * blit_buf.handle field is already uint64_t (see mvc3.h).
  *
- * Copyright © 2025-2026 ModuOS Project Contributors — GPL v2.0
+ * Copyright © 2027 ModuOS Project Contributors — GPL v2.0
  */
 
 #include "libc/libc.h"
@@ -99,6 +99,26 @@ static int try_map_ring(gfx2d_t *g) {
 }
 
 /* ── Open / Close ──────────────────────────────────────────────────── */
+
+int gfx2d_set_tty(gfx2d_t *g, int vt) {
+    if (!g || g->fd < 0) return -EINVAL;
+
+    mvc3_set_target_tty_req_t req;
+    memset(&req, 0, sizeof(req));
+    mvc3_cmd_t cmd = vt < 0 ? MVC3_CMD_RELEASE_TARGET_TTY : MVC3_CMD_SET_TARGET_TTY;
+    hdr_init(&req.hdr, cmd, sizeof(req));
+    req.vt = vt < 0 ? 0 : vt;
+
+    int rc = write_full(g->fd, &req, sizeof(req));
+    if (rc != 0) return rc;
+
+    mvc3_set_target_tty_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    rc = read_full(g->fd, &resp, sizeof(resp));
+    if (rc != 0) return rc;
+    if (resp.hdr.magic != MVC3_MAGIC || resp.hdr.cmd != (uint32_t)cmd) return -EIO;
+    return resp.status;
+}
 
 int gfx2d_open(gfx2d_t *g) {
     if (!g) return -EINVAL;
@@ -182,6 +202,302 @@ int gfx2d_get_info(gfx2d_t *g, gfx2d_info_t *out) {
     memcpy(out->driver, resp.driver, sizeof(out->driver));
     out->driver[sizeof(out->driver) - 1] = 0;
     return 0;
+}
+
+int gfx2d_gpu3d_selftest(gfx2d_t *g, gfx2d_gpu3d_selftest_t *out) {
+    if (!g || !out) return -EINVAL;
+
+    mvc3_gpu3d_selftest_req_t req;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_SELFTEST, sizeof(req));
+
+    int rc = write_full(g->fd, &req, sizeof(req));
+    if (rc != 0) return rc;
+
+    mvc3_gpu3d_selftest_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    rc = read_full(g->fd, &resp, sizeof(resp));
+    if (rc != 0) return rc;
+    if (resp.hdr.magic != MVC3_MAGIC || resp.hdr.cmd != MVC3_CMD_GPU3D_SELFTEST)
+        return -EIO;
+
+    out->status         = resp.status;
+    out->ran_mask       = resp.ran_mask;
+    out->fail_mask      = resp.fail_mask;
+    out->jobs_submitted = resp.jobs_submitted;
+    out->last_fence     = resp.last_fence;
+    out->errors_total   = resp.errors_total;
+    return 0;
+}
+
+int gfx2d_gpu3d_shader_validate(gfx2d_t *g, uint32_t stage,
+                                const void *umcs, uint32_t module_bytes) {
+    if (!g || !umcs || !module_bytes ||
+        module_bytes > 4096u - sizeof(mvc3_gpu3d_shader_validate_req_t))
+        return -EINVAL;
+    uint32_t packet_bytes = (uint32_t)sizeof(mvc3_gpu3d_shader_validate_req_t) +
+                            module_bytes;
+    uint8_t *packet = (uint8_t *)malloc(packet_bytes);
+    if (!packet) return -ENOMEM;
+
+    mvc3_gpu3d_shader_validate_req_t *req =
+        (mvc3_gpu3d_shader_validate_req_t *)packet;
+    memset(packet, 0, packet_bytes);
+    hdr_init(&req->hdr, MVC3_CMD_GPU3D_SHADER_VALIDATE, packet_bytes);
+    req->stage = stage;
+    req->module_bytes = module_bytes;
+    memcpy(packet + sizeof(*req), umcs, module_bytes);
+    int rc = write_full(g->fd, packet, packet_bytes);
+    free(packet);
+    if (rc != 0) return rc;
+
+    mvc3_gpu3d_shader_validate_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    rc = read_full(g->fd, &resp, sizeof(resp));
+    if (rc != 0) return rc;
+    if (resp.hdr.magic != MVC3_MAGIC ||
+        resp.hdr.cmd != MVC3_CMD_GPU3D_SHADER_VALIDATE)
+        return -EIO;
+    return resp.status;
+}
+
+int gfx2d_gpu3d_render_demo(gfx2d_t *g, float angle_radians) {
+    if (!g) return -EINVAL;
+    mvc3_gpu3d_render_demo_req_t req;
+    memset(&req, 0, sizeof(req));
+    union { float f; uint32_t u; } angle = { .f = angle_radians };
+    req.angle_bits = angle.u;
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_RENDER_DEMO, sizeof(req));
+    int rc = write_full(g->fd, &req, sizeof(req));
+    if (rc != 0) return rc;
+
+    mvc3_gpu3d_render_demo_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    rc = read_full(g->fd, &resp, sizeof(resp));
+    if (rc != 0) return rc;
+    if (resp.hdr.magic != MVC3_MAGIC ||
+        resp.hdr.cmd != MVC3_CMD_GPU3D_RENDER_DEMO)
+        return -EIO;
+    return resp.status;
+}
+
+/* One request/response round trip. resp must start with mvc3_hdr_t. */
+static int g3d_call(gfx2d_t *g, const void *req, size_t req_len, uint32_t cmd,
+                    void *resp, size_t resp_len) {
+    int rc = write_full(g->fd, req, req_len);
+    if (rc != 0) return rc;
+    memset(resp, 0, resp_len);
+    rc = read_full(g->fd, resp, resp_len);
+    if (rc != 0) return rc;
+    const mvc3_hdr_t *h = (const mvc3_hdr_t *)resp;
+    if (h->magic != MVC3_MAGIC || h->cmd != cmd) return -EIO;
+    return 0;
+}
+
+int gfx2d_gpu3d_get_caps(gfx2d_t *g, gfx2d_gpu3d_caps_t *out) {
+    if (!g || !out) return -EINVAL;
+    mvc3_gpu3d_get_caps_req_t req;
+    mvc3_gpu3d_get_caps_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_GET_CAPS, sizeof(req));
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_GET_CAPS, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    out->abi_version = r.abi_version;   out->flags = r.flags;
+    out->max_texture_dim = r.max_texture_dim;
+    out->max_render_targets = r.max_render_targets;
+    out->max_vertex_attrs = r.max_vertex_attrs;
+    out->max_stream_dwords = r.max_stream_dwords;
+    out->max_bos = r.max_bos;           out->max_shaders = r.max_shaders;
+    out->max_bo_bytes = r.max_bo_bytes; out->vram_bytes = r.vram_bytes;
+    return 0;
+}
+
+int gfx2d_gpu3d_bo_create(gfx2d_t *g, const gfx2d_gpu3d_bo_desc_t *d,
+                          uint32_t *out_handle, uint32_t *out_pitch) {
+    if (!g || !d || !out_handle) return -EINVAL;
+    mvc3_gpu3d_bo_create_req_t req;
+    mvc3_gpu3d_bo_create_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_BO_CREATE, sizeof(req));
+    req.size_bytes = d->size_bytes; req.usage = d->usage;
+    req.placement = d->placement;   req.format = d->format;
+    req.width = d->width;           req.height = d->height;
+    req.mip_levels = 1;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_BO_CREATE, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    *out_handle = r.handle;
+    if (out_pitch) *out_pitch = r.pitch_bytes;
+    return 0;
+}
+
+int gfx2d_gpu3d_bo_map(gfx2d_t *g, uint32_t handle, void **out_addr,
+                       uint64_t *out_size, uint32_t *out_pitch) {
+    if (!g || !out_addr) return -EINVAL;
+    mvc3_gpu3d_handle_req_t req;
+    mvc3_gpu3d_bo_map_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_BO_MAP, sizeof(req));
+    req.handle = handle;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_BO_MAP, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    *out_addr = (void *)(uintptr_t)r.user_addr;
+    if (out_size) *out_size = r.size_bytes;
+    if (out_pitch) *out_pitch = r.pitch_bytes;
+    return 0;
+}
+
+static int g3d_status_cmd(gfx2d_t *g, uint32_t cmd, uint32_t handle) {
+    mvc3_gpu3d_handle_req_t req;
+    mvc3_gpu3d_status_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, (mvc3_cmd_t)cmd, sizeof(req));
+    req.handle = handle;
+    int rc = g3d_call(g, &req, sizeof(req), cmd, &r, sizeof(r));
+    return rc ? rc : r.status;
+}
+
+int gfx2d_gpu3d_bo_destroy(gfx2d_t *g, uint32_t handle) {
+    if (!g || !handle) return -EINVAL;
+    return g3d_status_cmd(g, MVC3_CMD_GPU3D_BO_DESTROY, handle);
+}
+
+int gfx2d_gpu3d_bo_dirty(gfx2d_t *g, uint32_t handle,
+                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    if (!g || !handle) return -EINVAL;
+    mvc3_gpu3d_bo_dirty_req_t req;
+    mvc3_gpu3d_status_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_BO_DIRTY, sizeof(req));
+    req.handle = handle; req.x0 = x0; req.y0 = y0; req.x1 = x1; req.y1 = y1;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_BO_DIRTY, &r, sizeof(r));
+    return rc ? rc : r.status;
+}
+
+int gfx2d_gpu3d_bo_export(gfx2d_t *g, uint32_t handle,
+                          gfx2d_gpu3d_bo_share_t *out) {
+    if (!g || !handle || !out) return -EINVAL;
+    mvc3_gpu3d_bo_export_req_t req;
+    mvc3_gpu3d_bo_export_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_BO_EXPORT, sizeof(req));
+    req.handle = handle;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_BO_EXPORT, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    out->share_id = r.share_id;
+    out->size_bytes = r.size_bytes;
+    out->usage = r.usage;
+    out->placement = r.placement;
+    out->format = r.format;
+    out->width = r.width;
+    out->height = r.height;
+    out->pitch_bytes = r.pitch_bytes;
+    return 0;
+}
+
+int gfx2d_gpu3d_bo_import(gfx2d_t *g, uint64_t share_id,
+                          uint32_t *out_handle, gfx2d_gpu3d_bo_share_t *out) {
+    if (!g || !share_id || !out_handle) return -EINVAL;
+    mvc3_gpu3d_bo_import_req_t req;
+    mvc3_gpu3d_bo_import_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_BO_IMPORT, sizeof(req));
+    req.share_id = share_id;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_BO_IMPORT, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    *out_handle = r.handle;
+    if (out) {
+        out->share_id = share_id;
+        out->size_bytes = r.size_bytes;
+        out->usage = r.usage;
+        out->placement = r.placement;
+        out->format = r.format;
+        out->width = r.width;
+        out->height = r.height;
+        out->pitch_bytes = r.pitch_bytes;
+    }
+    return 0;
+}
+
+int gfx2d_gpu3d_shader_create(gfx2d_t *g, uint32_t stage, const void *umcs,
+                              uint32_t bytes, uint32_t *out_handle) {
+    if (!g || !umcs || !bytes || !out_handle) return -EINVAL;
+    mvc3_gpu3d_shader_create_req_t req;
+    mvc3_gpu3d_shader_create_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_SHADER_CREATE, sizeof(req));
+    req.stage = stage; req.module_bytes = bytes;
+    req.module = (uint64_t)(uintptr_t)umcs;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_SHADER_CREATE, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    *out_handle = r.handle;
+    return 0;
+}
+
+int gfx2d_gpu3d_shader_destroy(gfx2d_t *g, uint32_t handle) {
+    if (!g || !handle) return -EINVAL;
+    return g3d_status_cmd(g, MVC3_CMD_GPU3D_SHADER_DESTROY, handle);
+}
+
+int gfx2d_gpu3d_submit(gfx2d_t *g, const uint32_t *stream, uint32_t dwords,
+                       const uint32_t *bo_handles, uint32_t nbo,
+                       const uint32_t *shader_handles, uint32_t nshaders,
+                       uint64_t *out_fence) {
+    if (!g || !stream || !dwords || !out_fence) return -EINVAL;
+    mvc3_gpu3d_submit_req_t req;
+    mvc3_gpu3d_submit_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_SUBMIT, sizeof(req));
+    req.stream = (uint64_t)(uintptr_t)stream;
+    req.bo_list = (uint64_t)(uintptr_t)bo_handles;
+    req.shader_list = (uint64_t)(uintptr_t)shader_handles;
+    req.stream_dwords = dwords; req.bo_count = nbo; req.shader_count = nshaders;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_SUBMIT, &r, sizeof(r));
+    if (rc) return rc;
+    if (r.status) return r.status;
+    *out_fence = r.fence;
+    return 0;
+}
+
+static int g3d_fence_cmd(gfx2d_t *g, uint64_t fence, uint64_t timeout_ms, uint32_t flags) {
+    mvc3_gpu3d_fence_wait_req_t req;
+    mvc3_gpu3d_status_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_FENCE_WAIT, sizeof(req));
+    req.fence = fence; req.timeout_ms = timeout_ms; req.flags = flags;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_FENCE_WAIT, &r, sizeof(r));
+    return rc ? rc : r.status;
+}
+
+int gfx2d_gpu3d_fence_wait(gfx2d_t *g, uint64_t fence, uint64_t timeout_ms) {
+    if (!g) return -EINVAL;
+    return g3d_fence_cmd(g, fence, timeout_ms, 0);
+}
+
+int gfx2d_gpu3d_fence_poll(gfx2d_t *g, uint64_t fence) {
+    if (!g) return -EINVAL;
+    int rc = g3d_fence_cmd(g, fence, 0, MVC3_FENCE_POLL);
+    if (rc == 0) return 1;
+    if (rc == -110) return 0;
+    return rc;
+}
+
+int gfx2d_gpu3d_present(gfx2d_t *g, uint32_t handle, uint32_t sx, uint32_t sy,
+                        uint32_t w, uint32_t h, uint32_t dx, uint32_t dy) {
+    if (!g || !handle) return -EINVAL;
+    mvc3_gpu3d_present_req_t req;
+    mvc3_gpu3d_status_resp_t r;
+    memset(&req, 0, sizeof(req));
+    hdr_init(&req.hdr, MVC3_CMD_GPU3D_PRESENT, sizeof(req));
+    req.handle = handle; req.src_x = sx; req.src_y = sy; req.w = w; req.h = h;
+    req.dst_x = dx; req.dst_y = dy;
+    int rc = g3d_call(g, &req, sizeof(req), MVC3_CMD_GPU3D_PRESENT, &r, sizeof(r));
+    return rc ? rc : r.status;
 }
 
 /* ── Internal: enqueue one draw slot ──────────────────────────────── */
@@ -571,4 +887,101 @@ int gfx2d_cursor_show(gfx2d_t *g, int visible) {
     hdr_init(&pkt.hdr, MVC3_CMD_CURSOR_SHOW, sizeof(pkt));
     pkt.visible = visible ? 1u : 0u;
     return write_full(g->fd, &pkt, sizeof(pkt));
+}
+
+/* ── Compute ─────────────────────────────────────────────────────────── */
+
+int gfx2d_compute_supported(gfx2d_t *g) {
+    gfx2d_gpu3d_caps_t c;
+    int rc = gfx2d_gpu3d_get_caps(g, &c);
+    if (rc) return rc;
+    return (c.flags & GPU3D_CAPF_COMPUTE) ? 1 : 0;
+}
+
+static int compute_buffer(gfx2d_t *g, uint64_t bytes, uint32_t usage,
+                          uint32_t *out_handle, void **out_ptr, uint64_t *out_size) {
+    if (!g || !bytes || !out_handle || !out_ptr) return -EINVAL;
+    gfx2d_gpu3d_bo_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.size_bytes = bytes;
+    d.usage = usage | GPU3D_BO_CPU_MAP;
+    uint32_t h = 0;
+    int rc = gfx2d_gpu3d_bo_create(g, &d, &h, NULL);
+    if (rc) return rc;
+    void *p = NULL;
+    uint64_t sz = 0;
+    rc = gfx2d_gpu3d_bo_map(g, h, &p, &sz, NULL);
+    if (rc) {
+        gfx2d_gpu3d_bo_destroy(g, h);
+        return rc;
+    }
+    *out_handle = h;
+    *out_ptr = p;
+    if (out_size) *out_size = sz;
+    return 0;
+}
+
+int gfx2d_compute_buffer_create(gfx2d_t *g, uint64_t bytes, uint32_t flags,
+                                uint32_t *out_handle, void **out_ptr,
+                                uint64_t *out_size) {
+    return compute_buffer(g, bytes, GPU3D_BO_STORAGE | (flags & GPU3D_BO_DIRTY_TRACKED),
+                          out_handle, out_ptr, out_size);
+}
+
+int gfx2d_compute_constants_create(gfx2d_t *g, uint64_t bytes, uint32_t *out_handle,
+                                   void **out_ptr) {
+    return compute_buffer(g, bytes, GPU3D_BO_CONSTANT, out_handle, out_ptr, NULL);
+}
+
+int gfx2d_compute_shader_create(gfx2d_t *g, const void *umcs, uint32_t bytes,
+                                uint32_t *out_handle) {
+    return gfx2d_gpu3d_shader_create(g, GPU3D_STAGE_COMPUTE, umcs, bytes, out_handle);
+}
+
+int gfx2d_compute_dispatch(gfx2d_t *g, const gfx2d_compute_dispatch_t *d,
+                           uint64_t *out_fence) {
+    if (!g || !d || !d->shader || !out_fence || !d->groups_x || !d->groups_y || !d->groups_z)
+        return -EINVAL;
+
+    uint32_t bos[GFX2D_COMPUTE_SLOTS + 1];
+    uint32_t nbo = 0;
+    uint32_t stream[GFX2D_COMPUTE_SLOTS * 6 + 6 + 3 + 4];
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < GFX2D_COMPUTE_SLOTS; i++) {
+        const gfx2d_compute_binding_t *b = &d->storage[i];
+        if (!b->buffer) continue;
+        bos[nbo] = b->buffer;
+        stream[n++] = GPU3D_CMD_HDR(GPU3D_OP_SET_STORAGE_BUFFER, 6);
+        stream[n++] = i;
+        stream[n++] = nbo++;
+        stream[n++] = b->offset;
+        stream[n++] = b->size;
+        stream[n++] = b->writable ? GPU3D_STORAGE_WRITE : 0u;
+    }
+    if (d->constants) {
+        bos[nbo] = d->constants;
+        stream[n++] = GPU3D_CMD_HDR(GPU3D_OP_SET_CONSTANT_BUFFER, 6);
+        stream[n++] = GPU3D_STAGE_COMPUTE;
+        stream[n++] = 0;
+        stream[n++] = nbo++;
+        stream[n++] = 0;
+        stream[n++] = d->constants_size;
+    }
+    stream[n++] = GPU3D_CMD_HDR(GPU3D_OP_BIND_SHADER, 3);
+    stream[n++] = GPU3D_STAGE_COMPUTE;
+    stream[n++] = 0;
+    stream[n++] = GPU3D_CMD_HDR(GPU3D_OP_DISPATCH, 4);
+    stream[n++] = d->groups_x;
+    stream[n++] = d->groups_y;
+    stream[n++] = d->groups_z;
+    return gfx2d_gpu3d_submit(g, stream, n, bos, nbo, &d->shader, 1, out_fence);
+}
+
+int gfx2d_compute_run(gfx2d_t *g, const gfx2d_compute_dispatch_t *d,
+                      uint64_t timeout_ms) {
+    uint64_t fence = 0;
+    int rc = gfx2d_compute_dispatch(g, d, &fence);
+    if (rc) return rc;
+    return gfx2d_gpu3d_fence_wait(g, fence, timeout_ms);
 }

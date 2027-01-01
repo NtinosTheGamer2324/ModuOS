@@ -394,12 +394,13 @@ static void urs_pty_set_winsize(int master, uint16_t rows, uint16_t cols) {
 // privilege setuid gives up.
 static __attribute__((noreturn)) void urs_shell_child(const char *slave,
                                                       const char *user,
-                                                      int uid, int gid) {
+                                                      int uid, int gid,
+                                                      uint64_t caps) {
     if (setsid() < 0) _exit(2);
     int slave_fd = open(slave, O_RDWR, 0);
     if (slave_fd < 0) _exit(3);
     if (tty_set_ctty(slave_fd) < 0) _exit(4);
-    if (setgid(gid) != 0 || setuid(uid) != 0) _exit(126);
+    if (setcred(uid, gid, caps) != 0) _exit(126);
 
     char env_user[48], env_logname[52];
     snprintf(env_user, sizeof(env_user), "USER=%s", user);
@@ -411,7 +412,8 @@ static __attribute__((noreturn)) void urs_shell_child(const char *slave,
 }
 
 static int urs_shell_spawn(urs_shell_t *sh, const char *user, int uid,
-                           int gid, uint16_t rows, uint16_t cols) {
+                           int gid, uint64_t caps, uint16_t rows,
+                           uint16_t cols) {
     char slave[32];
     sh->master = -1;
     sh->pid = -1;
@@ -425,7 +427,7 @@ static int urs_shell_spawn(urs_shell_t *sh, const char *user, int uid,
         close(master);
         return -1;
     }
-    if (pid == 0) urs_shell_child(slave, user, uid, gid);
+    if (pid == 0) urs_shell_child(slave, user, uid, gid, caps);
 
     int one = 1;
     tty_ioctl(master, TTY_IOC_NONBLOCK, &one, sizeof(one));
@@ -612,7 +614,7 @@ static urs_end_t urs_serve(int sock, int listener, const sock_addr_t *peer) {
     }
 
     printf("ursd: login ok: %s (uid %d)\n", auth.user, (int)resp.uid);
-    if (urs_shell_spawn(&sh, auth.user, (int)resp.uid, (int)resp.gid,
+    if (urs_shell_spawn(&sh, auth.user, (int)resp.uid, (int)resp.gid, resp.caps,
                         auth.rows, auth.cols) != 0) {
         printf("ursd: cannot start shell (pty or fork failed)\n");
         urs_send_error(sock, URS_ERR_INTERNAL, "cannot start shell");
@@ -672,8 +674,8 @@ int md_main(long argc, char **argv) {
     (void)argc;
     (void)argv;
 
-    if (geteuid() != 0) {
-        printf("ursd: must run as root to switch to the login user\n");
+    if (!(capget() & CAP_SETUID)) {
+        printf("ursd: needs CAP_SETUID to switch to the login user\n");
         return 1;
     }
     if (urs_check_interface() != 0) return 1;

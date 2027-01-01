@@ -99,4 +99,16 @@ static inline int vt_get_active(void) {
     return r < 0 ? -1 : (int)st.active;
 }
 
+static inline int vt_graphics_ioctl(int vt, uint32_t cmd) {
+    int fd = open("$/dev/tty0", O_RDWR, 0);
+    if (fd < 0) return -1;
+    int32_t v = vt;
+    int r = tty_ioctl(fd, cmd, &v, sizeof v);
+    close(fd);
+    return r;
+}
+/* Acquire/release graphics ownership of a VT (1-based; 0 = tty0's own VT). */
+static inline int vt_acquire_graphics(int vt) { return vt_graphics_ioctl(vt, VT_IOC_ACQUIRE_GRAPHICS); }
+static inline int vt_release_graphics(int vt) { return vt_graphics_ioctl(vt, VT_IOC_RELEASE_GRAPHICS); }
+
 #endif

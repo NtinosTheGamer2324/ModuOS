@@ -8,7 +8,7 @@
 #include "lib_guitk.h"
 
 /* USER CODE BEGIN includes */
-#include "lib_cfg.h"
+#include "reg.h"
 /* USER CODE END includes */
 
 static tk_ui_t *ui;
@@ -158,8 +158,8 @@ int md_main(long argc, char **argv)
     
     /* USER CODE BEGIN init */
     config_file_t cfg;
-    if (OpenFile("/ModuOS/System64/system.cfg", &cfg) == 0) {
-        GetStringValue("System", "path", &cfg, cached_path, sizeof(cached_path));
+    if (reg_open(&cfg) == 0) {
+        GetStringValue(REG_KEY_ENVIRONMENT, "path", &cfg, cached_path, sizeof(cached_path));
         CloseFile(&cfg);
     }
     /* USER CODE END init */

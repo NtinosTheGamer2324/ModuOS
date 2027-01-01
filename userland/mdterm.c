@@ -9,7 +9,7 @@
  * Sections: term_* emulator core, ren_* renderer, shell_* pty child,
  * wmc_* mdw window client, key_* input translation, app_* main loop.
  *
- * Copyright (c) 2026 New Technologies Software - GPL v2.0
+ * Copyright (c) 2027 New Technologies Software - GPL v2.0
  */
 
 #include "libc/libc.h"
@@ -1250,7 +1250,9 @@ static int wmc_open(void) {
     wmc.keys_size = (size_t)resp.key_shm_size;
     wmc.keys = (wm_key_ring_t *)wmc_map(resp.key_shm_name, wmc.keys_size);
     if (!wmc.pixels || !wmc.keys) {
-        printf("mdterm: couldn't map window buffers\n");
+        printf("mdterm: couldn't map window buffers (pixels=%s '%s' %lu, keys=%s '%s' %lu)\n",
+               wmc.pixels ? "ok" : "FAIL", resp.shm_name, (unsigned long)resp.shm_size,
+               wmc.keys ? "ok" : "FAIL", resp.key_shm_name, (unsigned long)resp.key_shm_size);
         return -1;
     }
     util_copy_str(wmc.shm_name, sizeof(wmc.shm_name), resp.shm_name);

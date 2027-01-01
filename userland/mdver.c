@@ -6,7 +6,7 @@
 #include "libc/string.h"
 #include "windows.h"
 #include "lib_guitk.h"
-#include "lib_cfg.h"
+#include "reg.h"
 
 static tk_ui_t *ui;
 static tk_widget_t *img;
@@ -72,13 +72,13 @@ int md_main(long argc, char **argv)
 
     config_file_t cfg;
 
-    if (OpenFile("/ModuOS/System64/system.cfg", &cfg) != 0) {
-        printf("Could not open /ModuOS/System64/system.cfg");
+    if (reg_open(&cfg) != 0) {
+        printf("Could not open " REG_FILE);
         return -1;
     }
 
-    if (GetStringValue("General", "OSVersion", &cfg, osver, sizeof(osver)) != 0 )    { printf("Could not get OSVersion"); CloseFile(&cfg); return -1; }
-    if (GetStringValue("General", "KernelVersion", &cfg, kver, sizeof(kver)) != 0)  { printf("Could not get KVersion");CloseFile(&cfg); return -1; }
+    if (GetStringValue(REG_KEY_VERSION, "OSVersion", &cfg, osver, sizeof(osver)) != 0 )    { printf("Could not get OSVersion"); CloseFile(&cfg); return -1; }
+    if (GetStringValue(REG_KEY_VERSION, "KernelVersion", &cfg, kver, sizeof(kver)) != 0)  { printf("Could not get KVersion");CloseFile(&cfg); return -1; }
     CloseFile(&cfg);
     snprintf(ltxt, sizeof(ltxt), "Version: %s (Kernel mdsys-%s)", osver, kver);
 

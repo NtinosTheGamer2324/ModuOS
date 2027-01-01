@@ -1,0 +1,7 @@
+shader fragment;
+
+in float4 v_c : 0;
+
+void main() {
+    color = v_c;
+}

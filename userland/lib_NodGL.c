@@ -4,7 +4,7 @@
 // This is an independent, clean-room implementation using common graphics
 // programming patterns. No proprietary code or algorithms were used.
 //
-// Copyright © 2025-2026 New Technologies Software.
+// Copyright © 2027 New Technologies Software.
 // Licensed under GPL v2.0 - See LICENSE.md
 //
 // PERFORMANCE NOTES:

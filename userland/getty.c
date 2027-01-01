@@ -2,6 +2,7 @@
  * getty.c - attach a login session to a virtual console.
  *
  * getty <N|/path>      e.g.  getty 2     (runs on $/dev/tty2)
+ * getty <N> --nologin   DEBUG ONLY: start the shell directly, without login
  *
  * Like Linux getty: become a session leader, open the tty, make it the
  * controlling terminal, point fd 0/1/2 at it and exec /Apps/login.sqr.
@@ -15,6 +16,7 @@
 
 #define LOGIN_PATH     "/Apps/login.sqr"
 #define GUI_LOGIN_PATH "/Apps/mdwlogon.sqr"
+#define SHELL_PATH     "/Apps/zenith5.1.sqr"
 
 static void build_path(char *out, size_t sz, const char *arg) {
     if (arg[0] >= '1' && arg[0] <= '9' && arg[1] == 0) {
@@ -32,12 +34,16 @@ static void build_path(char *out, size_t sz, const char *arg) {
 int md_main(long argc, char **argv) {
     if (argc < 2) { printf("usage: getty <vt-number|device> [--gui]\n"); return 1; }
 
-    /* Check for --gui flag in arguments */
+    /* Check for --gui / --nologin flags in arguments */
     const char *login_path = LOGIN_PATH;
     for (int i = 2; i < argc; i++) {
         if (argv[i] && argv[i][0] == '-' && argv[i][1] == '-' && 
             argv[i][2] == 'g' && argv[i][3] == 'u' && argv[i][4] == 'i' && argv[i][5] == '\0') {
             login_path = GUI_LOGIN_PATH;
+            break;
+        }
+        if (argv[i] && strcmp(argv[i], "--nologin") == 0) {
+            login_path = SHELL_PATH;
             break;
         }
     }

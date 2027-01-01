@@ -1,0 +1,11 @@
+shader vertex;
+
+in float2 pos : 0;      // already in clip space
+in float4 col : 1;      // rgba
+
+out float4 v_c : 0;
+
+void main() {
+    position = float4(pos, 0.0, 1.0);
+    v_c = col;
+}

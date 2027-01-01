@@ -15,14 +15,29 @@
  * Hash table lives in font->hash_buckets / font->hash_size.
  * Each bucket stores a pointer to the fnt_glyph_t (NULL = empty).
  * Collision resolution: linear probing.
- * Load factor cap: 0.65  (table is sized to 2× glyph_count, rounded up
- * to the next power of two, so worst-case load ≈ 0.5).
+ * Load factor cap: 0.65  (table is sized to 2x glyph_count, rounded up
+ * to the next power of two, so worst-case load ~ 0.5).
+ *
+ * File format:
+ *   FNT1 (v1): magic | u16 version=1 | u16 name_len | name | u16 gw | u16 gh
+ *              | u16 baseline | u32 glyph_count | glyphs (bitmap)
+ *   FNT1 (v2): magic | u16 version=2 | u8 FONTTYPE | u16 name_len | name | ...
+ *              FONTTYPE: 0 = BITMAP, 1 = VECTOR
+ *
+ *   BITMAP glyph: u32 cp | u16 width | u16 bw | u16 bh | ceil(bw*bh/8) bytes
+ *   VECTOR glyph: u32 cp | u16 width | u16 contour_count |
+ *                 contours { u16 point_count | u8 flags |
+ *                            points { i16 x | i16 y | u8 flags } }
  * ----------------------------------------------------------------------- */
 
 #define HASH_LOAD_NUM  2   /* table_size = glyph_count * HASH_LOAD_NUM */
 
 static uint32_t read_u16_le(const uint8_t *p) {
     return (uint32_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static int16_t read_i16_le(const uint8_t *p) {
+    return (int16_t)read_u16_le(p);
 }
 
 static uint32_t read_u32_le(const uint8_t *p) {
@@ -84,15 +99,29 @@ fnt_font_t *fnt_load_font(const void *data, size_t size) {
     if (!font) return NULL;
     memset(font, 0, sizeof(fnt_font_t));
 
-    font->header.magic[0] = p[0];
-    font->header.magic[1] = p[1];
-    font->header.magic[2] = p[2];
-    font->header.magic[3] = p[3];
+    memcpy(font->header.magic, p, 4);
     p += 4;
 
     if (p + 2 > end) goto error;
     font->header.version = (uint16_t)read_u16_le(p);
     p += 2;
+
+    if (font->header.version < 1 || font->header.version > FNT_VERSION) {
+        printf("[FNT] Error: Unsupported version %u\n", font->header.version);
+        goto error;
+    }
+
+    /* v2+: font type byte. v1: always bitmap. */
+    font->header.font_type = FNT_TYPE_BITMAP;
+    if (font->header.version >= 2) {
+        if (p + 1 > end) goto error;
+        font->header.font_type = *p++;
+        if (font->header.font_type != FNT_TYPE_BITMAP &&
+            font->header.font_type != FNT_TYPE_VECTOR) {
+            printf("[FNT] Error: Unknown font type %u\n", font->header.font_type);
+            goto error;
+        }
+    }
 
     if (p + 2 > end) goto error;
     uint16_t name_len = (uint16_t)read_u16_le(p);
@@ -110,9 +139,10 @@ fnt_font_t *fnt_load_font(const void *data, size_t size) {
     font->header.glyph_height = (uint16_t)read_u16_le(p); p += 2;
     font->header.baseline     = (uint16_t)read_u16_le(p); p += 2;
 
-    printf("[FNT] Font metrics: %ux%u, baseline %u\n",
-           font->header.glyph_width,
-           font->header.glyph_height,
+    printf("[FNT] v%u %s font, metrics: %ux%u, baseline %u\n",
+           font->header.version,
+           font->header.font_type == FNT_TYPE_VECTOR ? "VECTOR" : "BITMAP",
+           font->header.glyph_width, font->header.glyph_height,
            font->header.baseline);
 
     if (p + 4 > end) goto error;
@@ -132,26 +162,60 @@ fnt_font_t *fnt_load_font(const void *data, size_t size) {
     memset(font->glyphs, 0, sizeof(fnt_glyph_t) * font->header.glyph_count);
 
     for (uint32_t i = 0; i < font->header.glyph_count; i++) {
-        if (p + 10 > end) goto error;
+        fnt_glyph_t *g = &font->glyphs[i];
 
-        font->glyphs[i].codepoint     = read_u32_le(p); p += 4;
-        font->glyphs[i].width         = (uint16_t)read_u16_le(p); p += 2;
-        font->glyphs[i].bitmap_width  = (uint16_t)read_u16_le(p); p += 2;
-        font->glyphs[i].bitmap_height = (uint16_t)read_u16_le(p); p += 2;
+        if (p + 6 > end) goto error;
+        g->codepoint = read_u32_le(p); p += 4;
+        g->width     = (uint16_t)read_u16_le(p); p += 2;
 
-        size_t bitmap_bytes = ((size_t)font->glyphs[i].bitmap_width *
-                               (size_t)font->glyphs[i].bitmap_height + 7) / 8;
+        if (font->header.font_type == FNT_TYPE_BITMAP) {
+            if (p + 4 > end) goto error;
+            g->bitmap_width  = (uint16_t)read_u16_le(p); p += 2;
+            g->bitmap_height = (uint16_t)read_u16_le(p); p += 2;
 
-        if (p + bitmap_bytes > end) goto error;
+            size_t bitmap_bytes = ((size_t)g->bitmap_width *
+                                   (size_t)g->bitmap_height + 7) / 8;
+            if (p + bitmap_bytes > end) goto error;
 
-        font->glyphs[i].bitmap = (uint8_t *)malloc(bitmap_bytes);
-        if (!font->glyphs[i].bitmap) goto error;
-        memcpy(font->glyphs[i].bitmap, p, bitmap_bytes);
-        p += bitmap_bytes;
+            g->bitmap = (uint8_t *)malloc(bitmap_bytes ? bitmap_bytes : 1);
+            if (!g->bitmap) goto error;
+            memcpy(g->bitmap, p, bitmap_bytes);
+            p += bitmap_bytes;
+        } else {
+            if (p + 2 > end) goto error;
+            g->contour_count = (uint16_t)read_u16_le(p); p += 2;
 
-        /* ASCII fast cache (unchanged) */
-        if (font->glyphs[i].codepoint < 128)
-            font->ascii_cache[font->glyphs[i].codepoint] = &font->glyphs[i];
+            if (g->contour_count) {
+                g->contours = (fnt_vcontour_t *)malloc(
+                                  sizeof(fnt_vcontour_t) * g->contour_count);
+                if (!g->contours) { g->contour_count = 0; goto error; }
+                memset(g->contours, 0,
+                       sizeof(fnt_vcontour_t) * g->contour_count);
+            }
+
+            for (uint16_t c = 0; c < g->contour_count; c++) {
+                fnt_vcontour_t *vc = &g->contours[c];
+                if (p + 3 > end) goto error;
+                vc->point_count = (uint16_t)read_u16_le(p); p += 2;
+                vc->flags       = *p++;
+
+                if (p + (size_t)vc->point_count * 5 > end) goto error;
+                if (vc->point_count) {
+                    vc->points = (fnt_vpoint_t *)malloc(
+                                     sizeof(fnt_vpoint_t) * vc->point_count);
+                    if (!vc->points) goto error;
+                }
+                for (uint16_t k = 0; k < vc->point_count; k++) {
+                    vc->points[k].x     = read_i16_le(p); p += 2;
+                    vc->points[k].y     = read_i16_le(p); p += 2;
+                    vc->points[k].flags = *p++;
+                }
+            }
+        }
+
+        /* ASCII fast cache */
+        if (g->codepoint < 128)
+            font->ascii_cache[g->codepoint] = g;
     }
 
     /* Build O(1) hash table for non-ASCII codepoints */
@@ -178,9 +242,17 @@ void fnt_free_font(fnt_font_t *font) {
         free(font->header.name);
 
     if (font->glyphs) {
-        for (uint32_t i = 0; i < font->header.glyph_count; i++)
-            if (font->glyphs[i].bitmap)
-                free(font->glyphs[i].bitmap);
+        for (uint32_t i = 0; i < font->header.glyph_count; i++) {
+            fnt_glyph_t *g = &font->glyphs[i];
+            if (g->bitmap)
+                free(g->bitmap);
+            if (g->contours) {
+                for (uint16_t c = 0; c < g->contour_count; c++)
+                    if (g->contours[c].points)
+                        free(g->contours[c].points);
+                free(g->contours);
+            }
+        }
         free(font->glyphs);
     }
 

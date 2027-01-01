@@ -1,0 +1,38 @@
+shader vertex;
+
+// racer3d camera: positions are in world space, so static geometry can stay
+// in a buffer on the GPU. Also gives each vertex its place in the shadow map.
+uniform float4 cam;     // xyz = camera position
+uniform float4 yaw;     // x, y = camera heading (x, z)
+uniform float4 proj;    // x = cos(pitch), y = sin(pitch), z = focal / aspect, w = focal
+uniform float4 range;   // x = near, y = far
+uniform float4 sun_u;   // world -> shadow map: xyz . pos + w
+uniform float4 sun_v;
+uniform float4 sun_d;
+
+in float3 pos : 0;
+in float3 nrm : 1;
+in float3 col : 2;
+
+out float3 v_n : 0;
+out float3 v_c : 1;
+out float  v_fog : 2;
+out float3 v_w : 3;
+out float3 v_s : 4;
+
+void main() {
+    float3 d = pos - cam.xyz;
+    float hx = d.x * yaw.y - d.z * yaw.x;
+    float hz = d.x * yaw.x + d.z * yaw.y;
+    float vy = d.y * proj.x + hz * proj.y;
+    float vz = hz * proj.x - d.y * proj.y;
+    float depth = (vz - range.x) * range.y / (range.y - range.x);
+    position = float4(hx * proj.z, vy * proj.w, depth, vz);
+
+    v_n = nrm;
+    v_c = col;
+    v_fog = vz / range.y;
+    v_w = pos;
+    v_s = float3(dot(pos, sun_u.xyz) + sun_u.w, dot(pos, sun_v.xyz) + sun_v.w,
+                 dot(pos, sun_d.xyz) + sun_d.w);
+}

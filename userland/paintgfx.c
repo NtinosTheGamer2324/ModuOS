@@ -623,7 +623,7 @@ int md_main(long argc, char **argv) {
 
     if (gfx2d_open(&cur_gfx) == 0) {
         gfx2d_info_t gi; memset(&gi, 0, sizeof(gi));
-        if (gfx2d_get_info(&cur_gfx, &gi) == 0 && (gi.caps & VIDEOCTL2_CAP_HW_CURSOR) && have_arrow) {
+        if (gfx2d_get_info(&cur_gfx, &gi) == 0 && (gi.caps & (1u << 3) /* SQRM_GPU_CAP_HW_CURSOR */) && have_arrow) {
             uint32_t argb[CURSOR_W * CURSOR_H];
             cursor_rgba_to_argb8888(&cur_arrow, argb);
             if (gfx2d_cursor_set(&cur_gfx, CURSOR_W, CURSOR_H, 0, 0, argb) == 0) {

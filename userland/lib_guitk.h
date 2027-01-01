@@ -95,6 +95,9 @@ typedef int (*tk_event_cb_t)(tk_widget_t *w, const win_event_t *ev, void *user);
 /* called once per frame from tk_ui_run() */
 typedef void (*tk_idle_cb_t)(tk_ui_t *ui, void *user);
 
+/* right click on a widget: x,y are WINDOW coordinates, ready for tk_popup_menu() */
+typedef void (*tk_context_cb_t)(tk_widget_t *w, int x, int y, void *user);
+
 /* popup menu: id = index of the chosen item. Called after the popup closed. */
 typedef void (*tk_menu_cb_t)(tk_ui_t *ui, int id, void *user);
 
@@ -103,6 +106,12 @@ typedef void (*tk_menu_cb_t)(tk_ui_t *ui, int id, void *user);
 #define TK_MB_OK_CANCEL     1
 #define TK_MB_YES_NO        2
 #define TK_MB_YES_NO_CANCEL 3
+/* OR one of these into the button set to show an icons.ilib icon */
+#define TK_MB_ICONERROR    0x10
+#define TK_MB_ICONWARNING  0x20
+#define TK_MB_ICONINFO     0x30
+#define TK_MB_ICONQUESTION 0x40
+#define TK_MB_ICONSUCCESS  0x50
 #define TK_ID_OK      1
 #define TK_ID_CANCEL  2
 #define TK_ID_YES     3
@@ -283,6 +292,15 @@ void         tk_set_activate(tk_widget_t *w, tk_cb_t cb);
 void         tk_focus(tk_widget_t *w);
 void         tk_invalidate(tk_widget_t *w);                                       /* repaint (canvas) */
 void         tk_widget_rect(tk_widget_t *w, int *x, int *y, int *width, int *height); /* window coords */
+
+/* ---- right click ----
+ * Called on a right press over the widget or any child without a handler of
+ * its own. Do not destroy widgets from it; open a menu and act in the menu
+ * callback. Canvases are not affected: they get the event themselves. */
+void         tk_set_context(tk_widget_t *w, tk_context_cb_t cb, void *user);
+/* Makes w the first child of its parent, e.g. to put a toolbar added later
+ * above the existing widgets. */
+void         tk_move_first(tk_widget_t *w);
 
 /* ---- toolbar ----
  * tk_toolbar() is a horizontal strip: put it first in a VBOX root (it fills

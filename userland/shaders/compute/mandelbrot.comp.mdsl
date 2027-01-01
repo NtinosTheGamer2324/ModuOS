@@ -1,0 +1,31 @@
+// Mandelbrot escape-time. One invocation per pixel; the result is the
+// iteration count (max_iter = inside the set). 8x8 groups.
+shader compute;
+local_size(8, 8, 1);
+
+buffer int iters : 0;
+uniform int width;
+uniform int height;
+uniform int max_iter;
+uniform float cx;       // view centre
+uniform float cy;
+uniform float scale;    // complex units per pixel
+
+void main() {
+    int px = global_x;
+    int py = global_y;
+    if (px < width && py < height) {
+        float x0 = cx + (float(px) - float(width) * 0.5) * scale;
+        float y0 = cy + (float(py) - float(height) * 0.5) * scale;
+        float x = 0.0;
+        float y = 0.0;
+        int i = 0;
+        while (i < max_iter && x * x + y * y <= 4.0) {
+            float t = x * x - y * y + x0;
+            y = 2.0 * x * y + y0;
+            x = t;
+            i++;
+        }
+        iters[py * width + px] = i;
+    }
+}

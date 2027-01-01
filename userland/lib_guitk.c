@@ -41,6 +41,8 @@ struct tk_widget {
     char *text;
     void *user;
     tk_cb_t cb, cb_activate;
+    tk_context_cb_t ctx_cb;       /* right click, see tk_set_context() */
+    void *ctx_user;
 
     /* panel */
     int layout, padding, spacing, bordered;
@@ -89,6 +91,9 @@ struct tk_ui {
 
     tk_widget_t *hover, *focus, *pressed;
     int          dirty, layout_dirty, quit;
+    int          dirty_full;
+    int          dx0, dy0, dx1, dy1;   /* pending damaged rect */
+    int          clip_x0, clip_y0, clip_x1, clip_y1;
     int          cursor;
 
     int          cw[128];     /* glyph width cache, -1 = unknown */
@@ -172,14 +177,48 @@ static void pop_close(tk_ui_t *ui);
 static void pop_draw(tk_ui_t *ui);
 static int  pop_event(tk_ui_t *ui, const win_event_t *e);
 static int  is_enter(const win_event_t *e);
+static int  eff_visible(tk_widget_t *w);
 
-static void mark_dirty(tk_ui_t *ui)  { if (ui) ui->dirty = 1; }
-static void mark_layout(tk_ui_t *ui) { if (ui) { ui->layout_dirty = 1; ui->dirty = 1; ui->layout_gen++; } }
+static void mark_dirty(tk_ui_t *ui) {
+    if (!ui) return;
+    ui->dirty = 1;
+    ui->dirty_full = 1;
+}
+
+static void mark_rect_dirty(tk_ui_t *ui, int x, int y, int w, int h) {
+    if (!ui || w <= 0 || h <= 0) return;
+    ui->dirty = 1;
+    if (ui->dirty_full) return;
+    if (ui->dx1 <= ui->dx0 || ui->dy1 <= ui->dy0) {
+        ui->dx0 = x; ui->dy0 = y; ui->dx1 = x + w; ui->dy1 = y + h;
+        return;
+    }
+    if (x < ui->dx0) ui->dx0 = x;
+    if (y < ui->dy0) ui->dy0 = y;
+    if (x + w > ui->dx1) ui->dx1 = x + w;
+    if (y + h > ui->dy1) ui->dy1 = y + h;
+}
+
+static void mark_widget_dirty(tk_widget_t *w) {
+    if (!w || !w->ui || !eff_visible(w)) return;
+    if (w->ui->layout_dirty || w->aw <= 0 || w->ah <= 0) {
+        mark_dirty(w->ui);
+        return;
+    }
+    mark_rect_dirty(w->ui, w->ax, w->ay, w->aw, w->ah);
+}
+
+static void mark_layout(tk_ui_t *ui) {
+    if (!ui) return;
+    ui->layout_dirty = 1;
+    ui->layout_gen++;
+    mark_dirty(ui);
+}
 
 static void reset_blink(tk_ui_t *ui) {
     ui->blink_base = win_time_ms();
     ui->caret_on = 1;
-    ui->dirty = 1;
+    mark_dirty(ui);
 }
 
 #define TK_MAX_SCALE 8
@@ -380,6 +419,7 @@ tk_ui_t *tk_ui_create(win_t *win) {
     ui->text_scale = 1;
     ui->caret_on = 1;
     ui->dirty = 1;
+    ui->dirty_full = 1;
     ui->layout_dirty = 1;
     ui->layout_gen = 1;
     for (int i = 0; i < 128; i++) ui->cw[i] = -1;
@@ -774,7 +814,7 @@ static void ensure_layout(tk_ui_t *ui) {
     if (ui->layout_dirty) {
         layout_children(r);
         ui->layout_dirty = 0;
-        ui->dirty = 1;
+        mark_dirty(ui);
     }
 }
 
@@ -833,16 +873,16 @@ static void draw_label(tk_ui_t *ui, tk_widget_t *w) {
 
 /* unscaled alpha blit of a 0xAARRGGBB icon, clipped to the window */
 static void blit_icon(tk_ui_t *ui, const uint32_t *img, int iw, int ih, int dx, int dy, int amul) {
-    int ww = win_width(ui->win), wh = win_height(ui->win);
+    int ww = win_width(ui->win);
     uint32_t *fb = win_pixels(ui->win);
     if (!img || !fb) return;
     for (int y = 0; y < ih; y++) {
         int py = dy + y;
-        if (py < 0 || py >= wh) continue;
+        if (py < ui->clip_y0 || py >= ui->clip_y1) continue;
         for (int x = 0; x < iw; x++) {
             int px = dx + x;
             uint32_t s = img[(size_t)y * (size_t)iw + (size_t)x], a, d, ia;
-            if (px < 0 || px >= ww) continue;
+            if (px < ui->clip_x0 || px >= ui->clip_x1) continue;
             a = ((s >> 24) * (uint32_t)amul) >> 8;
             if (!a) continue;
             d = fb[(size_t)py * (size_t)ww + (size_t)px];
@@ -1382,11 +1422,11 @@ static void draw_image(tk_ui_t *ui, tk_widget_t *w)
     }
     if (dw <= 0 || dh <= 0) return;
 
-    /* clip to the widget and to the window buffer */
-    x0 = imax(dx, imax(w->ax, 0));
-    y0 = imax(dy, imax(w->ay, 0));
-    x1 = imin(dx + dw, imin(w->ax + w->aw, ww));
-    y1 = imin(dy + dh, imin(w->ay + w->ah, wh));
+    /* clip to the widget, window buffer and current damaged rect */
+    x0 = imax(dx, imax(w->ax, imax(0, ui->clip_x0)));
+    y0 = imax(dy, imax(w->ay, imax(0, ui->clip_y0)));
+    x1 = imin(dx + dw, imin(w->ax + w->aw, imin(ww, ui->clip_x1)));
+    y1 = imin(dy + dh, imin(w->ay + w->ah, imin(wh, ui->clip_y1)));
     if (x0 >= x1 || y0 >= y1) return;
 
     src = image_pixels_for(w, dw, dh);
@@ -1436,7 +1476,7 @@ static void pop_free(tk_ui_t *ui) {
 static void pop_close(tk_ui_t *ui) {
     if (!ui->pop.active) return;
     pop_free(ui);
-    ui->dirty = 1;
+    mark_dirty(ui);
 }
 
 /* item index under window y, or -1 (separators / outside count as -1) */
@@ -1457,7 +1497,7 @@ static void pop_move(tk_ui_t *ui, int dir) {
     if (n <= 0) return;
     for (int k = 0; k < n; k++) {
         i = i < 0 ? (dir > 0 ? 0 : n - 1) : (i + dir + n) % n;
-        if (!(ui->pop.flags[i] & (POP_SEP | POP_DIS))) { ui->pop.hot = i; ui->dirty = 1; return; }
+        if (!(ui->pop.flags[i] & (POP_SEP | POP_DIS))) { ui->pop.hot = i; mark_dirty(ui); return; }
     }
 }
 
@@ -1472,7 +1512,7 @@ static int pop_event(tk_ui_t *ui, const win_event_t *e) {
     switch (e->type) {
     case WIN_EV_MOUSE_MOVE: {
         int h = pop_index_at(ui, e->x, e->y);
-        if (h != ui->pop.hot) { ui->pop.hot = h; ui->dirty = 1; }
+        if (h != ui->pop.hot) { ui->pop.hot = h; mark_dirty(ui); }
         return 1;
     }
     case WIN_EV_MOUSE_DOWN: {
@@ -1488,7 +1528,9 @@ static int pop_event(tk_ui_t *ui, const win_event_t *e) {
     case WIN_EV_MOUSE_UP:
         return 1;
     case WIN_EV_MOUSE_LEAVE:
-        ui->pop.hot = -1; ui->dirty = 1;
+        ui->pop.hot = -1; mark_dirty(ui);
+        return 1;
+    case WIN_EV_MOUSE_WHEEL:
         return 1;
     case WIN_EV_KEY: {
         int k = e->keycode, a = e->ascii;
@@ -1556,7 +1598,7 @@ void tk_popup_menu(tk_ui_t *ui, int x, int y, const char *const *items, int coun
     ui->pop.cb = cb;
     ui->pop.user = user;
     ui->pop.active = 1;
-    ui->dirty = 1;
+    mark_dirty(ui);
 }
 
 void tk_popup_close(tk_ui_t *ui)  { if (ui) pop_close(ui); }
@@ -1618,11 +1660,17 @@ static void panel_scroll_set(tk_widget_t *p, int y) {
     if (y == p->sy) return;
     p->sy = y;
     p->ui->layout_dirty = 1;
-    p->ui->dirty = 1;
+    mark_dirty(p->ui);
+}
+
+static int widget_hits_clip(tk_ui_t *ui, tk_widget_t *w) {
+    return w->ax < ui->clip_x1 && w->ax + w->aw > ui->clip_x0 &&
+           w->ay < ui->clip_y1 && w->ay + w->ah > ui->clip_y0;
 }
 
 static void draw_widget(tk_ui_t *ui, tk_widget_t *w) {
     if (!w->visible) return;
+    if (w->kind != K_PANEL && !widget_hits_clip(ui, w)) return;
     switch (w->kind) {
         case K_PANEL:    draw_panel(ui, w); break;
         case K_LABEL:    draw_label(ui, w); break;
@@ -1654,19 +1702,44 @@ static void draw_children(tk_ui_t *ui, tk_widget_t *w) {
 static void update_blink(tk_ui_t *ui) {
     if (ui->focus && ui->focus->kind == K_TEXT) {
         int on = (((win_time_ms() - ui->blink_base) / BLINK_MS) & 1) == 0;
-        if (on != ui->caret_on) { ui->caret_on = on; ui->dirty = 1; }
+        if (on != ui->caret_on) { ui->caret_on = on; mark_widget_dirty(ui->focus); }
     }
 }
 
 void tk_ui_draw(tk_ui_t *ui) {
+    int full, x0, y0, x1, y1, ww, wh;
     if (!ui || !win_alive(ui->win)) return;
     ensure_layout(ui);
     update_blink(ui);
     if (!ui->dirty) return;
+
+    full = ui->dirty_full || ui->pop.active;
+    x0 = ui->dx0; y0 = ui->dy0; x1 = ui->dx1; y1 = ui->dy1;
     ui->dirty = 0;
+    ui->dirty_full = 0;
+    ui->dx0 = ui->dy0 = ui->dx1 = ui->dy1 = 0;
+
+    ww = win_width(ui->win);
+    wh = win_height(ui->win);
+    if (full) {
+        x0 = 0; y0 = 0; x1 = ww; y1 = wh;
+    } else {
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > ww) x1 = ww;
+        if (y1 > wh) y1 = wh;
+        if (x0 >= x1 || y0 >= y1) return;
+    }
+
+    ui->clip_x0 = x0; ui->clip_y0 = y0;
+    ui->clip_x1 = x1; ui->clip_y1 = y1;
+    win_set_clip(ui->win, x0, y0, x1 - x0, y1 - y0);
     draw_widget(ui, ui->root);
     pop_draw(ui);
-    win_present(ui->win);
+    win_reset_clip(ui->win);
+
+    if (full) win_present(ui->win);
+    else win_present_rect(ui->win, x0, y0, x1 - x0, y1 - y0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1878,9 +1951,9 @@ static int on_move(tk_ui_t *ui, const win_event_t *e) {
     tk_widget_t *nw = widget_at(ui->root, e->x, e->y);
     tk_widget_t *t;
     if (nw != ui->hover) {
-        ui->hover = nw;
+        mark_dirty(ui);
         set_cursor_for(ui, nw);
-        ui->dirty = 1;
+        ui->hover = nw;
     }
     t = ui->pressed ? ui->pressed : (ui->rcap ? ui->rcap : ui->hover);
     if (!t || !eff_enabled(t)) return 0;
@@ -1903,7 +1976,7 @@ static int on_move(tk_ui_t *ui, const win_event_t *e) {
                 int off = iclamp(e->y - ui->drag_off - y0, 0, th - tl);
                 t->top = off * span / (th - tl);
                 list_clamp(ui, t);
-                ui->dirty = 1;
+                mark_dirty(ui);
             }
             return 1;
         }
@@ -1929,13 +2002,21 @@ static int on_down(tk_ui_t *ui, const win_event_t *e) {
             ui->rcap = t;                       /* keep getting move/up for this button */
             return canvas_forward(t, e);
         }
+        if (e->button & WIN_BTN_RIGHT) {
+            /* the nearest widget with a context handler takes it */
+            for (tk_widget_t *p = t; p; p = p->parent) {
+                if (!p->ctx_cb || !eff_enabled(p)) continue;
+                p->ctx_cb(p, e->x, e->y, p->ctx_user);
+                return 1;
+            }
+        }
         return 0;
     }
     ui->hover = t;
     if (!t || !eff_enabled(t)) return 0;
     if (t->focusable) set_focus(ui, t);
     ui->pressed = t;
-    ui->dirty = 1;
+    mark_dirty(ui);
 
     switch (t->kind) {
     case K_SLIDER:
@@ -1992,6 +2073,32 @@ static int on_down(tk_ui_t *ui, const win_event_t *e) {
     return 1;
 }
 
+static int on_wheel(tk_ui_t *ui, const win_event_t *e) {
+    if (e->wheel == 0) return 0;
+    tk_widget_t *t = widget_at(ui->root, e->x, e->y);
+    if (!t) return 0;
+
+    if (t->kind == K_CANVAS && eff_enabled(t)) return canvas_forward(t, e);
+    if (t->kind == K_LIST && eff_enabled(t) && list_has_sb(ui, t)) {
+        int step = imax(1, imin(3, list_rows(ui, t)));
+        int before = t->top;
+        t->top -= e->wheel * step;
+        list_clamp(ui, t);
+        if (t->top != before) mark_dirty(ui);
+        return 1;
+    }
+
+    /* No scrollable target under the pointer: bubble up to the nearest
+     * scrollable panel so wheeling over a child scrolls its container. */
+    for (tk_widget_t *p = t; p; p = p->parent) {
+        if (p->kind != K_PANEL || !p->scrollable || !eff_enabled(p)) continue;
+        int step = imax(16, text_h(ui, ui->text_scale) * 3);
+        panel_scroll_set(p, p->sy - e->wheel * step);
+        return 1;
+    }
+    return 0;
+}
+
 static int on_up(tk_ui_t *ui, const win_event_t *e) {
     tk_widget_t *t;
     int inside;
@@ -2006,7 +2113,7 @@ static int on_up(tk_ui_t *ui, const win_event_t *e) {
     ui->pressed = NULL;
     ui->list_drag = 0;
     ui->sb_drag = 0;
-    ui->dirty = 1;
+    mark_dirty(ui);
     ui->hover = widget_at(ui->root, e->x, e->y);
     if (!t) return 0;
     inside = in_rect(t, e->x, e->y) && eff_enabled(t);
@@ -2140,14 +2247,15 @@ int tk_ui_handle_event(tk_ui_t *ui, const win_event_t *e) {
     switch (e->type) {
     case WIN_EV_RESIZE:
         ui->layout_dirty = 1;
-        ui->dirty = 1;          /* buffer was remapped: repaint everything */
+        mark_dirty(ui);         /* buffer was remapped: repaint everything */
         ensure_layout(ui);
         return 1;
     case WIN_EV_MOUSE_MOVE: return on_move(ui, e);
     case WIN_EV_MOUSE_DOWN: return on_down(ui, e);
     case WIN_EV_MOUSE_UP:   return on_up(ui, e);
+    case WIN_EV_MOUSE_WHEEL: return on_wheel(ui, e);
     case WIN_EV_MOUSE_LEAVE:
-        if (ui->hover) { ui->hover = NULL; ui->dirty = 1; }
+        if (ui->hover) { ui->hover = NULL; mark_dirty(ui); }
         set_cursor_for(ui, NULL);
         return 1;
     case WIN_EV_KEY:        return on_key(ui, e);
@@ -2158,7 +2266,7 @@ int tk_ui_handle_event(tk_ui_t *ui, const win_event_t *e) {
 int tk_ui_run(tk_ui_t *ui) {
     if (!ui) return -1;
     ui->quit = 0;
-    ui->dirty = 1;
+    mark_dirty(ui);
     while (win_alive(ui->win) && !ui->quit) {
         win_event_t e;
         while (win_alive(ui->win) && !ui->quit && win_poll(ui->win, &e))
@@ -2445,41 +2553,60 @@ int tk_get_text_scale(tk_widget_t *w) { return w ? wscale(w) : 1; }
 
 void tk_set_fg(tk_widget_t *w, uint32_t color) {
     if (!w) return;
+    if (w->has_fg && w->fg == color) return;
     w->fg = color; w->has_fg = 1;
-    mark_dirty(w->ui);
+    mark_widget_dirty(w);
 }
 
 void tk_set_bg(tk_widget_t *w, uint32_t color) {
     if (!w) return;
+    if (w->has_bg && w->bg == color) return;
     w->bg = color; w->has_bg = 1;
-    mark_dirty(w->ui);
+    mark_widget_dirty(w);
 }
 
 void tk_clear_colors(tk_widget_t *w) {
     if (!w) return;
+    if (!w->has_fg && !w->has_bg) return;
     w->has_fg = 0; w->has_bg = 0;
-    mark_dirty(w->ui);
+    mark_widget_dirty(w);
 }
 
 void tk_set_text(tk_widget_t *w, const char *text) {
+    const char *ns = text ? text : "";
     if (!w) return;
     if (w->kind == K_TEXT) {
         if (!w->buf) return;
-        w->buf[0] = 0;
-        if (text) strlcpy(w->buf, text, (size_t)w->cap);
+        if (strcmp(w->buf, ns) == 0) return;
+        strlcpy(w->buf, ns, (size_t)w->cap);
         w->len = (int)strlen(w->buf);
         w->cursor = w->len;
         w->scroll = 0;
-        mark_dirty(w->ui);
+        mark_widget_dirty(w);
         return;
     }
+    if ((!w->text && !*ns) || (w->text && strcmp(w->text, ns) == 0)) return;
     {
-        char *n = dup_str(text);
+        int keep_layout = 0;
+        if (w->kind == K_LABEL && w->parent &&
+            w->parent->layout == TK_LAYOUT_VBOX &&
+            w->pref_w == 0 && w->pref_h == 0) {
+            int ow = 0, oh = 0, nh = 0;
+            if (w->text) text_size(w->ui, w->text, wscale(w), &ow, &oh);
+            text_size(w->ui, ns, wscale(w), &ow, &nh);
+            if (oh > 0 && oh == nh) keep_layout = 1;
+        }
+        char *n = dup_str(ns);
         if (!n) return;
         free(w->text);
         w->text = n;
+        if (keep_layout) {
+            for (tk_widget_t *p = w; p; p = p->parent) p->pgen = 0;
+            mark_widget_dirty(w);
+        } else {
+            mark_layout(w->ui);
+        }
     }
-    mark_layout(w->ui);
 }
 
 const char *tk_get_text(tk_widget_t *w) {
@@ -2596,8 +2723,10 @@ void tk_set_value(tk_widget_t *w, int value) {
     if (!w) return;
     if (w->kind == K_SLIDER || w->kind == K_KNOB) slider_set(w, value, 0);
     else if (w->kind == K_PROGRESS) {
-        w->value = iclamp(value, w->min, w->max);
-        mark_dirty(w->ui);
+        int v = iclamp(value, w->min, w->max);
+        if (v == w->value) return;
+        w->value = v;
+        mark_widget_dirty(w);
     }
 }
 
@@ -2933,6 +3062,23 @@ void tk_image_button_set_scale(tk_widget_t *w, int scale) {
     mark_layout(w->ui);
 }
 
+void tk_set_context(tk_widget_t *w, tk_context_cb_t cb, void *user) {
+    if (!w) return;
+    w->ctx_cb = cb;
+    w->ctx_user = user;
+}
+
+void tk_move_first(tk_widget_t *w) {
+    if (!w || !w->parent || !w->prev) return;       /* root, or already first */
+    w->prev->next = w->next;
+    if (w->next) w->next->prev = w->prev; else w->parent->last = w->prev;
+    w->prev = NULL;
+    w->next = w->parent->first;
+    w->next->prev = w;
+    w->parent->first = w;
+    mark_layout(w->ui);
+}
+
 void tk_image_button_set_frame(tk_widget_t *w, int framed) {
     if (!w || !w->ibtn) return;
     w->iframe = framed ? 1 : 0;
@@ -3167,7 +3313,7 @@ static tk_widget_t *dlg_buttons(tk_ui_t *ui, dlg_t *d, int flags, int *first_id)
     if (!row) return NULL;
     tk_set_layout(row, TK_LAYOUT_HBOX, 0, 8);
     tk_set_weight(tk_label(row, ""), 1);                     /* pushes the buttons right */
-    switch (flags) {
+    switch (flags & 0x0F) {
         case TK_MB_OK_CANCEL:     ids[0] = TK_ID_OK;  ids[1] = TK_ID_CANCEL; n = 2; d->cancel_id = TK_ID_CANCEL; break;
         case TK_MB_YES_NO:        ids[0] = TK_ID_YES; ids[1] = TK_ID_NO;     n = 2; d->cancel_id = TK_ID_NO;     break;
         case TK_MB_YES_NO_CANCEL: ids[0] = TK_ID_YES; ids[1] = TK_ID_NO; ids[2] = TK_ID_CANCEL; n = 3; d->cancel_id = TK_ID_CANCEL; break;
@@ -3193,7 +3339,17 @@ int tk_msgbox(tk_ui_t *parent, const char *title, const char *text, int flags) {
     ui = dlg_open(parent, title);
     if (!ui) return TK_ID_CANCEL;
     wrapped = dlg_wrap(ui, text ? text : "", 320 * ui->text_scale);
-    tk_label(ui->root, wrapped ? wrapped : "");
+    {
+        /* icons.ilib: error X 31, warning 35, info 33, help 34, success 32 */
+        static const int icon_ids[] = { -1, 31, 35, 33, 34, 32 };
+        int kind = (flags >> 4) & 0x0F;
+        tk_widget_t *row = (kind >= 1 && kind <= 5) ? tk_panel(ui->root, TK_LAYOUT_HBOX) : NULL;
+        if (row) {
+            tk_set_layout(row, TK_LAYOUT_HBOX, 0, 12);
+            tk_image_file(row, "/ModuOS/shared/assets/icons.ilib", icon_ids[kind]);
+        }
+        tk_label(row ? row : ui->root, wrapped ? wrapped : "");
+    }
     free(wrapped);
     first = dlg_buttons(ui, &d, flags, NULL);
     dlg_fit(ui, 220 * ui->text_scale);
@@ -3205,7 +3361,7 @@ int tk_msgbox(tk_ui_t *parent, const char *title, const char *text, int flags) {
 }
 
 int tk_confirm(tk_ui_t *parent, const char *title, const char *text) {
-    return tk_msgbox(parent, title, text, TK_MB_YES_NO) == TK_ID_YES;
+    return tk_msgbox(parent, title, text, TK_MB_YES_NO | TK_MB_ICONQUESTION) == TK_ID_YES;
 }
 
 int tk_input_box(tk_ui_t *parent, const char *title, const char *prompt,

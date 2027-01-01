@@ -1,0 +1,9 @@
+shader fragment;
+
+texture label;          // texture slot 0
+
+in float2 v_uv : 0;
+
+void main() {
+    color = texture(label, v_uv);
+}

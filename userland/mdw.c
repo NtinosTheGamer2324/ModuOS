@@ -65,7 +65,7 @@
  * kernel can run the three threads on different CPUs. File I/O (cursor /
  * icon art) is done once at startup, never under the lock.
  *
- * Copyright © 2026 New Technologies Software — GPL v2.0
+ * Copyright © 2027 New Technologies Software — GPL v2.0
  */
 
 #include "libc/libc.h"
@@ -122,8 +122,19 @@
 #define ICON_FOLDER_PERM      22
 #define ICON_IE               23
 #define ICON_WORD             24
-#define ICON_COUNT            25
-#define ICON_SIZE             16
+#define ICON_RAM              25
+#define ICON_CPU              26
+#define ICON_SETTINGS         27
+#define ICON_HOME             28
+#define ICON_LANG             29 // The actual image is a USA and GRC flags
+#define ICON_ERROR            30 // ERROR But not with X but -
+#define ICON_ERROR_X          31 // ERROR With X
+#define ICON_SUCCESS          32
+#define ICON_INFO             33
+#define ICON_HELP             34
+#define ICON_WARNING          35
+#define ICON_COUNT            36
+#define ICON_SIZE             32
 
 /* ============================================================
    Layout constants
@@ -181,6 +192,7 @@ typedef struct {
     char      shm_name[64];  /* name to shm_unlink() on close                */
     uint64_t  shm_size;      /* size to munmap() on close                    */
     wm_key_ring_t *key_ring; /* WM's own mapping of this window's key-input segment */
+    int       key_releases;  /* 1 = created with WM_FLAG_KEY_RELEASES: also feed key releases */
     char      key_shm_name[64]; /* name to shm_unlink() on close             */
     wm_mouse_ring_t *mouse_ring;   /* ditto for this window's mouse-input segment */
     char      mouse_shm_name[64];  /* name to shm_unlink() on close          */
@@ -314,6 +326,8 @@ static struct {
      * once the cursor leaves it. */
     int      hover_win;
     int      mouse_grab;
+    int      capture_win;       /* window that owns the relative mouse, -1 = none */
+    int      mouse_off_x, mouse_off_y; /* kernel pointer minus ours, built up while captured */
 
     int      dragging;
     int      drag_win;
@@ -723,7 +737,7 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
     build_shm_name(win->shm_name, sizeof(win->shm_name), g.next_shm_id++);
     uint64_t size = (uint64_t)actual_w * (uint64_t)actual_h * 4;
 
-    int shm_h = shm_open(win->shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0600, size);
+    int shm_h = shm_open(win->shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666, size);
     if (shm_h < 0) return -1;
 
     void *ptr = mmap(NULL, (size_t)size, PROT_R | PROT_W, MAP_SHARED, shm_h);
@@ -734,7 +748,7 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
      * is not a degraded-but-usable state, it's a broken window. */
     char key_shm_name[64];
     build_shm_name(key_shm_name, sizeof(key_shm_name), g.next_shm_id++);
-    int key_shm_h = shm_open(key_shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0600,
+    int key_shm_h = shm_open(key_shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666,
                               sizeof(wm_key_ring_t));
     if (key_shm_h < 0) {
         munmap(ptr, (size_t)size);
@@ -755,7 +769,7 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
      * nowhere is worse than one that never opened. */
     char mouse_shm_name[64];
     build_shm_name(mouse_shm_name, sizeof(mouse_shm_name), g.next_shm_id++);
-    int mouse_shm_h = shm_open(mouse_shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0600,
+    int mouse_shm_h = shm_open(mouse_shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666,
                                 sizeof(wm_mouse_ring_t));
     if (mouse_shm_h < 0) {
         munmap(key_ptr, sizeof(wm_key_ring_t));
@@ -777,6 +791,7 @@ static int wm_service_create_window(const char *title, uint32_t w, uint32_t h,
 
     copy_str(win->key_shm_name, sizeof(win->key_shm_name), key_shm_name);
     win->key_ring = (wm_key_ring_t *)key_ptr;
+    win->key_releases = (flags & WM_FLAG_KEY_RELEASES) ? 1 : 0;
     copy_str(win->mouse_shm_name, sizeof(win->mouse_shm_name), mouse_shm_name);
     win->mouse_ring = (wm_mouse_ring_t *)mouse_ptr;
 
@@ -950,6 +965,7 @@ static void wm_close_window(int slot) {
      * mouse event would be posted into a freed ring. */
     if (g.hover_win == slot)  g.hover_win = -1;
     if (g.mouse_grab == slot) g.mouse_grab = -1;
+    if (g.capture_win == slot) { g.capture_win = -1; mark_cursor_dirty(g.mouse_x, g.mouse_y); }
     if (g.dragging && g.drag_win == slot) g.dragging = 0;
 
     /* A dock going away frees up reserved screen space -- let anything
@@ -975,7 +991,7 @@ static int wm_realloc_window_buffer(int slot, int new_w, int new_h, wm_response_
     build_shm_name(new_name, sizeof(new_name), g.next_shm_id++);
     uint64_t new_size = (uint64_t)new_w * (uint64_t)new_h * 4;
 
-    int shm_h = shm_open(new_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0600, new_size);
+    int shm_h = shm_open(new_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666, new_size);
     if (shm_h < 0) return -1;
     void *ptr = mmap(NULL, (size_t)new_size, PROT_R | PROT_W, MAP_SHARED, shm_h);
     if (ptr == MAP_FAILED) { shm_unlink(new_name); return -1; }
@@ -1018,7 +1034,7 @@ static int wm_service_open_keyfeed(wm_response_t *resp) {
 
     char name[64];
     build_shm_name(name, sizeof(name), g.next_shm_id++);
-    int h = shm_open(name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0600, sizeof(wm_key_ring_t));
+    int h = shm_open(name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666, sizeof(wm_key_ring_t));
     if (h < 0) return -1;
     void *ptr = mmap(NULL, sizeof(wm_key_ring_t), PROT_R | PROT_W, MAP_SHARED, h);
     if (ptr == MAP_FAILED) { shm_unlink(name); return -1; }
@@ -1062,9 +1078,9 @@ static void wm_reap_dead_clients(void) {
     for (int i = 0; i < WM_MAX_WINDOWS; i++) {
         if (!g.windows[i].active || g.windows[i].owner_pid == 0) continue;
         if (g.windows[i].is_lock) continue; /* fail closed: a dead locker must NOT unlock the screen */
-        md64api_pid_info_u info;
-        if (md64api_get_pid_info(g.windows[i].owner_pid, &info) != 0) {
-            /* pid lookup failed -> process is gone -> reclaim the window */
+        /* Signal 0 only checks that the pid exists. */
+        if (kill((int)g.windows[i].owner_pid, 0) != 0) {
+            /* process is gone -> reclaim the window */
             wm_close_window(i);
         }
     }
@@ -1379,6 +1395,57 @@ static void wm_post_mouse(int slot, int type, uint32_t buttons, uint32_t changed
     ev.y       = g.mouse_y - wm_content_y0(win);
     ev.buttons = buttons;
     ev.changed = changed;
+    ev.wheel   = 0;
+    wm_mouse_ring_push(win->mouse_ring, &ev);
+}
+
+static void wm_post_mouse_wheel(int slot, uint32_t buttons, int32_t wheel) {
+    if (slot < 0 || slot >= WM_MAX_WINDOWS) return;
+    wm_window_t *win = &g.windows[slot];
+    if (!win->active || !win->mouse_ring) return;
+
+    wm_mouse_event_t ev;
+    ev.type    = WM_MOUSE_WHEEL;
+    ev.x       = g.mouse_x - win->x;
+    ev.y       = g.mouse_y - wm_content_y0(win);
+    ev.buttons = buttons;
+    ev.changed = 0;
+    ev.wheel   = wheel;
+    wm_mouse_ring_push(win->mouse_ring, &ev);
+}
+
+/* ============================================================
+   Relative mouse capture (WM_CMD_SET_CAPTURE)
+   ============================================================ */
+
+/* A captured window gets raw pointer deltas (WM_MOUSE_REL) instead of an
+ * absolute position, the cursor is hidden and stays where it was, and button
+ * and wheel events go to it wherever the pointer is. mdw ends the capture by
+ * itself when that window closes, loses focus or the screen locks, and tells
+ * the window with WM_MOUSE_CAPTURE_LOST. */
+static int wm_capture_active(void) {
+    if (g.capture_win < 0) return 0;
+    wm_window_t *w = &g.windows[g.capture_win];
+    if (w->active && !g.lock_active && g.focused == g.capture_win) return 1;
+    int slot = g.capture_win;
+    g.capture_win = -1;
+    mark_cursor_dirty(g.mouse_x, g.mouse_y);          /* show the cursor again */
+    if (w->active) wm_post_mouse(slot, WM_MOUSE_CAPTURE_LOST, g.prev_buttons, 0);
+    return 0;
+}
+
+static void wm_post_mouse_rel(int slot, int dx, int dy, uint32_t buttons) {
+    if (slot < 0 || slot >= WM_MAX_WINDOWS) return;
+    wm_window_t *win = &g.windows[slot];
+    if (!win->active || !win->mouse_ring) return;
+
+    wm_mouse_event_t ev;
+    ev.type    = WM_MOUSE_REL;
+    ev.x       = dx;
+    ev.y       = dy;
+    ev.buttons = buttons;
+    ev.changed = 0;
+    ev.wheel   = 0;
     wm_mouse_ring_push(win->mouse_ring, &ev);
 }
 
@@ -1509,6 +1576,32 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
             mark_window_dirty(req->win_id); /* new position */
             resp->success = 1;
             resp->win_id = req->win_id;
+            return;
+        }
+        case WM_CMD_SET_CAPTURE: {
+            int id = req->win_id;
+            if (id < 0 || id >= WM_MAX_WINDOWS || !g.windows[id].active) {
+                copy_str(resp->message, sizeof(resp->message), "bad win_id");
+                resp->success = 0;
+                return;
+            }
+            if (req->flags) {
+                if (g.lock_active || g.focused != id) {
+                    copy_str(resp->message, sizeof(resp->message), "window is not focused");
+                    resp->success = 0;
+                    return;
+                }
+                if (g.capture_win != id) {
+                    g.capture_win = id;
+                    g.mouse_grab = -1;
+                    mark_cursor_dirty(g.mouse_x, g.mouse_y);      /* hide the cursor */
+                }
+            } else if (g.capture_win == id) {
+                g.capture_win = -1;
+                mark_cursor_dirty(g.mouse_x, g.mouse_y);          /* show it again */
+            }
+            resp->success = 1;
+            resp->win_id = id;
             return;
         }
         case WM_CMD_SET_CURSOR: {
@@ -1768,6 +1861,11 @@ static void wm_service_handle_request(const wm_request_t *req, wm_response_t *re
             resp->success = 1;
             return;
         }
+        case WM_CMD_SET_SURFACE:
+            copy_str(resp->message, sizeof(resp->message),
+                     "shared GPU surface not supported; use CPU readback");
+            resp->success = 0;
+            return;
         default:
             copy_str(resp->message, sizeof(resp->message), "unknown cmd");
             resp->success = 0;
@@ -1798,46 +1896,98 @@ static void wm_service_poll_mailbox(void) {
 /* ============================================================
    Chrome (title bar, close button, border) + taskbar
    ============================================================ */
+/* Titlebar look: vertical gradient, 1px top highlight, 1px bottom rule.
+ * All of it is painted inside the existing titlebar rect / 1px border, so
+ * geometry, hit-testing and damage rects are unchanged. */
+#define COL_TB_FOCUS_TOP   0xFF4283EE
+#define COL_TB_FOCUS_BOT   0xFF2760CC
+#define COL_TB_BLUR_TOP    0xFF3B4254
+#define COL_TB_BLUR_BOT    0xFF2D3343
+#define COL_TB_RULE_FOCUS  0xFF1D4AA6
+#define COL_TB_RULE_BLUR   0xFF1E222C
+#define COL_TITLE_TEXT_BLUR 0xFF9AA3B5
+
+static inline uint32_t chrome_lerp(uint32_t a, uint32_t b, int t, int max) {
+    if (max <= 0) return a;
+    uint32_t r = 0xFF000000u;
+    for (int sh = 16; sh >= 0; sh -= 8) {
+        int ca = (int)((a >> sh) & 0xFF), cb = (int)((b >> sh) & 0xFF);
+        r |= (uint32_t)(ca + (cb - ca) * t / max) << sh;
+    }
+    return r;
+}
+
+static inline void blend_col(int x, int y, uint32_t c, int a) {
+    blend(x, y, (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c, (uint8_t)a);
+}
+
+/* Flat button with a soft 1px edge and rounded corners (corners are blended
+ * back toward the titlebar so they look cut, not drawn). */
+static void draw_chrome_button(int x, int y, uint32_t body, uint32_t tb_under) {
+    fill(x, y, WM_BTN_SIZE, WM_BTN_SIZE, body);
+    for (int yy = 1; yy < WM_BTN_SIZE / 2; yy++)                   /* subtle top-half sheen */
+        for (int xx = 1; xx < WM_BTN_SIZE - 1; xx++) blend_col(x + xx, y + yy, 0xFFFFFFFFu, 22);
+    for (int i = 0; i < WM_BTN_SIZE; i++) {                        /* soft dark edge */
+        blend_col(x + i, y,                  0xFF000000u, 45);
+        blend_col(x + i, y + WM_BTN_SIZE - 1, 0xFF000000u, 70);
+        blend_col(x,                  y + i, 0xFF000000u, 45);
+        blend_col(x + WM_BTN_SIZE - 1, y + i, 0xFF000000u, 45);
+    }
+    blend_col(x, y, tb_under, 200);                             blend_col(x + WM_BTN_SIZE - 1, y, tb_under, 200);
+    blend_col(x, y + WM_BTN_SIZE - 1, tb_under, 200);           blend_col(x + WM_BTN_SIZE - 1, y + WM_BTN_SIZE - 1, tb_under, 200);
+}
+
 static void draw_window_chrome(int slot) {
     wm_window_t *win = &g.windows[slot];
     if (wm_chromeless(win)) return; /* dock windows and fullscreen windows draw no chrome at all */
 
     int focused = (slot == g.focused);
-    uint32_t tb_col = focused ? COL_TITLEBAR_FOCUS : COL_TITLEBAR_BLUR;
+    uint32_t tb_top = focused ? COL_TB_FOCUS_TOP : COL_TB_BLUR_TOP;
+    uint32_t tb_bot = focused ? COL_TB_FOCUS_BOT : COL_TB_BLUR_BOT;
+    uint32_t tb_mid = chrome_lerp(tb_top, tb_bot, 1, 2);
     uint32_t border_col = focused ? COL_BORDER_FOCUS : COL_BORDER_BLUR;
     uint32_t btn_bg = focused ? COL_BTN_BG : COL_BTN_BG_BLUR;
 
-    fill(win->x, win->y, win->w, WM_TITLEBAR_H, tb_col);
+    /* gradient titlebar + top highlight + bottom rule */
+    for (int i = 0; i < WM_TITLEBAR_H; i++)
+        fill(win->x, win->y + i, win->w, 1, chrome_lerp(tb_top, tb_bot, i, WM_TITLEBAR_H - 1));
+    for (int xx = win->x + 1; xx < win->x + win->w - 1; xx++)
+        blend_col(xx, win->y + 1, 0xFFFFFFFFu, focused ? 46 : 20);
+    fill(win->x, win->y + WM_TITLEBAR_H - 1, win->w, 1, focused ? COL_TB_RULE_FOCUS : COL_TB_RULE_BLUR);
 
     int min_x, max_x, close_x, by;
     wm_titlebar_buttons(win, &min_x, &max_x, &close_x, &by);
 
-    /* close */
+    /* close: red button, 2px-thick white X */
     if (wm_can_close(win)) {
-        fill(close_x, by, WM_BTN_SIZE, WM_BTN_SIZE, focused ? COL_CLOSE_BG : COL_CLOSE_BG_BLUR);
-        for (int i = 2; i < WM_BTN_SIZE - 2; i++) {
-            blend(close_x + i, by + i, 0xF2, 0xF5, 0xFA, 255);
-            blend(close_x + i, by + WM_BTN_SIZE - 1 - i, 0xF2, 0xF5, 0xFA, 255);
+        draw_chrome_button(close_x, by, focused ? COL_CLOSE_BG : COL_CLOSE_BG_BLUR, tb_mid);
+        for (int i = 3; i < WM_BTN_SIZE - 3; i++) {
+            for (int d = 0; d < 2; d++) {
+                blend(close_x + i + d, by + i, 0xF2, 0xF5, 0xFA, 255);
+                blend(close_x + i + d, by + WM_BTN_SIZE - 1 - i, 0xF2, 0xF5, 0xFA, 255);
+            }
         }
     }
 
-    /* maximize/restore -- a single square outline normally; once maximized,
-     * the classic two-overlapping-squares "restore" glyph instead, so the
-     * button visually tells you which way it's about to switch. */
+    /* maximize/restore -- one square (with a heavier top edge, like a window)
+     * normally; once maximized, two overlapping squares. */
     if (wm_can_maximize(win)) {
-        fill(max_x, by, WM_BTN_SIZE, WM_BTN_SIZE, btn_bg);
+        draw_chrome_button(max_x, by, btn_bg, tb_mid);
         if (win->state == WM_STATE_MAXIMIZED) {
             draw_rect_outline(max_x + 5, by + 3, WM_BTN_SIZE - 9, WM_BTN_SIZE - 9, COL_BTN_ICON);
+            fill(max_x + 5, by + 4, WM_BTN_SIZE - 9, 1, COL_BTN_ICON);
             draw_rect_outline(max_x + 3, by + 5, WM_BTN_SIZE - 9, WM_BTN_SIZE - 9, COL_BTN_ICON);
+            fill(max_x + 3, by + 6, WM_BTN_SIZE - 9, 1, COL_BTN_ICON);
         } else {
             draw_rect_outline(max_x + 3, by + 3, WM_BTN_SIZE - 6, WM_BTN_SIZE - 6, COL_BTN_ICON);
+            fill(max_x + 3, by + 4, WM_BTN_SIZE - 6, 1, COL_BTN_ICON);
         }
     }
 
-    /* minimize -- a single horizontal bar near the bottom of the button */
+    /* minimize -- a 2px bar near the bottom of the button */
     if (wm_can_minimize(win)) {
-        fill(min_x, by, WM_BTN_SIZE, WM_BTN_SIZE, btn_bg);
-        for (int i = 3; i < WM_BTN_SIZE - 3; i++) blend(min_x + i, by + WM_BTN_SIZE - 5, 0xF2, 0xF5, 0xFA, 255);
+        draw_chrome_button(min_x, by, btn_bg, tb_mid);
+        fill(min_x + 3, by + WM_BTN_SIZE - 6, WM_BTN_SIZE - 6, 2, COL_BTN_ICON);
     }
 
     /* Title text stops just left of the leftmost button that exists. */
@@ -1846,9 +1996,14 @@ static void draw_window_chrome(int slot) {
     if (wm_can_maximize(win)) left_btn = max_x;
     if (wm_can_minimize(win)) left_btn = min_x;
     int title_clip_x1 = left_btn - 6;
-    draw_text_clip(win->x + 8, win->y + (WM_TITLEBAR_H - 8) / 2, win->x + 8, title_clip_x1, win->title, COL_TITLE_TEXT);
+    int tx = win->x + 8, ty = win->y + (WM_TITLEBAR_H - 8) / 2;
+    draw_text_clip(tx + 1, ty + 1, tx, title_clip_x1, win->title, 0xFF0A1226);          /* drop shadow */
+    draw_text_clip(tx, ty, tx, title_clip_x1, win->title, focused ? COL_TITLE_TEXT : COL_TITLE_TEXT_BLUR);
 
+    /* frame + softened outer top corners */
     draw_rect_outline(win->x, win->y, win->w, wm_outer_h(win), border_col);
+    blend_col(win->x, win->y, COL_DESKTOP, 150);
+    blend_col(win->x + win->w - 1, win->y, COL_DESKTOP, 150);
 }
 
 /* ============================================================
@@ -1926,6 +2081,7 @@ static void compose_dirty_region(int rx0, int ry0, int rx1, int ry1) {
 
     /* Clipped to this rect like everything else, so across several rects each
      * cursor pixel is blended exactly once. */
+    if (g.capture_win >= 0) return;               /* captured: no cursor */
     const ilib_image_t *cur = wm_get_cursor(g.cursor_id);
     if (cur) draw_image_alpha(g.mouse_x, g.mouse_y, cur);
     else     fill(g.mouse_x, g.mouse_y, 4, 4, 0xFFFFFFFFu); /* fallback if cursor art missing */
@@ -2028,9 +2184,19 @@ static void wm_resize_commit(void) {
 static void wm_handle_mouse_move(const MouseEventData *m) {
     mark_cursor_dirty(g.mouse_x, g.mouse_y); /* erase the old cursor footprint */
 
+    /* Captured: the pointer stays put, the window gets the raw motion. The
+     * kernel's absolute position keeps counting, so remember how far it ran
+     * ahead and subtract that again once the capture ends (no cursor jump). */
+    if (wm_capture_active()) {
+        if (m->x || m->y) { g.mouse_off_x += m->delta_x; g.mouse_off_y += m->delta_y; }
+        if (m->delta_x || m->delta_y)
+            wm_post_mouse_rel(g.capture_win, m->delta_x, m->delta_y, m->buttons);
+        return;
+    }
+
     if (m->x || m->y) {
-        g.mouse_x = m->x;
-        g.mouse_y = m->y;
+        g.mouse_x = m->x - g.mouse_off_x;
+        g.mouse_y = m->y - g.mouse_off_y;
     } else {
         g.mouse_x += m->delta_x;
         g.mouse_y += m->delta_y;
@@ -2109,6 +2275,13 @@ static void wm_handle_mouse_button(const MouseEventData *m) {
     uint8_t released = (uint8_t)(g.prev_buttons & ~m->buttons);
     g.prev_buttons = m->buttons;
 
+    /* Captured: buttons go to the capturing window, nothing else reacts. */
+    if (wm_capture_active()) {
+        if (pressed)  wm_post_mouse(g.capture_win, WM_MOUSE_DOWN, m->buttons, pressed);
+        if (released) wm_post_mouse(g.capture_win, WM_MOUSE_UP, m->buttons, released);
+        return;
+    }
+
     if (pressed) {
         /* Light-dismiss first, so the click that closes a menu still goes
          * on to whatever is underneath it (focus/raise/click-through). */
@@ -2174,6 +2347,31 @@ static void wm_handle_mouse_button(const MouseEventData *m) {
     }
 
     wm_update_hover_cursor();
+}
+
+static void wm_handle_mouse_wheel(const MouseEventData *m) {
+    if (m->wheel == 0) return;
+    /* Wheel goes to whatever content is under the pointer (the lock surface
+     * covers everything while locked); drag/resize gestures stay WM-private. */
+    int target = wm_capture_active() ? g.capture_win : wm_content_window_under_cursor();
+    if (target >= 0) wm_post_mouse_wheel(target, m->buttons, m->wheel);
+}
+
+/* Key RELEASES. Only windows created with WM_FLAG_KEY_RELEASES get them, and
+ * only the focused one (or the lock surface while locked): windowless key
+ * feeds and every other client keep seeing presses only. Tab is consumed by
+ * the press (focus switch), so its release is withheld as well. */
+static void wm_handle_key_release(const KeyboardEventData *k) {
+    if (g.lock_active) {
+        wm_window_t *lw = &g.windows[g.lock_slot];
+        if (lw->active && lw->key_ring && lw->key_releases)
+            wm_key_ring_push_ex(lw->key_ring, k, 1);
+        return;
+    }
+    if (k->keycode == KEY_TAB) return;
+    if (g.focused >= 0 && g.windows[g.focused].active &&
+        g.windows[g.focused].key_ring && g.windows[g.focused].key_releases)
+        wm_key_ring_push_ex(g.windows[g.focused].key_ring, k, 1);
 }
 
 static void wm_handle_key(const KeyboardEventData *k) {
@@ -2320,6 +2518,7 @@ static int wm_render_thread(void *arg) {
 int md_main(long argc, char **argv) {
     (void)argc; (void)argv;
     memset(&g, 0, sizeof(g));
+    g.capture_win = -1;
     g.focused    = -1;
     g.hover_win  = -1;
     g.mouse_grab = -1;
@@ -2425,7 +2624,9 @@ int md_main(long argc, char **argv) {
                 switch (evs[i].type) {
                     case EVENT_MOUSE_MOVE:   wm_handle_mouse_move(&evs[i].data.mouse); break;
                     case EVENT_MOUSE_BUTTON: wm_handle_mouse_button(&evs[i].data.mouse); break;
+                    case EVENT_MOUSE_WHEEL:  wm_handle_mouse_wheel(&evs[i].data.mouse); break;
                     case EVENT_KEY_PRESSED:  wm_handle_key(&evs[i].data.keyboard); break;
+                    case EVENT_KEY_RELEASED: wm_handle_key_release(&evs[i].data.keyboard); break;
                     default: break;
                 }
             }

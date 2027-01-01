@@ -1,0 +1,26 @@
+shader vertex;
+
+uniform float4 cam;
+uniform float4 proj;
+uniform float4 range;
+
+in float3 pos : 0;
+in float3 nrm : 1;
+in float3 col : 2;
+
+out float3 v_n : 0;
+out float3 v_c : 1;
+out float  v_fog : 2;
+
+void main() {
+    float3 d = pos - cam.xyz;
+    float vx = d.x;
+    float vy = d.y * proj.x + d.z * proj.y;
+    float vz = d.z * proj.x - d.y * proj.y;
+    float depth = (vz - range.x) * range.y / (range.y - range.x);
+    if (col.x > 5.5) depth = vz * 0.99999;
+    position = float4(vx * proj.z, vy * proj.w, depth, vz);
+    v_n = nrm;
+    v_c = col;
+    v_fog = vz / range.y;
+}

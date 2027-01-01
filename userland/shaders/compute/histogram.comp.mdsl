@@ -1,0 +1,28 @@
+// 256-bin byte histogram. Each work group builds a private histogram in shared
+// memory with atomics, waits at a barrier, then folds it into the global one
+// with 256 more atomics. Integer-exact, so the CPU can check every bin.
+shader compute;
+local_size(64, 1, 1);
+
+buffer int data : 0;
+buffer int hist : 1;
+uniform int count;
+
+shared int local_hist[256];
+
+void main() {
+    for (int k = local_x; k < 256; k += 64) {
+        local_hist[k] = 0;
+    }
+    barrier();
+
+    int stride = num_groups_x * 64;
+    for (int i = global_x; i < count; i += stride) {
+        atomic_add(local_hist[data[i] & 255], 1);
+    }
+    barrier();
+
+    for (int k = local_x; k < 256; k += 64) {
+        atomic_add(hist[k], local_hist[k]);
+    }
+}

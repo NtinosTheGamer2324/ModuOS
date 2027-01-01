@@ -18,7 +18,7 @@
  * Press ANY KEY (or any mouse button) to exit.
  * Press TAB to skip to next effect immediately.
  *
- * Copyright © 2026 New Technologies Software — GPL v2.0
+ * Copyright © 2027 New Technologies Software — GPL v2.0
  */
 
 #include "libc/libc.h"

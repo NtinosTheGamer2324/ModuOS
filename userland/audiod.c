@@ -18,6 +18,7 @@
 #define AUDIOD_MIX_FRAMES      512u
 #define AUDIOD_LEAD_US         160000u  /* how far ahead of the hardware we stay (the
                                            drivers' DMA ring holds ~340 ms) */
+#define AUDIOD_LOW_US          40000u   /* below this, stop waiting for a slow stream */
 #define AUDIOD_MAX_CHUNKS      8        /* chunks mixed per card per loop pass */
 #define AUDIOD_PREBUF_FRAMES   4096u    /* a stream starts once this much is queued... */
 #define AUDIOD_PREBUF_MS       80u      /* ...or its first data has waited this long */
@@ -29,8 +30,6 @@
 #define AUDIOD_WRITE_STALL_MS  1500u   /* card accepts nothing for this long = dead */
 
 /* process_state_t values from the kernel's process_new.h. */
-#define AUDIOD_PROC_UNUSED     0u
-#define AUDIOD_PROC_ZOMBIE     5u
 
 typedef struct {
     int16_t l;
@@ -275,7 +274,6 @@ static int audiod_card_flush(audiod_card_t *c) {
         }
         c->play_frames += acc;
         c->play_end_us = c->play_base_us + c->play_frames * 1000000u / c->mix_rate;
-        c->last_audio_ms = now_ms;
     }
 
     c->pend_frames = 0;
@@ -386,7 +384,7 @@ static int audiod_stream_create(const audiod_request_t *req, audiod_response_t *
     snprintf(s->shm_name, sizeof(s->shm_name), "audiod_s%u", s->id);
     s->ring_size = sizeof(audiod_stream_t);
 
-    int h = shm_open(s->shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0600, s->ring_size);
+    int h = shm_open(s->shm_name, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666, s->ring_size);
     if (h < 0) {
         audiod_fail(resp, "shm_open failed");
         return -1;
@@ -425,9 +423,8 @@ static void audiod_reap_dead_clients(uint64_t now_ms) {
         audiod_slot_t *s = &g.streams[i];
         if (!s->active || s->owner_pid == 0) continue;
 
-        md64api_pid_info_u info;
-        if (md64api_get_pid_info(s->owner_pid, &info) != 0 ||
-            info.state == AUDIOD_PROC_UNUSED || info.state == AUDIOD_PROC_ZOMBIE) {
+        /* Signal 0 only checks existence; zombies count as gone. */
+        if (kill((int)s->owner_pid, 0) != 0) {
             printf("audiod: client %u gone, closing stream %u\n", s->owner_pid, s->id);
             audiod_stream_destroy(s);
         }
@@ -602,7 +599,10 @@ static int audiod_card_has_data(const audiod_card_t *c) {
  * data has waited long enough, so short sounds and file tails still play). */
 static int audiod_stream_ready(audiod_slot_t *s, uint64_t now_ms) {
     uint32_t avail = audiod_ring_avail(s->ring);
-    if (s->playing) return avail != 0;
+    if (s->playing) {
+        if (avail != 0) return 1;
+        s->playing = 0;          /* ran out exactly on a chunk boundary */
+    }
 
     if (avail == 0) {
         s->wait_since_ms = 0;
@@ -612,6 +612,22 @@ static int audiod_stream_ready(audiod_slot_t *s, uint64_t now_ms) {
     if (avail >= AUDIOD_PREBUF_FRAMES || now_ms - s->wait_since_ms >= AUDIOD_PREBUF_MS) {
         s->playing = 1;
         return 1;
+    }
+    return 0;
+}
+
+/* Is a playing stream still short of a whole chunk? Mixing it now would put
+ * silence in the middle of its audio, although the client may be about to
+ * write more (games top up once per frame). */
+static int audiod_card_waiting(const audiod_card_t *c) {
+    for (int i = 0; i < AUDIOD_MAX_STREAMS; i++) {
+        const audiod_slot_t *s = &g.streams[i];
+        if (!s->active || s->card != c->index || !s->playing) continue;
+
+        /* source frames the resampler will pop for one chunk */
+        uint64_t need = (s->frac + (uint64_t)s->step * (AUDIOD_MIX_FRAMES - 1u)) >> 16;
+        need += 2u - s->have;
+        if (audiod_ring_avail(s->ring) < need) return 1;
     }
     return 0;
 }
@@ -629,7 +645,10 @@ static void audiod_card_fail(audiod_card_t *c, uint64_t now_ms) {
 }
 
 /* Keeps this card topped up to AUDIOD_LEAD_US ahead of the hardware, a few
- * chunks per pass. Returns 1 if it did any work. */
+ * chunks per pass. An open card with nothing to play gets silence, up to
+ * AUDIOD_LOW_US ahead: the drivers clean up played DMA segments on write, so
+ * going quiet on them can leave the last sound looping until the card is
+ * closed. Returns 1 if it mixed any audio. */
 static int audiod_mix_card(audiod_card_t *c) {
     int worked = 0;
 
@@ -643,12 +662,13 @@ static int audiod_mix_card(audiod_card_t *c) {
                 return worked;
             }
             if (c->pend_frames) break;   /* driver is full, come back later */
-            worked = 1;
         }
 
-        if (c->play_end_us > now_us + AUDIOD_LEAD_US) break;
-        if (!audiod_card_has_data(c)) break;
-        if (audiod_card_acquire(c, now_ms) != 0) break;
+        uint64_t lead_us = c->play_end_us > now_us ? c->play_end_us - now_us : 0;
+        if (lead_us > AUDIOD_LEAD_US) break;
+        if (c->fd < 0 && (!audiod_card_has_data(c) || audiod_card_acquire(c, now_ms) != 0))
+            break;
+        if (lead_us > AUDIOD_LOW_US && audiod_card_waiting(c)) break;
 
         memset(g.acc, 0, sizeof(g.acc));
         uint32_t produced = 0;
@@ -674,7 +694,8 @@ static int audiod_mix_card(audiod_card_t *c) {
             }
             if (n > produced) produced = n;
         }
-        if (produced == 0) break;
+        int silent = produced == 0;
+        if (silent && lead_us >= AUDIOD_LOW_US) break;
 
         /* Always hand the driver whole chunks. A short chunk leaves a partly
          * filled DMA segment that is never played until more data arrives:
@@ -695,7 +716,10 @@ static int audiod_mix_card(audiod_card_t *c) {
         }
         c->pend_frames = produced;
         c->pend_off = 0;
-        worked = 1;
+        if (!silent) {
+            c->last_audio_ms = now_ms;   /* silence must not hold the card open */
+            worked = 1;
+        }
 
         if (audiod_card_flush(c) != 0) {
             audiod_card_fail(c, now_ms);
@@ -718,7 +742,7 @@ int md_main(long argc, char **argv) {
     if (audiod_card_count() == 0) puts("audiod: no sound cards yet, will keep scanning");
 
     /* O_EXCL: a second daemon must not take over the first one's clients. */
-    int h = shm_open(AUDIOD_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0644,
+    int h = shm_open(AUDIOD_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666,
                      sizeof(audiod_shm_t));
     if (h < 0) {
         printf("audiod: shm_open(%s) failed (errno=%d), already running?\n",

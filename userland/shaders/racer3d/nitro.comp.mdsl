@@ -1,0 +1,125 @@
+// racer3d nitro: a blue exhaust flame for two nozzles, rebuilt every frame.
+// One invocation per particle. Each writes a camera-facing quad (6 vertices of
+// 9 floats: position, (u, v, brightness), colour) that the racing vertex shader
+// draws as it is. Positions are in world space. Stateless: a particle
+// is a pure function of its index and the time, so nothing is read back.
+shader compute;
+local_size(64, 1, 1);
+
+buffer float verts : 0;
+
+uniform float4 noz_l;   // xyz = left nozzle,  w = time in seconds
+uniform float4 noz_r;   // xyz = right nozzle, w = power 0..1
+uniform float4 axis;    // xyz = unit vector out of the exhaust, w = ignition flash
+uniform float4 tilt;    // x = cos(camera pitch), y = sin(camera pitch), z = road height
+uniform float4 view;    // x, y = camera heading (x, z)
+
+float hash(float n) {
+    return fract(sin(n * 12.9898) * 43758.5453);
+}
+
+void vertex_out(int at, float3 p, float u, float v, float k, float3 c) {
+    verts[at] = p.x;
+    verts[at + 1] = p.y;
+    verts[at + 2] = p.z;
+    verts[at + 3] = u;
+    verts[at + 4] = v;
+    verts[at + 5] = k;
+    verts[at + 6] = c.x;
+    verts[at + 7] = c.y;
+    verts[at + 8] = c.z;
+}
+
+void main() {
+    int i = global_x;
+    if (i < 1024) {
+        int side = i / 512;
+        int k = i % 512;
+        float t = noz_l.w;
+        float power = noz_r.w;
+        float3 noz = noz_l.xyz;
+        if (side == 1) { noz = noz_r.xyz; }
+
+        float3 back = axis.xyz;
+        float3 across = normalize(cross(float3(0.0, 1.0, 0.0), back));
+        float3 above = cross(back, across);
+        float3 right = float3(view.y, 0.0, -view.x);
+        float3 up = float3(tilt.y * view.x, tilt.x, tilt.y * view.y);
+
+        float h1 = hash(float(i) + 0.5);
+        float h2 = hash(float(i) + 17.3);
+        float h3 = hash(float(i) + 41.9);
+        float h4 = hash(float(i) + 73.1);
+        float flicker = 0.85 + 0.15 * sin(t * 71.0 + float(side) * 2.0) * sin(t * 43.0);
+
+        float3 p = noz;
+        float3 c = float3(0.0, 0.0, 0.0);
+        float size = 0.0;
+        float bright = 0.0;
+
+        if (k < 72) {
+            // the jet: hot and tight, with standing shock diamonds
+            float s = (float(k) + 0.5) / 72.0;
+            float len = 2.7 * power * flicker;
+            p = noz + back * (s * len);
+            float wave = max(cos((s * 4.0 - 0.45) * 6.28318), 0.0);
+            float diamond = wave * wave * wave * wave * wave * wave * (1.0 - 0.6 * s);
+            size = (0.14 - 0.08 * s) * (1.0 + 0.55 * diamond);
+            c = mix(float3(0.25, 0.60, 1.0), float3(0.02, 0.15, 1.0), smoothstep(0.0, 0.7, s));
+            c = mix(c, float3(0.70, 0.92, 1.0), diamond);
+            bright = (0.055 + 0.36 * diamond) * (1.0 - s * s);
+        } else if (k < 448) {
+            // the plume: turbulent gas cooling from cyan to deep blue
+            float life = fract(t * (2.6 + 2.2 * h1) + h2);
+            float ang = h3 * 6.28318 + t * (h1 - 0.5) * 9.0;
+            float rad = (0.04 + 0.30 * life) * sqrt(h4);
+            float dist = life * (1.4 + 1.5 * h1) * power;
+            p = noz + back * dist
+                    + across * (cos(ang) * rad + 0.05 * life * sin(t * 23.0 + life * 9.0))
+                    + above * (sin(ang) * rad + 0.16 * life * life);
+            size = 0.07 + 0.17 * life;
+            c = mix(float3(0.20, 0.62, 1.0), float3(0.03, 0.06, 0.75), sqrt(life));
+            float fade = 1.0 - life;
+            bright = 0.15 * fade * fade * min(life * 8.0, 1.0);
+        } else if (k < 500) {
+            // sparks that fly further and drop
+            float life = fract(t * (1.5 + h1) + h2);
+            float ang = h3 * 6.28318;
+            float rad = 0.65 * life * h4;
+            p = noz + back * (life * (2.6 + 2.2 * h4) * power)
+                    + across * (cos(ang) * rad)
+                    + above * (sin(ang) * rad - 0.7 * life * life);
+            size = 0.028 * (1.0 - 0.5 * life);
+            c = float3(0.45, 0.75, 1.0);
+            bright = 0.9 * (1.0 - life);
+        } else if (k == 500) {
+            // halo round the nozzle, flaring when the nitro lights
+            p = noz + back * 0.15;
+            size = 0.42 + 0.30 * axis.w;
+            c = float3(0.01, 0.22, 1.0);
+            bright = (0.30 + 0.35 * axis.w) * flicker;
+        } else if (k == 501) {
+            // blue light spilt on the road: this quad lies flat
+            p = noz + back * 0.7;
+            p.y = tilt.z;
+            up = float3(back.x, 0.0, back.z);
+            right = float3(across.x, 0.0, across.z);
+            size = 1.7;
+            c = float3(0.04, 0.20, 0.95);
+            bright = 0.30 * flicker;
+        }
+
+        if (power <= 0.01) { size = 0.0; }
+        bright = bright * power;
+
+        float3 dx = right * size;
+        float3 dy = up * size;
+        int at = i * 54;
+        vertex_out(at,      p - dx - dy, -1.0, -1.0, bright, c);
+        vertex_out(at + 9,  p + dx - dy,  1.0, -1.0, bright, c);
+        vertex_out(at + 18, p + dx + dy,  1.0,  1.0, bright, c);
+        vertex_out(at + 27, p - dx - dy, -1.0, -1.0, bright, c);
+        vertex_out(at + 36, p + dx + dy,  1.0,  1.0, bright, c);
+        vertex_out(at + 45, p - dx + dy, -1.0,  1.0, bright, c);
+    }
+}

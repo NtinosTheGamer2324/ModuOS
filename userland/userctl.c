@@ -8,6 +8,7 @@
 
 #define USER_BASE_DIR "/ModuOS/System64/Auth/usr"
 #define MAX_USERS 256
+#define UCTL_MAX_CONNS 32  /* matches the kernel's SHM_MAX_CONNS */
 
 typedef struct {
     char username[32];
@@ -16,6 +17,7 @@ typedef struct {
     char salt_hex[33];
     char hash_hex[65];
     char groups[64];
+    uint64_t caps;
 } user_record_t;
 
 /* ---------------- growable buffer ---------------- */
@@ -356,6 +358,13 @@ static int record_from_scf(scf_file_t *f, user_record_t *rec) {
     strlcpy(rec->salt_hex, salt, sizeof(rec->salt_hex));
     strlcpy(rec->hash_hex, hash, sizeof(rec->hash_hex));
     strlcpy(rec->groups, groups ? groups : "", sizeof(rec->groups));
+
+    /* Accounts created before capabilities existed: uid 0 gets everything. */
+    const char *caps = scf_get(f, "user", "caps");
+    rec->caps = caps ? ((uint64_t)atoi(caps) & CAP_ALL)
+                     : (rec->uid == 0 ? CAP_ALL : 0);
+    /* Root accounts saved with the old full mask get the new bit too. */
+    if (rec->uid == 0 && rec->caps == (CAP_ALL & ~CAP_FS_OVERRIDE)) rec->caps = CAP_ALL;
     return 0;
 }
 
@@ -384,7 +393,7 @@ static int list_usernames(char **out_names, int max) {
     char name[64];
     int is_dir;
     uint32_t size;
-    while (count < max && readdir(fd, name, sizeof(name), &is_dir, &size) == 0) {
+    while (count < max && readdir(fd, name, sizeof(name), &is_dir, &size) > 0) {
         if (!is_dir) continue;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         strlcpy(buf + count * 32, name, 32);
@@ -432,6 +441,10 @@ static int create_user(const char *username, const char *password, uint64_t *out
     if (!username_valid(username)) return -EINVAL;
     if (user_exists(username)) return -EEXIST;
 
+    /* Pick the uid before the new directory exists, or the very first account
+     * counts itself and gets uid 1 instead of 0. */
+    uint64_t uid = get_next_uid();
+
     char dirpath[96];
     user_dir_path(username, dirpath, sizeof(dirpath));
     if (mkdir(dirpath) != 0) return -EROFS;
@@ -440,7 +453,6 @@ static int create_user(const char *username, const char *password, uint64_t *out
     generate_salt_hex(salt_hex, sizeof(salt_hex));
     char hash_hex[65];
     hash_password(salt_hex, password, hash_hex);
-    uint64_t uid = get_next_uid();
 
     char uid_s[24];
     itoa((int)uid, uid_s, 10);
@@ -454,6 +466,9 @@ static int create_user(const char *username, const char *password, uint64_t *out
     scf_set(f, "user", "salt", salt_hex);
     scf_set(f, "user", "username", username);
     scf_set(f, "user", "password", hash_hex);
+    char caps_s[24];
+    itoa(uid == 0 ? (int)CAP_ALL : 0, caps_s, 10);
+    scf_set(f, "user", "caps", caps_s);
     scf_set(f, "properties", "needs_oobe", "true");
 
     int rc = write_user_scf(username, f);
@@ -523,12 +538,36 @@ static int password_matches(const user_record_t *r, const char *password) {
     return ct_streq(hex, r->hash_hex);
 }
 
-/* The mailbox cannot identify callers, so privileged commands must carry
- * the credentials of a uid 0 account. */
-static int admin_authenticated(const uctl_request_t *req) {
-    user_record_t r;
-    if (find_user(req->admin_user, &r) != 0) return 0;
-    return r.uid == 0 && password_matches(&r, req->admin_pass);
+static int set_caps(const char *username, uint64_t caps) {
+    scf_file_t *f = malloc(sizeof(scf_file_t));
+    if (!f) return -ENOMEM;
+    if (read_user_scf(username, f) != 0) { free(f); return -ENOENT; }
+    char caps_s[24];
+    itoa((int)caps, caps_s, 10);
+    int rc = scf_set(f, "user", "caps", caps_s) == 0
+           ? write_user_scf(username, f) : -ENOMEM;
+    free(f);
+    return rc;
+}
+
+/* The capabilities the caller may act with for account management: its own
+ * (from the kernel), plus those of an admin account it has the password for.
+ * Returns 0 when that does not include CAP_USERADMIN, or when admin
+ * credentials were supplied and are wrong. */
+static uint64_t admin_caps(const uctl_request_t *req, const shm_peer_t *peer) {
+    uint64_t caps = peer->caps;
+    if (req->admin_user[0]) {
+        user_record_t r;
+        if (find_user(req->admin_user, &r) != 0 ||
+            !password_matches(&r, req->admin_pass)) return 0;
+        caps |= r.caps;
+    }
+    return (caps & CAP_USERADMIN) ? caps : 0;
+}
+
+/* Nobody may manage an account more privileged than themselves. */
+static int may_manage(uint64_t acting, const user_record_t *target) {
+    return acting && (target->caps & ~acting) == 0;
 }
 
 static int any_user_exists(void) {
@@ -540,7 +579,8 @@ static int any_user_exists(void) {
 
 /* ---------------- command dispatch ---------------- */
 
-static int uctl_handle(const uctl_request_t *req, uctl_response_t *resp) {
+static int uctl_handle(const uctl_request_t *req, const shm_peer_t *peer,
+                       uctl_response_t *resp) {
     switch (req->cmd) {
 
         case UCTL_CMD_GETUSERNAME: {
@@ -575,6 +615,7 @@ static int uctl_handle(const uctl_request_t *req, uctl_response_t *resp) {
             if (!password_matches(&r, req->arg_pass)) return -EACCES;
             resp->uid = r.uid;
             resp->gid = r.gid;
+            resp->caps = r.caps;
             strlcpy(resp->name, r.username, sizeof(resp->name));
             strlcpy(resp->groups, r.groups, sizeof(resp->groups));
             return 0;
@@ -582,14 +623,27 @@ static int uctl_handle(const uctl_request_t *req, uctl_response_t *resp) {
 
         case UCTL_CMD_SETPASSWORD: {
             if (req->arg_user[0] == 0 || req->arg_new[0] == 0) return -EINVAL;
-            int as_admin = req->admin_user[0] != 0;
-            if (as_admin && !admin_authenticated(req)) return -EACCES;
+            /* Without admin credentials and with the old password given, this
+             * is an ordinary self-service change. */
+            int as_admin = req->admin_user[0] != 0 ||
+                           (req->arg_pass[0] == 0 && (peer->caps & CAP_USERADMIN));
+            if (as_admin) {
+                user_record_t r;
+                uint64_t acting = admin_caps(req, peer);
+                if (!acting) return -EACCES;
+                if (find_user(req->arg_user, &r) != 0) return -ENOENT;
+                if (!may_manage(acting, &r)) return -EPERM;
+            }
             return set_password(req->arg_user, req->arg_pass, req->arg_new, as_admin);
         }
 
         case UCTL_CMD_CREATEUSER: {
             if (req->arg_user[0] == 0 || req->arg_pass[0] == 0) return -EINVAL;
-            if (any_user_exists() && !admin_authenticated(req)) return -EACCES;
+            /* The very first account gets everything, so only a process that
+             * is itself an administrator may create it. */
+            if (any_user_exists() ? !admin_caps(req, peer)
+                                  : !(peer->caps & CAP_USERADMIN))
+                return -EACCES;
             uint64_t uid;
             int rc = create_user(req->arg_user, req->arg_pass, &uid);
             if (rc != 0) return rc;
@@ -599,11 +653,32 @@ static int uctl_handle(const uctl_request_t *req, uctl_response_t *resp) {
         }
 
         case UCTL_CMD_DELETEUSER: {
-            if (!admin_authenticated(req)) return -EACCES;
+            uint64_t acting = admin_caps(req, peer);
+            if (!acting) return -EACCES;
             user_record_t r;
             if (find_user(req->arg_user, &r) != 0) return -ENOENT;
             if (r.uid == 0) return -EPERM; /* never delete the last way in */
+            if (!may_manage(acting, &r)) return -EPERM;
             return delete_user(req->arg_user);
+        }
+
+        case UCTL_CMD_GETCAPS: {
+            user_record_t r;
+            if (find_user(req->arg_user, &r) != 0) return -ENOENT;
+            if (r.uid != peer->uid && !(peer->caps & CAP_USERADMIN)) return -EPERM;
+            resp->caps = r.caps;
+            return 0;
+        }
+
+        case UCTL_CMD_SETCAPS: {
+            uint64_t acting = admin_caps(req, peer);
+            if (!acting) return -EACCES;
+            user_record_t r;
+            if (find_user(req->arg_user, &r) != 0) return -ENOENT;
+            if (r.uid == 0) return -EPERM; /* fixed: cannot lock yourself out */
+            if (req->intarg & ~CAP_ALL) return -EINVAL;
+            if (!may_manage(acting, &r) || (req->intarg & ~acting)) return -EPERM;
+            return set_caps(req->arg_user, req->intarg);
         }
 
         default:
@@ -620,33 +695,54 @@ int md_main(long argc, char **argv) {
      * mkdir here is not recursive. Failure is fine if it already exists,
      * or if the filesystem is read-only and it was created at install time. */
     mkdir(USER_BASE_DIR);
+    chmod(USER_BASE_DIR, 0700);   /* password hashes live here */
 
-    /* Claim the endpoint exclusively; unlinking first could disconnect a
-     * live instance and strand clients on its old shared-memory object. */
-    int h = shm_open(UCTL_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT | SHM_O_EXCL, 0666,
+    /* Claim the endpoint exclusively. An authenticated service owns no
+     * memory of its own; each client gets a private segment. */
+    int h = shm_open(UCTL_IPC_SHM_NAME,
+                     O_RDWR | SHM_O_CREAT | SHM_O_EXCL | SHM_O_AUTH, 0666,
                      sizeof(uctl_shm_t));
     if (h < 0) {
         printf("userctl: shm_open(%s) failed (errno=%d)\n", UCTL_IPC_SHM_NAME, -h);
         return 1;
     }
 
-    uctl_shm_t *shm = (uctl_shm_t *)mmap(NULL, sizeof(uctl_shm_t), PROT_R | PROT_W,
-                                         MAP_SHARED, h);
-    if (shm == MAP_FAILED) {
-        printf("userctl: mmap of mailbox failed\n");
-        return 1;
-    }
-    /* New shared-memory pages are zeroed by the kernel. */
+    printf("userctl: service '%s' ready\n", UCTL_IPC_SHM_NAME);
 
-    printf("userctl: mailbox '%s' ready\n", UCTL_IPC_SHM_NAME);
-
+    static struct { uint64_t id; uctl_shm_t *shm; } conn[UCTL_MAX_CONNS];
     uctl_request_t  req;
     uctl_response_t resp;
     for (;;) {
-        if (uctl_transition(shm, UCTL_SLOT_REQUEST_PENDING,
-                            UCTL_SLOT_PROCESSING)) {
-            /* Work on a private copy so the secrets leave shared memory
-             * before the slow part (filesystem I/O) starts. */
+        /* Take on one new client per pass, if there is room. */
+        for (int i = 0; i < UCTL_MAX_CONNS; i++) {
+            if (conn[i].shm) continue;
+            shm_peer_t peer;
+            int ch = shm_accept(UCTL_IPC_SHM_NAME, &peer);
+            if (ch < 0) break;
+            void *m = mmap(NULL, sizeof(uctl_shm_t), PROT_R | PROT_W,
+                           MAP_SHARED, ch);
+            if (m != MAP_FAILED) {
+                conn[i].shm = (uctl_shm_t *)m;
+                conn[i].id  = peer.conn_id;
+            }
+            break;
+        }
+
+        for (int i = 0; i < UCTL_MAX_CONNS; i++) {
+            uctl_shm_t *shm = conn[i].shm;
+            if (!shm) continue;
+
+            /* Asked afresh each time: credentials may have changed. */
+            shm_peer_t peer;
+            if (shm_peer(conn[i].id, &peer) != 0) {
+                munmap(shm, sizeof(uctl_shm_t));
+                conn[i].shm = NULL;
+                continue;
+            }
+            if (!uctl_transition(shm, UCTL_SLOT_REQUEST_PENDING,
+                                 UCTL_SLOT_PROCESSING)) continue;
+
+            /* The client can still write its segment: work on a copy. */
             memcpy(&req, &shm->req, sizeof(req));
             uctl_scrub(&shm->req, sizeof(shm->req));
             req.arg_user[sizeof(req.arg_user) - 1] = 0;
@@ -656,7 +752,7 @@ int md_main(long argc, char **argv) {
             req.admin_pass[sizeof(req.admin_pass) - 1] = 0;
 
             memset(&resp, 0, sizeof(resp));
-            resp.status = uctl_handle(&req, &resp);
+            resp.status = uctl_handle(&req, &peer, &resp);
             uctl_scrub(&req, sizeof(req));
 
             memcpy(&shm->resp, &resp, sizeof(resp));

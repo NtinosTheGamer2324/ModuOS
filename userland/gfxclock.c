@@ -9,7 +9,7 @@
  *   ESC / Q     — quit
  *   T           — toggle 12h / 24h digital display
  *
- * Copyright © 2026 New Technologies Software — GPL v2.0
+ * Copyright © 2027 New Technologies Software — GPL v2.0
  */
 
 #include "libc/libc.h"

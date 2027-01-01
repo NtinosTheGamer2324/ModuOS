@@ -9,7 +9,7 @@
  *   - Keyboard and mouse navigation
  *   - Image metadata display (ID, dimensions, compressed size)
  *
- * Copyright © 2026 New Technologies Software — GPL v2.0
+ * Copyright © 2027 New Technologies Software — GPL v2.0
  */
 
 #include "libc/libc.h"

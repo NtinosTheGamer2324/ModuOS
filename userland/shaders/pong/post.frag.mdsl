@@ -1,0 +1,25 @@
+shader fragment;
+
+// pong post pass: bloom around bright neon, vignette.
+texture scene : 0;
+in float2 uv : 0;
+
+float3 glow(float2 p) { return max(texture(scene, p).rgb - float3(0.78, 0.78, 0.78), float3(0.0, 0.0, 0.0)); }
+
+void main() {
+    float2 px = uv / fragcoord.xy;
+    float3 c = texture(scene, uv).rgb;
+    float3 b = float3(0.0, 0.0, 0.0);
+    for (int i = 1; i < 4; i++) {
+        float r = float(i) * 3.5;
+        float d = r * 0.7;
+        float3 s = glow(uv + px * float2(r, 0.0)) + glow(uv - px * float2(r, 0.0))
+                 + glow(uv + px * float2(0.0, r)) + glow(uv - px * float2(0.0, r))
+                 + glow(uv + px * float2(d, d)) + glow(uv - px * float2(d, d))
+                 + glow(uv + px * float2(d, -d)) + glow(uv - px * float2(d, -d));
+        b = b + s * (0.16 / float(i));
+    }
+    float2 v = uv - float2(0.5, 0.5);
+    c = (c + b) * (1.08 - dot(v, v) * 0.35);
+    color = float4(clamp(c, 0.0, 1.0), 1.0);
+}

@@ -253,6 +253,10 @@ class Node:
     def from_dict(d):
         n = Node(d["kind"])
         n.p.update(d.get("p", {}))
+        if d["kind"] == "window":
+            n.p.pop("style", None)        # window styles were removed: Classic is the only look
+            if n.p.get("theme") not in THEMES:
+                n.p["theme"] = "dark"     # old "standard" theme -> dark (the Classic default)
         for c in d.get("children", []):
             n.add(Node.from_dict(c))
         return n
@@ -1358,8 +1362,8 @@ def generate(root, existing=""):
         L.append("    tk_set_grid_columns(root, %d);" % int(root.p.get("cols", 2)))
     if clamp_scale(root.p.get("text_scale", 1)) != 1:
         L.append("    tk_ui_set_text_scale(ui, %d);" % clamp_scale(root.p["text_scale"]))
-    if root.p["theme"] == "light":
-        L.append("    {\n        tk_theme_t th;\n        tk_theme_light(&th);\n        tk_ui_set_theme(ui, &th);\n    }")
+    if root.p["theme"] != "dark":
+        L.append("    {\n        tk_theme_t th;\n        tk_theme_%s(&th);\n        tk_ui_set_theme(ui, &th);\n    }" % root.p["theme"])
     for c in root.children:
         emit(c, "root", root.p["layout"])
     L.extend(B)

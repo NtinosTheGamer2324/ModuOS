@@ -1,0 +1,31 @@
+shader vertex;
+
+// Camera uniforms (constant buffer 0, 12 floats)
+uniform float4 cam;     // xyz = camera position
+uniform float4 proj;    // x = cos(pitch), y = sin(pitch), z = focal / aspect, w = focal
+uniform float4 range;   // x = near, y = far
+
+in float3 pos : 0;      // world space
+in float3 nrm : 1;      // world-space normal
+in float3 col : 2;      // vertex colour
+
+out float3 v_n : 0;
+out float3 v_c : 1;
+out float  v_fog : 2;
+
+void main() {
+    float3 d = pos - cam.xyz;
+
+    // camera looks down +z, pitched down by `pitch`
+    float vx = d.x;
+    float vy = d.y * proj.x + d.z * proj.y;
+    float vz = d.z * proj.x - d.y * proj.y;
+
+    float depth = (vz - range.x) * range.y / (range.y - range.x);
+    if (col.x > 5.5) depth = vz * 0.99999;
+    position = float4(vx * proj.z, vy * proj.w, depth, vz);
+
+    v_n = nrm;
+    v_c = col;
+    v_fog = vz / range.y;
+}

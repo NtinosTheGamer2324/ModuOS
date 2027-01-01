@@ -382,7 +382,7 @@ static void on_file_menu(tk_ui_t *u, int id, void *user)
         if (tk_confirm(u, "New", "Clear the canvas?")) { bmp_clear(); sel_on = 0; tk_ui_invalidate(u); }
     } else if (id == 1) {                            /* Open */
         if (tk_input_box(u, "Open", "Path of a 24/32-bit BMP:", file_path, sizeof(file_path), 0)) {
-            if (load_bmp(file_path) != 0) tk_msgbox(u, "Open", "Could not read that BMP.", TK_MB_OK);
+            if (load_bmp(file_path) != 0) tk_msgbox(u, "Open", "Could not read that BMP.", TK_MB_OK | TK_MB_ICONERROR);
             sel_on = 0;
             tk_ui_invalidate(u);
         }
@@ -390,7 +390,7 @@ static void on_file_menu(tk_ui_t *u, int id, void *user)
         if (tk_input_box(u, "Save", "Save as BMP (path):", file_path, sizeof(file_path), 0)) {
             int cx, cy, cw, ch;
             tk_widget_rect(drawcanvas, &cx, &cy, &cw, &ch);
-            if (save_bmp(file_path, cw, ch) != 0) tk_msgbox(u, "Save", "Could not write the file.", TK_MB_OK);
+            if (save_bmp(file_path, cw, ch) != 0) tk_msgbox(u, "Save", "Could not write the file.", TK_MB_OK | TK_MB_ICONERROR);
         }
     } else if (id == 4) {                            /* Quit */
         tk_ui_quit(u);

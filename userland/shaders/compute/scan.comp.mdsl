@@ -1,0 +1,23 @@
+// Work-group sum reduction in shared memory: the barrier-heavy classic.
+// Each group of 64 sums 64 inputs into one output.
+shader compute;
+local_size(64, 1, 1);
+
+buffer int input : 0;
+buffer int output : 1;
+
+shared int tile[64];
+
+void main() {
+    tile[local_x] = input[global_x];
+    barrier();
+    for (int s = 32; s > 0; s = s / 2) {
+        if (local_x < s) {
+            tile[local_x] += tile[local_x + s];
+        }
+        barrier();
+    }
+    if (local_x == 0) {
+        output[group_x] = tile[0];
+    }
+}

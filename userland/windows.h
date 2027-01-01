@@ -26,7 +26,8 @@ typedef enum {
     WIN_EV_MOUSE_UP,
     WIN_EV_MOUSE_ENTER,
     WIN_EV_MOUSE_LEAVE,
-    WIN_EV_RESIZE        /* w, h = new content size (buffer already remapped) */
+    WIN_EV_RESIZE,       /* w, h = new content size (buffer already remapped) */
+    WIN_EV_MOUSE_WHEEL   /* wheel = signed notches (>0 = up/away) */
 } win_event_type_t;
 
 #define WIN_BTN_LEFT   0x1u
@@ -41,6 +42,7 @@ typedef struct {
     int      ascii;      /* KEY */
     int      keycode;    /* KEY */
     int      w, h;       /* RESIZE */
+    int      wheel;      /* WHEEL: signed notches (>0 = up/away) */
 } win_event_t;
 
 /* ---- window flags (for win_open_flags; same bits as WM_FLAG_* in wm_protocol.h) ---- */
@@ -80,6 +82,8 @@ void win_rect(win_t *w, int x, int y, int rw, int rh, uint32_t color);       /* 
 void win_fill_rect(win_t *w, int x, int y, int rw, int rh, uint32_t color);
 void win_circle(win_t *w, int cx, int cy, int r, uint32_t color);            /* outline */
 void win_fill_circle(win_t *w, int cx, int cy, int r, uint32_t color);
+void win_set_clip(win_t *w, int x, int y, int rw, int rh);
+void win_reset_clip(win_t *w);
 void win_text(win_t *w, int x, int y, const char *s, uint32_t color);
 void win_text_scaled(win_t *w, int x, int y, const char *s, uint32_t color, int scale);
 int  win_text_width(win_t *w, const char *s);

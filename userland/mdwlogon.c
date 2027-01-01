@@ -28,6 +28,7 @@ static uctl_shm_t *shm = NULL;
 static int  have_session = 0;
 static char sess_user[UCTL_NAME_MAX];
 static int  sess_uid, sess_gid;
+static uint64_t sess_caps;
 
 static void set_status(const char *msg)
 {
@@ -42,7 +43,7 @@ static void on_user_enter(tk_widget_t *w, void *user)
     tk_focus(txt_pass);
 }
 
-static void login_run_session(const char *username, int uid, int gid)
+static void login_run_session(const char *username, int uid, int gid, uint64_t caps)
 {
     int pid = fork();
     if (pid < 0) {
@@ -50,7 +51,7 @@ static void login_run_session(const char *username, int uid, int gid)
         return;
     }
     if (pid == 0) {
-        if (setgid(gid) != 0 || setuid(uid) != 0) {
+        if (setcred(uid, gid, caps) != 0) {
             printf("login: cannot drop privileges\n");
             _exit(126);
         }
@@ -112,6 +113,7 @@ static void on_btn_ok(tk_widget_t *w, void *user)
 
     sess_uid = (int)resp.uid;
     sess_gid = (int)resp.gid;
+    sess_caps = resp.caps;
     have_session = 1;
     tk_ui_quit(ui);
     /* USER CODE END cb:on_btn_ok */
@@ -172,7 +174,7 @@ int md_main(long argc, char **argv)
 
         if (have_session) {
             have_session = 0;
-            login_run_session(sess_user, sess_uid, sess_gid);
+            login_run_session(sess_user, sess_uid, sess_gid, sess_caps);
             memset(sess_user, 0, sizeof(sess_user));
         }
     }

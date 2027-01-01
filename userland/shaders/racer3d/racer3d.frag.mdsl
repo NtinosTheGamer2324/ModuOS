@@ -1,0 +1,236 @@
+shader fragment;
+
+// racer3d daylight: warm sun with soft shadows, sky/ground ambient, haze
+// towards the horizon. The red channel of the vertex colour carries a tag:
+// +2.0 means show as is (mountains, lamps), +4.0 means leaves, +6.0 is the sky,
+// +8.0 grass, +10.0 road, +12.0 glossy car paint. On grass and road the normal's length is baked AO.
+
+// the same block the vertex shader reads, followed by the cars
+uniform float4 cam;
+uniform float4 yaw;
+uniform float4 proj;
+uniform float4 range;
+uniform float4 sun_u;
+uniform float4 sun_v;
+uniform float4 sun_d;
+uniform float4 car0;    // x, z, heading x, heading z
+uniform float4 car1;
+uniform float4 car2;
+uniform float4 car3;
+uniform float4 car4;
+uniform float4 car5;
+uniform float4 car6;
+uniform float4 car7;
+uniform float4 tint0;
+uniform float4 tint1;
+uniform float4 tint2;
+uniform float4 tint3;
+uniform float4 tint4;
+uniform float4 tint5;
+uniform float4 tint6;
+uniform float4 tint7;
+texture shadow_map : 0;
+texture cloud_map : 1;      // tiling fractal noise
+texture surf_map : 2;       // normal (rg), roughness (b), height (a)
+
+in float3 v_n : 0;
+in float3 v_c : 1;
+in float  v_fog : 2;
+in float3 v_w : 3;      // world position
+in float3 v_s : 4;      // shadow map: x, y in -1..1, z = distance from the sun
+
+float tap(float2 uv, float ref) {
+    float4 t = texture(shadow_map, uv);
+    return step(ref, t.r + t.g / 255.0);
+}
+
+// 3 x 3 percentage closer filtering on the 1024 pixel map
+float sunlight(float ndl) {
+    float2 uv = float2(v_s.x * 0.5 + 0.5, 0.5 - v_s.y * 0.5);
+    float edge = max(abs(v_s.x), abs(v_s.y));
+    if (edge >= 1.0 || range.z < 0.5) { return 1.0; }
+    float ref = v_s.z - (0.0012 + 0.0022 * (1.0 - ndl));
+    float t = 1.3 / 1024.0;
+    float s = tap(uv + float2(-t, -t), ref) + tap(uv + float2(0.0, -t), ref)
+            + tap(uv + float2(t, -t), ref)  + tap(uv + float2(-t, 0.0), ref)
+            + tap(uv, ref)                  + tap(uv + float2(t, 0.0), ref)
+            + tap(uv + float2(-t, t), ref)  + tap(uv + float2(0.0, t), ref)
+            + tap(uv + float2(t, t), ref);
+    return mix(s / 9.0, 1.0, smoothstep(0.85, 1.0, edge));
+}
+
+// ambient occlusion a car casts on the ground around and under it
+float car_ao(float2 p, float4 car) {
+    float2 d = p - car.xy;
+    float2 q = float2(abs(d.x * car.w - d.y * car.z), abs(d.x * car.z + d.y * car.w));
+    float2 out_by = max(q - float2(0.85, 1.8), float2(0.0, 0.0));
+    return 1.0 - 0.65 * (1.0 - smoothstep(0.0, 1.2, length(out_by)));
+}
+
+// light a car's paint throws back onto the ground beside it
+float3 car_bleed(float2 p, float4 car, float4 tint) {
+    float2 d = p - car.xy;
+    float w = max(1.0 - dot(d, d) * 0.09, 0.0);     // gone 3.3 units away
+    return tint.xyz * (w * w);
+}
+
+float hash3(float3 p) {
+    return fract(sin(dot(p, float3(12.9898, 78.233, 37.719))) * 43758.5453);
+}
+
+// The sky along direction d: gradient, sun, and a layer of clouds that drifts.
+float3 sky(float3 d, float wind) {
+    float3 dir = normalize(d);
+    float h = max(dir.y, 0.0);
+    // the sun you see: same compass bearing as the light, low enough to be in view
+    float s = max(dot(dir, float3(-0.3917, 0.1994, 0.8982)), 0.0);
+
+    float3 c = mix(float3(0.70, 0.78, 0.86), float3(0.36, 0.58, 0.91), smoothstep(0.01, 0.15, h));
+    c = mix(c, float3(0.15, 0.35, 0.73), smoothstep(0.10, 0.45, h));
+    float s8 = pow(s, 8.0);
+    float s64 = pow(s, 64.0);
+    c = c + float3(1.0, 0.80, 0.52) * (s8 * 0.20 + s64 * 0.28 + pow(s, 700.0) * 0.55);
+
+    // project onto a flat cloud ceiling, so clouds crowd towards the horizon
+    float2 uv = float2(dir.x, dir.z) * (0.17 / (h + 0.13)) + float2(wind, wind);
+    float base = texture(cloud_map, uv).r;
+    float fine = texture(cloud_map, uv * 3.0).r;
+    float n = base + (fine - 0.5) * 0.35;
+    float cover = smoothstep(0.45, 0.68, n) * smoothstep(0.015, 0.09, h);
+
+    // thinner towards the sun means this side of the cloud is lit
+    float toward = texture(cloud_map, uv + float2(-0.012, 0.028)).r;
+    float lit = clamp(0.65 + (base - toward) * 3.5, 0.0, 1.0);
+    float3 cloud = mix(float3(0.62, 0.68, 0.80), float3(1.0, 0.97, 0.93), lit);
+    cloud = cloud + float3(1.0, 0.75, 0.45) * (s8 * (1.0 - cover) * 0.6);
+    c = mix(c, cloud, cover * 0.94);
+
+    float disc = smoothstep(0.99935, 0.99965, s) * (1.0 - cover * 0.75);
+    return mix(c, float3(1.0, 0.98, 0.88), disc);
+}
+
+void main() {
+    float f = clamp(v_fog, 0.0, 1.0);
+    f = f * f;
+    float3 c = v_c;
+
+    if (v_c.x > 5.5 && v_c.x < 7.5) {
+        c = sky(v_n, v_c.y);
+    } else if (v_c.x > 1.5 && v_c.x < 3.5) {
+        c = v_c - float3(2.0, 2.0, 2.0);
+    } else {
+        float3 n = normalize(v_n);
+        float3 l = float3(-0.3150, 0.6157, 0.7223);
+        float3 to_eye = cam.xyz - v_w;
+        float dist = length(to_eye);
+        float3 v = to_eye / dist;
+        float3 base = v_c;
+        float rough = 0.38;     // paint, metal, kerbs
+        float ao = 1.0;
+        float gloss = 1.0;
+        float paint = 0.0;
+        float3 bleed = float3(0.0, 0.0, 0.0);
+        float3 bounce = float3(0.23, 0.29, 0.15);   // light off the grass
+
+        if (v_c.x > 11.5) {
+            base.x = v_c.x - 12.0;
+            paint = 1.0;
+            rough = 0.22;
+            bounce = float3(0.30, 0.27, 0.24);      // cars sit on the road
+        } else if (v_c.x > 7.5) {
+            // ground: baked occlusion, contact shade from cars, surface maps
+            float2 p = v_w.xz;
+            ao = clamp(length(v_n), 0.0, 1.0);
+            ao *= car_ao(p, car0) * car_ao(p, car1) * car_ao(p, car2) * car_ao(p, car3);
+            ao *= car_ao(p, car4) * car_ao(p, car5) * car_ao(p, car6) * car_ao(p, car7);
+            float near = 1.0 - smoothstep(18.0, 80.0, dist);    // no shimmer far off
+            if (dist < 70.0) {
+                bleed = car_bleed(p, car0, tint0) + car_bleed(p, car1, tint1)
+                      + car_bleed(p, car2, tint2) + car_bleed(p, car3, tint3)
+                      + car_bleed(p, car4, tint4) + car_bleed(p, car5, tint5)
+                      + car_bleed(p, car6, tint6) + car_bleed(p, car7, tint7);
+            }
+            float2 slope;
+            if (v_c.x > 9.5) {
+                base.x = v_c.x - 10.0;
+                float4 m = texture(surf_map, p * 0.23);
+                float wear = texture(surf_map, p * 0.019).a;
+                base = base * (1.0 + (m.a - 0.5) * 0.5 * near + (wear - 0.5) * 0.4);
+                slope = (float2(m.r, m.g) - float2(0.5, 0.5)) * (0.5 * near);
+                rough = clamp(0.68 - (wear - 0.5) * 0.7 + (m.b - 0.5) * 0.3 * near, 0.45, 0.9);
+            } else {
+                base.x = v_c.x - 8.0;
+                float dry = texture(surf_map, p * 0.0093).a;
+                float clump = texture(surf_map, p * 0.047).a;
+                float4 m = texture(surf_map, p * 0.19);
+                base = base * mix(float3(0.72, 0.88, 0.85), float3(1.55, 1.22, 0.75),
+                                  smoothstep(0.38, 0.68, dry));
+                base = base * (1.0 + (clump - 0.5) * 0.8) * (1.0 + (m.a - 0.5) * 1.3 * near);
+                slope = (float2(m.r, m.g) - float2(0.5, 0.5)) * (2.6 * near);
+                rough = 0.95;
+                gloss = 0.3;
+            }
+            n = normalize(float3(n.x - slope.x, n.y, n.z - slope.y));   // normal map
+        }
+
+        float ndl = dot(n, l);
+        float diff = max(ndl, 0.0);
+        if (v_c.x > 3.5 && v_c.x < 5.5) {
+            // leaves: clumpy colour, and light wraps round them
+            base.x = v_c.x - 4.0;
+            float near = 1.0 - smoothstep(0.1, 0.45, v_fog);
+            float h = hash3(floor(v_w * 4.5));
+            base = base * (1.0 + (h - 0.5) * 0.8 * near);
+            diff = clamp(ndl * 0.65 + 0.35, 0.0, 1.0);
+            gloss = 0.0;
+        }
+        float lit = 1.0;
+        if (diff > 0.0) {
+            if (v_c.x > 3.5 && v_c.x < 5.5) {
+                // leaves fill much of the screen: one shadow tap, not nine
+                if (range.z > 0.5 && max(abs(v_s.x), abs(v_s.y)) < 1.0) {
+                    lit = tap(float2(v_s.x * 0.5 + 0.5, 0.5 - v_s.y * 0.5), v_s.z - 0.003);
+                }
+            } else {
+                lit = sunlight(max(ndl, 0.0));
+            }
+        }
+
+        // specular highlight (GGX), its width set by the roughness
+        float3 half_v = normalize(l + v);
+        float a = rough * rough;
+        float a2 = a * a;
+        float ndh = max(dot(n, half_v), 0.0);
+        float vdh = max(dot(v, half_v), 0.05);
+        float q = ndh * ndh * (a2 - 1.0) + 1.0;
+        float fres = 0.04 + 0.96 * pow(max(1.0 - vdh, 0.001), 5.0);
+        float spec = min(a2 * fres / (12.566 * q * q * vdh * vdh), 1.5);
+        spec = spec * gloss * lit * step(0.0, ndl) * ao;
+
+        float up = n.y * 0.5 + 0.5;
+        // cheap global illumination: sky from above, the ground's colour from
+        // below, and warm light returned by surfaces facing the sun
+        float3 amb = mix(bounce, float3(0.40, 0.49, 0.66), up);
+        float back = max(dot(n, float3(0.40, 0.0, -0.917)), 0.0);
+        amb = amb + float3(0.13, 0.10, 0.06) * back;
+        if (range.w < 0.5) {        // bounce light off: plain sky and ground
+            amb = mix(float3(0.28, 0.26, 0.24), float3(0.40, 0.49, 0.66), up);
+            bleed = float3(0.0, 0.0, 0.0);
+        }
+        float3 sun = float3(0.90, 0.80, 0.62);
+        c = base * (amb * ao + sun * (diff * lit * (0.5 + 0.5 * ao))) + sun * spec;
+        c = c + base * bleed * 0.55;
+        if (paint > 0.0 && yaw.z > 0.5) {
+            // clear coat: a mirror of sky and ground, strongest at grazing angles
+            float3 r = reflect(-v, n);
+            float3 env = mix(float3(0.20, 0.21, 0.18), float3(0.78, 0.85, 0.93),
+                             smoothstep(-0.08, 0.08, r.y));
+            env = mix(env, float3(0.25, 0.45, 0.82), smoothstep(0.08, 0.7, r.y));
+            float edge = 1.0 - max(dot(n, v), 0.0);
+            float e2 = edge * edge;
+            c = mix(c, env, 0.07 + 0.55 * e2 * edge);
+        }
+        c = mix(c, float3(0.70, 0.78, 0.86), f);
+    }
+    color = float4(c, 1.0);
+}

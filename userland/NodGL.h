@@ -6,7 +6,7 @@
 // NodGL is an independent, clean-room implementation developed for ModuOS.
 // It uses common industry patterns but is not derived from any proprietary API.
 //
-// Copyright © 2025-2026 New Technologies Software
+// Copyright © 2027 New Technologies Software
 // Licensed under GPL v2.0 - See LICENSE.md
 
 #include <stdint.h>

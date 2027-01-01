@@ -1,0 +1,26 @@
+shader vertex;
+
+uniform float4 cam;     // xyz = camera position, w = window aspect
+uniform float4 rot;     // x = cos(turn), y = sin(turn), z = cos(tilt), w = sin(tilt)
+
+in float3 pos : 0;
+in float4 col : 1;      // a = material
+out float4 v_col : 0;
+out float3 v_w   : 1;
+out float4 v_fog : 2;
+
+uniform float4 fog;     // rgb = colour, a = distance (0 = off)
+
+void main() {
+    float3 d = pos - cam.xyz;
+    float x = d.x * rot.x - d.z * rot.y;
+    float z = d.x * rot.y + d.z * rot.x;
+    float y = d.y * rot.z - z * rot.w;        // positive tilt looks up
+    float f = z * rot.z + d.y * rot.w;
+    position = float4(x * 1.7 / cam.w, y * 1.7, (f - 0.1) * 100.0 / 99.9, f);
+    v_col = col;
+    v_w = pos;
+    float amount = 0.0;
+    if (fog.w > 0.0) { amount = clamp(length(d) / fog.w, 0.0, 1.0); }
+    v_fog = float4(fog.xyz, amount * amount);
+}

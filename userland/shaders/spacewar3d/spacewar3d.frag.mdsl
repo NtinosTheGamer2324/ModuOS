@@ -1,0 +1,44 @@
+shader fragment;
+
+in float3 v_n : 0;
+in float3 v_c : 1;
+in float  v_fog : 2;
+
+float hash2(float2 p) {
+    return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float3 space_color(float3 ray) {
+    float3 dir = normalize(ray);
+    float2 grid = dir.xz * 210.0;
+    float2 cell = floor(grid);
+    float2 star_delta = fract(grid) - float2(0.5, 0.5);
+    float star_dist = dot(star_delta, star_delta);
+    float seed = hash2(cell);
+    float stars = (1.0 - smoothstep(0.002, 0.025, star_dist)) *
+                  smoothstep(0.994, 0.999, seed);
+    float3 c = float3(0.003, 0.005, 0.018);
+    float nebula = max(1.0 - abs(dir.y * 0.72 + dir.x * 0.18), 0.0);
+    c += float3(0.045, 0.018, 0.11) * nebula * 0.13;
+
+    float sun = max(dot(dir, normalize(float3(0.0, -0.58, 0.82))), 0.0);
+    c += float3(0.42, 0.13, 0.025) * pow(sun, 12.0) * 0.32;
+    c += float3(1.0, 0.76, 0.34) * pow(sun, 48.0) * 0.55;
+    c += float3(0.72, 0.86, 1.0) * stars * (0.8 + seed);
+    return c;
+}
+
+void main() {
+    if (v_c.x > 5.5) {
+        color = float4(space_color(v_n), 1.0);
+    } else {
+        float3 n = normalize(v_n);
+        float3 light = normalize(float3(-0.38, 0.86, -0.34));
+        float diffuse = max(dot(n, light), 0.0);
+        float3 c = v_c * (0.38 + 0.82 * diffuse);
+        float fog = clamp(v_fog, 0.0, 1.0);
+        fog = fog * fog * 0.30;
+        c = mix(c, float3(0.012, 0.014, 0.03), fog);
+        color = float4(c, 1.0);
+    }
+}

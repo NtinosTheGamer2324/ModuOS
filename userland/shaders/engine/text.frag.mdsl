@@ -1,0 +1,11 @@
+shader fragment;
+
+texture font;           // slot 0
+
+in float2 v_uv  : 0;
+in float3 v_col : 1;
+
+void main() {
+    if (texture(font, v_uv).a < 0.5) { discard; }
+    color = float4(v_col, 1.0);
+}

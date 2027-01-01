@@ -1,0 +1,13 @@
+shader vertex;
+
+in float2 pos : 0;      // clip space
+in float2 uv  : 1;
+in float3 col : 2;
+out float2 v_uv  : 0;
+out float3 v_col : 1;
+
+void main() {
+    position = float4(pos, 0.0, 1.0);
+    v_uv = uv;
+    v_col = col;
+}

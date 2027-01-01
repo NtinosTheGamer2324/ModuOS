@@ -71,10 +71,14 @@
 #define C_DANGER      0xFFE0483Fu
 #define C_WARN        0xFFE0B13Fu
 
-#define C_LOGO_R      0xFFE0483Fu
-#define C_LOGO_G      0xFF5FD37Fu
-#define C_LOGO_B      0xFF6FB2FFu
-#define C_LOGO_Y      0xFFE0B13Fu
+/* ModuOS squirrel logo colours */
+#define C_SQ_TAIL     0xFFC46830u
+#define C_SQ_SHINE    0xFFF0A456u
+#define C_SQ_FUR      0xFFE0843Cu
+#define C_SQ_CHEST    0xFFFADEB4u
+#define C_SQ_EYE      0xFF14171Du
+#define C_SQ_NUT      0xFFE2B45Cu
+#define C_SQ_CAP      0xFF8C5C34u
 
 /* -- Start menu program list ------------------------------------------
  * Edit this table to change what the menu offers. Entries whose file
@@ -250,12 +254,45 @@ static void sset(char *d, int cap, const char *s) {
     d[n] = 0;
 }
 
-/* 2x2 four-colour logo, sq px squares with a 1px gap. */
-static void draw_logo(surf_t *s, int x, int y, int sq) {
-    fill_rect(s, x,          y,          sq, sq, C_LOGO_R);
-    fill_rect(s, x + sq + 1, y,          sq, sq, C_LOGO_G);
-    fill_rect(s, x,          y + sq + 1, sq, sq, C_LOGO_B);
-    fill_rect(s, x + sq + 1, y + sq + 1, sq, sq, C_LOGO_Y);
+/* The ModuOS squirrel (with acorn), 16x16 pixel art. Each character is one
+ * pixel, '.' is transparent. Edit the picture right here. */
+#define LOGO_SZ 16
+static const char k_logo[LOGO_SZ][LOGO_SZ + 1] = {
+    "..TTTT..........",
+    ".TTHHTT.........",
+    "TTHHHHTT..B.....",
+    "TTHHTTTT..BB....",
+    "TTHHTTTT.BBBB...",
+    "TTHHTT...BBEBB..",
+    "TTHHTT...BBBBBB.",
+    "TTHHTT...BBBBB..",
+    "TTHHTTT..BBB....",
+    ".TTHHTT.BBCCB...",
+    ".TTHHTTBBCCCKKK.",
+    "..TTHTTBBCCBNNN.",
+    "..TTTTBBBBCCNNN.",
+    "...TTTBBBBCC.N..",
+    "....TTBBBBB.....",
+    "......BBBBBBB...",
+};
+
+static void draw_logo(surf_t *s, int x, int y) {
+    for (int row = 0; row < LOGO_SZ; row++) {
+        for (int col = 0; col < LOGO_SZ; col++) {
+            uint32_t c;
+            switch (k_logo[row][col]) {
+            case 'T': c = C_SQ_TAIL;  break;
+            case 'H': c = C_SQ_SHINE; break;
+            case 'B': c = C_SQ_FUR;   break;
+            case 'C': c = C_SQ_CHEST; break;
+            case 'E': c = C_SQ_EYE;   break;
+            case 'N': c = C_SQ_NUT;   break;
+            case 'K': c = C_SQ_CAP;   break;
+            default:  continue;
+            }
+            fill_rect(s, x + col, y + row, 1, 1, c);
+        }
+    }
 }
 
 /* ======================================================================
@@ -305,9 +342,8 @@ static void render_bar(void) {
         uint32_t bg = open ? C_BTN_FOCUSED : (hover_start ? C_BTN_HOVER : C_BTN);
         fill_rect(s, bx, by, bw, bh, bg);
         frame_rect(s, bx, by, bw, bh, (open || hover_start) ? C_ACCENT : C_EDGE);
-        int logo = 5, lw = logo * 2 + 1;
-        draw_logo(s, bx + 9, by + (bh - lw) / 2, logo);
-        draw_text(s, bx + 9 + lw + 8, by + (bh - text_h()) / 2, "Start", C_TEXT);
+        draw_logo(s, bx + 7, by + (bh - LOGO_SZ) / 2);
+        draw_text(s, bx + 7 + LOGO_SZ + 7, by + (bh - text_h()) / 2, "Start", C_TEXT);
     }
     /* thin divider between Start and the window buttons */
     fill_rect(s, g_btn_x0 - BTN_GAP - 1, PAD, 1, BAR_H - 2 * PAD + 1, C_EDGE);
@@ -392,8 +428,8 @@ static void render_menu(void) {
     /* header */
     fill_rect(s, 1, 1, s->w - 2, MENU_HDR_H - 1, C_MENU_HDR);
     fill_rect(s, 1, MENU_HDR_H - 1, s->w - 2, 1, C_EDGE);
-    draw_logo(s, 14, (MENU_HDR_H - 13) / 2 + 1, 6);
-    draw_text(s, 14 + 13 + 10, (MENU_HDR_H - text_h()) / 2 + 1, "ModuOS", C_ACCENT);
+    draw_logo(s, 12, (MENU_HDR_H - LOGO_SZ) / 2);
+    draw_text(s, 12 + LOGO_SZ + 9, (MENU_HDR_H - text_h()) / 2 + 1, "ModuOS", C_ACCENT);
 
     for (int i = 0; i < g_nitems; i++) {
         mitem_t *it = &g_items[i];
@@ -528,7 +564,7 @@ static void launch(const char *path) {
 /* Same device + rule as power.c: root only. Returns NULL on success (the
  * machine is going down), or a short message for the menu's status line. */
 static const char *do_power(int action) {
-    if ((int)getuid() != 0) return "Needs root to power off.";
+    if (!(capget() & CAP_POWER)) return "You are not allowed to power off.";
     int fd = open("$/dev/power", O_RDWR, 0);
     if (fd < 0) return "Power device unavailable.";
     int r = invoke(fd, &action, sizeof(action), NULL, 0);

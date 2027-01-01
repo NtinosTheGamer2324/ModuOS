@@ -1,0 +1,37 @@
+shader compute;
+local_size(64, 1, 1);
+buffer float src : 0;
+buffer float dst : 1;
+uniform int n;
+uniform float hx;
+uniform float hy;
+uniform float hm;
+void main() {
+    int i = global_x;
+    if (i < n) {
+        float px = src[i * 4];
+        float py = src[i * 4 + 1];
+        float dx = hx - px;
+        float dy = hy - py;
+        float inv = rsqrt(dx * dx + dy * dy + 0.3);
+        float s = hm * inv * inv * inv;
+        float ax = dx * s;
+        float ay = dy * s;
+        for (int j = 0; j < n; j++) {
+            float ex = src[j * 4] - px;
+            float ey = src[j * 4 + 1] - py;
+            float q = rsqrt(ex * ex + ey * ey + 0.05);
+            float m = 0.004;
+            if (j < 2) { m = 40.0; }
+            float f = m * q * q * q;
+            ax += ex * f;
+            ay += ey * f;
+        }
+        float vx = src[i * 4 + 2] + ax * 0.005;
+        float vy = src[i * 4 + 3] + ay * 0.005;
+        dst[i * 4] = px + vx * 0.005;
+        dst[i * 4 + 1] = py + vy * 0.005;
+        dst[i * 4 + 2] = vx;
+        dst[i * 4 + 3] = vy;
+    }
+}

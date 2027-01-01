@@ -11,7 +11,7 @@ int md_main(long argc, char **argv) {
         return -EINVAL;
     }
 
-    if ((int)getuid() != 0) {
+    if (!(capget() & CAP_POWER)) {
         printf("Permission denied\n");
         return -EPERM;
     }

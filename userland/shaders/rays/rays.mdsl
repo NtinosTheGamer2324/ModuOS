@@ -1,0 +1,138 @@
+shader compute;
+local_size(8, 8, 1);
+buffer int pix : 0;
+uniform float cx;
+uniform float cy;
+uniform float cz;
+uniform float sn;
+uniform float co;
+uniform float sp;
+uniform float cp;
+uniform int w_px;
+uniform int h_px;
+void main() {
+    int x = global_x;
+    int y = global_y;
+    if (x < w_px && y < h_px) {
+        float u = (float(x) - float(w_px) * 0.5) / float(h_px);
+        float v = (float(h_px) * 0.5 - float(y)) / float(h_px);
+        float fz = cp - v * sp;
+        float dx = sn * fz + co * u;
+        float dy = v * cp + sp;
+        float dz = co * fz - sn * u;
+        float il = rsqrt(dx * dx + dy * dy + dz * dz);
+        dx *= il;
+        dy *= il;
+        dz *= il;
+        float ox = cx;
+        float oy = cy;
+        float oz = cz;
+        float r = 0.0;
+        float g = 0.0;
+        float b = 0.0;
+        float w = 1.0;
+        for (int bounce = 0; bounce < 4; bounce++) {
+            float best = 1000.0;
+            int hit = -1;
+            for (int k = 0; k < 3; k++) {
+                float px = ox - (float(k) * 2.4 - 2.4);
+                float py = oy - 1.0;
+                float pz = oz;
+                if (k == 1) { pz -= 1.5; }
+                float h = px * dx + py * dy + pz * dz;
+                float d = h * h - (px * px + py * py + pz * pz - 1.0);
+                if (d > 0.0) {
+                    float t = 0.0 - h - sqrt(d);
+                    if (t > 0.001 && t < best) {
+                        best = t;
+                        hit = k;
+                    }
+                }
+            }
+            if (dy < -0.001) {
+                float tf = 0.0 - oy / dy;
+                if (tf > 0.001 && tf < best) {
+                    best = tf;
+                    hit = 3;
+                }
+            }
+            if (hit < 0) {
+                float up = dy;
+                if (up < 0.0) { up = 0.0; }
+                r += w * (0.65 - 0.5 * up);
+                g += w * (0.75 - 0.4 * up);
+                b += w * (0.95 - 0.2 * up);
+                w = 0.0;
+                bounce = 4;
+            } else {
+                ox += dx * best;
+                oy += dy * best;
+                oz += dz * best;
+                float nx = 0.0;
+                float ny = 1.0;
+                float nz = 0.0;
+                float ar = 0.85;
+                float ag = 0.85;
+                float ab = 0.85;
+                float refl = 0.25;
+                if (hit == 3) {
+                    int chk = int(ox + 100.0) + int(oz + 100.0);
+                    if ((chk & 1) == 1) {
+                        ar = 0.15;
+                        ag = 0.15;
+                        ab = 0.18;
+                    }
+                } else {
+                    nx = ox - (float(hit) * 2.4 - 2.4);
+                    ny = oy - 1.0;
+                    nz = oz;
+                    if (hit == 1) { nz -= 1.5; }
+                    refl = 0.5;
+                    ar = 0.9;
+                    ag = 0.2;
+                    ab = 0.15;
+                    if (hit == 1) {
+                        refl = 0.9;
+                        ar = 0.9;
+                        ag = 0.9;
+                    }
+                    if (hit == 2) {
+                        ar = 0.15;
+                        ab = 0.9;
+                        ag = 0.4;
+                    }
+                }
+                float light = nx * 0.505 + ny * 0.808 - nz * 0.303;
+                if (light < 0.0) { light = 0.0; }
+                for (int k = 0; k < 3; k++) {
+                    float px = ox - (float(k) * 2.4 - 2.4);
+                    float py = oy - 1.0;
+                    float pz = oz;
+                    if (k == 1) { pz -= 1.5; }
+                    float h = px * 0.505 + py * 0.808 - pz * 0.303;
+                    float d = h * h - (px * px + py * py + pz * pz - 1.0);
+                    if (d > 0.0 && h < -0.01) { light = 0.0; }
+                }
+                float lit = w * (1.0 - refl) * (0.25 + 0.75 * light);
+                r += ar * lit;
+                g += ag * lit;
+                b += ab * lit;
+                w *= refl;
+                float dn = 2.0 * (dx * nx + dy * ny + dz * nz);
+                dx -= dn * nx;
+                dy -= dn * ny;
+                dz -= dn * nz;
+                ox += nx * 0.002;
+                oy += ny * 0.002;
+                oz += nz * 0.002;
+            }
+        }
+        int ir = int(r * 255.0);
+        int ig = int(g * 255.0);
+        int ib = int(b * 255.0);
+        if (ir > 255) { ir = 255; }
+        if (ig > 255) { ig = 255; }
+        if (ib > 255) { ib = 255; }
+        pix[y * w_px + x] = ir * 65536 + ig * 256 + ib - 16777216;
+    }
+}

@@ -2016,7 +2016,7 @@ int md_main(long argc, char **argv) {
     // consume the first daemon's client requests.
     int shm_handle = shm_open(NETD_IPC_SHM_NAME,
                               O_RDWR | SHM_O_CREAT | SHM_O_EXCL,
-                              0644, sizeof(netd_shm_t));
+                              0666, sizeof(netd_shm_t));
     if (shm_handle < 0) {
         printf("netd: shm_open(%s) failed (errno=%d)\n", NETD_IPC_SHM_NAME, -shm_handle);
         close(g_net_fd);

@@ -1,0 +1,193 @@
+shader fragment;
+
+// bowling: an oiled lane lit by a row of ceiling lamps, soft shadows under the
+// ball and pins, glossy pins and a ball with finger holes.
+// The red channel of the vertex colour carries the material:
+//   < 1.5 plain, +2 unlit, +4 lane wood, +8 glossy pin, +12 wall, +14 ceiling,
+//   +16 carpet, >= 19 ball (20 + local x).
+
+uniform float4 cam;
+uniform float4 yaw;
+uniform float4 proj;
+uniform float4 range;
+uniform float4 sun_u;
+uniform float4 sun_v;
+uniform float4 sun_d;
+uniform float4 ball;    // x, z, casts a shadow
+uniform float4 look;    // ball colour
+uniform float4 pin0;    // base x, z, head x, z
+uniform float4 pin1;
+uniform float4 pin2;
+uniform float4 pin3;
+uniform float4 pin4;
+uniform float4 pin5;
+uniform float4 pin6;
+uniform float4 pin7;
+uniform float4 pin8;
+uniform float4 pin9;
+texture surf_map : 0;   // height (a) is a tiling noise
+
+in float3 v_n : 0;
+in float3 v_c : 1;
+in float3 v_w : 3;
+
+float shade_pin(float2 p, float4 s) {
+    float2 a = s.xy;
+    float2 q = p - a;
+    if (dot(q, q) > 0.36) { return 1.0; }
+    float2 d = s.zw - a;
+    float t = clamp(dot(q, d) / max(dot(d, d), 0.0001), 0.0, 1.0);
+    return 0.45 + 0.55 * smoothstep(0.03, 0.14, length(q - d * t));
+}
+
+float shadows(float2 p) {
+    float s = shade_pin(p, pin0) * shade_pin(p, pin1) * shade_pin(p, pin2) * shade_pin(p, pin3);
+    s = s * shade_pin(p, pin4) * shade_pin(p, pin5) * shade_pin(p, pin6) * shade_pin(p, pin7);
+    s = s * shade_pin(p, pin8) * shade_pin(p, pin9);
+    if (ball.z > 0.5) { s = s * (0.35 + 0.65 * smoothstep(0.04, 0.17, length(p - ball.xy))); }
+    return s;
+}
+
+// coloured light the neon on the side walls throws into the room
+float3 spill(float3 w) {
+    float side = smoothstep(0.5, 5.4, abs(w.x));
+    float3 tint = float3(0.55, 0.10, 0.45);
+    if (w.x > 0.0) { tint = float3(0.05, 0.32, 0.55); }
+    return tint * (side * 0.55);
+}
+
+// the painted wall above the pins: a sunset behind rolling hills
+float3 mural(float2 p) {
+    float h = clamp((p.y - 1.5) / 2.1, 0.0, 1.0);
+    float3 c = mix(float3(0.95, 0.38, 0.22), float3(0.16, 0.08, 0.38), smoothstep(0.05, 0.85, h));
+    float r = length(float2(p.x, p.y - 1.75));
+    c = mix(float3(1.0, 0.76, 0.28), c, smoothstep(0.98, 1.02, r));
+    float band = step(0.5, fract(p.y * 9.0));
+    if (p.y < 2.2 && r < 1.0) { c = c * (0.75 + 0.25 * band); }
+    float far_hill = 1.95 + 0.20 * sin(p.x * 1.1 + 1.0) + 0.08 * sin(p.x * 3.3);
+    float near_hill = 1.72 + 0.14 * sin(p.x * 1.9 + 4.0);
+    if (p.y < far_hill && r > 1.0) { c = float3(0.20, 0.09, 0.34); }
+    if (p.y < near_hill) { c = float3(0.08, 0.05, 0.20); }
+    return c;
+}
+
+void main() {
+    float3 c = v_c;
+    if (v_c.x > 1.5 && v_c.x < 3.5) {
+        c = float3(v_c.x - 2.0, v_c.y, v_c.z);
+    } else {
+        float3 n = normalize(v_n);
+        float3 v = normalize(cam.xyz - v_w);
+        // nearest ceiling lamp above this lane
+        float lx = floor(v_w.x / 1.72 + 0.5) * 1.72;
+        float lz = floor(v_w.z / 4.0 + 0.5) * 4.0;
+        float3 to_l = float3(lx, 3.4, lz) - v_w;
+        float3 l = normalize(to_l);
+        float ndl = max(dot(n, l), 0.0);
+        float ndh = max(dot(n, normalize(l + v)), 0.0);
+        float deck = smoothstep(15.0, 18.5, v_w.z) * (1.0 - smoothstep(19.6, 19.9, v_w.z));
+        float pool = clamp(1.25 - length(to_l.xz) * 0.22, 0.55, 1.0);
+        float3 warm = float3(1.0, 0.94, 0.84);
+        float3 light = float3(0.36, 0.37, 0.46) + warm * (0.62 * ndl * pool + 0.32 * deck) + spill(v_w);
+
+        if (v_c.x > 18.5) {
+            float3 local = normalize(float3(v_c.x - 20.0, v_c.y, v_c.z));
+            float g = texture(surf_map, local.xy * 0.7 + local.z * 0.31).a;
+            float3 base = look.rgb * (0.65 + 0.75 * smoothstep(0.35, 0.68, g));
+            float hole = max(dot(local, float3(0.0, 0.94, -0.34)),
+                             max(dot(local, float3(0.28, 0.93, 0.23)), dot(local, float3(-0.28, 0.93, 0.23))));
+            base = mix(base, float3(0.015, 0.015, 0.015), smoothstep(0.975, 0.98, hole));
+            float edge = 1.0 - max(dot(n, v), 0.0);
+            c = base * light + float3(0.25, 0.27, 0.32) * (edge * edge * edge);
+            c = c + float3(1.0, 0.95, 0.85) * pow(ndh, 90.0) * 0.85;
+        } else if (v_c.x > 15.5) {
+            // carpet: the confetti pattern every alley has
+            float2 p = v_w.xz * 2.2;
+            float2 cell = floor(p);
+            float k = fract(sin(dot(cell, float2(12.9898, 78.233))) * 43758.5453);
+            float3 base = float3(0.13, 0.07, 0.20);
+            float d = length(fract(p) - float2(0.5, 0.5));
+            if (d < 0.30) {
+                if (k > 0.80) { base = float3(0.75, 0.15, 0.45); }
+                else if (k > 0.62) { base = float3(0.08, 0.55, 0.65); }
+                else if (k > 0.52) { base = float3(0.85, 0.62, 0.10); }
+            }
+            c = base * light;
+        } else if (v_c.x > 13.5) {
+            // ceiling panels, with a glow round each lamp
+            float2 g = abs(fract(v_w.xz * float2(0.58, 0.5)) - float2(0.5, 0.5));
+            float seam = smoothstep(0.46, 0.49, max(g.x, g.y));
+            float halo = 1.0 - smoothstep(0.1, 1.3, length(float2(v_w.x - lx, (v_w.z - lz) * 2.0)));
+            c = float3(0.10, 0.09, 0.16) * (1.0 - 0.45 * seam) + float3(0.45, 0.38, 0.30) * halo * halo + spill(v_w) * 0.25;
+        } else if (v_c.x > 11.5) {
+            if (abs(n.z) > 0.5) {
+                c = mural(v_w.xy) * 0.92;
+            } else {
+                // side walls: panels washed by uplights, two neon lines
+                float bay = fract(v_w.z / 3.0);
+                float3 base = float3(0.20, 0.13, 0.30);
+                if (mod(floor(v_w.z / 3.0), 2.0) > 0.5) { base = float3(0.13, 0.15, 0.32); }
+                float wash = (1.0 - smoothstep(0.05, 0.45, abs(bay - 0.5))) * (1.0 - smoothstep(0.1, 2.6, v_w.y));
+                c = base * (0.75 + 1.7 * wash);
+                c = c * (1.0 - 0.5 * (1.0 - smoothstep(0.01, 0.03, min(bay, 1.0 - bay))));
+                float3 neon = float3(1.0, 0.22, 0.75);
+                if (v_w.x > 0.0) { neon = float3(0.15, 0.85, 1.0); }
+                float line = min(abs(v_w.y - 2.55), abs(v_w.y - 0.55));
+                c = mix(c, neon, 1.0 - smoothstep(0.02, 0.045, line));
+                c = c + neon * (0.22 * (1.0 - smoothstep(0.04, 0.45, line)));
+            }
+        } else if (v_c.x > 7.5) {
+            float3 base = float3(v_c.x - 8.0, v_c.y, v_c.z);
+            float edge = 1.0 - max(dot(n, v), 0.0);
+            c = base * (light + float3(0.12, 0.12, 0.12)) + float3(0.9, 0.9, 0.85) * pow(ndh, 50.0) * 0.5;
+            c = c + float3(0.25, 0.30, 0.50) * (edge * edge * edge);
+        } else if (v_c.x > 3.5) {
+            float3 base = float3(v_c.x - 4.0, v_c.y, v_c.z);
+            float board = floor(v_w.x * 37.0 + 40.0);
+            float tone = fract(sin(board * 12.9898) * 43758.5453);
+            float grain = texture(surf_map, float2(v_w.z * 0.11 + tone, v_w.x * 2.3)).a;
+            base = base * (0.82 + 0.20 * tone + 0.28 * (grain - 0.5));
+            float ax = abs(v_w.x);
+            if (ax < 0.53) {
+                // foul line, dots and the seven arrows
+                base = mix(base, float3(0.03, 0.02, 0.02), 1.0 - smoothstep(0.012, 0.02, abs(v_w.z)));
+                float k = floor(v_w.x / 0.133 + 0.5);
+                if (abs(k) < 3.5) {
+                    float ox = v_w.x - k * 0.133;
+                    float tip = 4.9 - abs(k) * 0.28;
+                    float along = tip - v_w.z;
+                    if (along > 0.0 && along < 0.34 && abs(ox) < along * 0.11) { base = float3(0.16, 0.05, 0.03); }
+                    if (length(float2(ox, (v_w.z - 2.1) * 0.6)) < 0.014) { base = float3(0.14, 0.06, 0.03); }
+                }
+            }
+            float shade = shadows(v_w.xz);
+            c = base * light * shade;
+            // oil: a long mirror streak of every lamp, stronger at a low angle
+            float3 r = reflect(-v, n);
+            float glare = 0.0;
+            if (r.y > 0.02) {
+                float t = (3.4 - v_w.y) / r.y;
+                float qx = v_w.x + r.x * t;
+                float qz = v_w.z + r.z * t;
+                float dz = qz - floor(qz / 4.0 + 0.5) * 4.0;
+                qx = qx - floor(qx / 1.72 + 0.5) * 1.72;
+                glare = (1.0 - smoothstep(0.25, 0.75, abs(qx))) * (1.0 - smoothstep(0.3, 1.0, abs(dz)));
+            }
+            float edge = 1.0 - max(dot(n, v), 0.0);
+            float e2 = edge * edge;
+            c = c + float3(1.0, 0.93, 0.80) * (glare * (0.12 + 0.30 * e2) * shade);
+            c = mix(c, float3(0.28, 0.22, 0.40), e2 * e2 * 0.40);
+        } else {
+            // polished trim and furniture: a highlight and a cool rim show the curves
+            float edge = 1.0 - max(dot(n, v), 0.0);
+            float solid = clamp(dot(v_c, float3(1.6, 1.6, 1.6)), 0.0, 1.0);
+            c = v_c * light + (warm * pow(ndh, 40.0) * 0.30 + float3(0.10, 0.12, 0.24) * (edge * edge)) * solid;
+        }
+        c = clamp(c, 0.0, 1.0);
+        c = c * c * (float3(3.0, 3.0, 3.0) - c * 2.0) * 0.25 + c * 0.75;
+        // a little coloured haze gives the hall its depth
+        float haze = smoothstep(10.0, 34.0, length(v_w - cam.xyz)) * (1.0 - deck);
+        c = mix(c, float3(0.20, 0.12, 0.32), haze * 0.22);
+    }
+    color = float4(c, 1.0);
+}

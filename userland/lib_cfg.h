@@ -17,7 +17,7 @@
  *  bool=true
  *  float=123.0f
  *  #* 
- *  This is Multiline commend
+ *  This is Multiline comment
  *  Hi!
  *  *#
  */

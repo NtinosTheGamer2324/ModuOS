@@ -433,6 +433,7 @@ typedef struct {
     char     user[UCTL_NAME_MAX];
     int      uid;
     int      gid;
+    uint64_t caps;
 
     uint32_t remote_chan;
     uint32_t remote_win;
@@ -1102,6 +1103,7 @@ static int sshd_auth(void) {
             memcpy(sshd.user, ubuf, ul + 1);
             sshd.uid = (int)resp.uid;
             sshd.gid = (int)resp.gid;
+            sshd.caps = resp.caps;
             sshd_wr_init(&w);
             sshd_wr_u8(&w, SSHD_MSG_USERAUTH_SUCCESS);
             return sshd_wr_send(&w);
@@ -1133,14 +1135,13 @@ static void sshd_pty_set_winsize(int master, uint16_t rows, uint16_t cols) {
 
 // Same sequence getty, mdterm and ursd use. ModuOS keeps one global fd table,
 // so the child must not close the master and must not dup2; the shell reaches
-// the pty through its controlling tty instead. gid is dropped before uid, as
-// login.c does, since setgid needs the privilege setuid gives up.
+// the pty through its controlling tty instead.
 static __attribute__((noreturn)) void sshd_shell_child(const char *slave) {
     if (setsid() < 0) _exit(2);
     int slave_fd = open(slave, O_RDWR, 0);
     if (slave_fd < 0) _exit(3);
     if (tty_set_ctty(slave_fd) < 0) _exit(4);
-    if (setgid(sshd.gid) != 0 || setuid(sshd.uid) != 0) _exit(126);
+    if (setcred(sshd.uid, sshd.gid, sshd.caps) != 0) _exit(126);
 
     char env_user[48], env_logname[52], env_term[48];
     snprintf(env_user, sizeof(env_user), "USER=%s", sshd.user);
@@ -1616,8 +1617,8 @@ int md_main(long argc, char **argv) {
         printf("usage: sshd [-p port]\n");
         return 2;
     }
-    if (geteuid() != 0) {
-        printf("sshd: must run as root to switch to the login user\n");
+    if (!(capget() & CAP_SETUID)) {
+        printf("sshd: needs CAP_SETUID to switch to the login user\n");
         return 1;
     }
     if (sshd_hostkey_load() != 0) return 1;

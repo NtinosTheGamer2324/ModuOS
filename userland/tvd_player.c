@@ -26,7 +26,7 @@
  *   F           — fit-to-screen zoom toggle
  *   ESC         — quit
  *
- * Copyright © 2026 New Technologies Software — GPL v2.0
+ * Copyright © 2027 New Technologies Software — GPL v2.0
  */
 
 #include "libc/libc.h"

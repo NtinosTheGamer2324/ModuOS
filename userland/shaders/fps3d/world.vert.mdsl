@@ -1,0 +1,38 @@
+shader vertex;
+
+// Camera uniforms (constant buffer 0, 16 floats)
+uniform float4 cam;     // xyz = eye position
+uniform float4 rot;     // x = cos(yaw), y = sin(yaw), z = cos(pitch), w = sin(pitch)
+uniform float4 proj;    // x = focal / aspect, y = focal, z = near, w = far
+uniform float4 fx;      // x = muzzle flash 0..1, y = time (seconds)
+
+in float3 pos : 0;      // world space
+in float3 nrm : 1;      // world-space normal
+in float4 col : 2;      // rgb = colour, a = material id
+
+out float3 v_n   : 0;
+out float4 v_c   : 1;
+out float3 v_w   : 2;
+out float3 v_cam : 3;
+out float2 v_fx  : 4;
+
+void main() {
+    float3 d = pos - cam.xyz;
+
+    // yaw: forward = (sin a, 0, cos a), right = (cos a, 0, -sin a)
+    float vx = d.x * rot.x - d.z * rot.y;
+    float fz = d.x * rot.y + d.z * rot.x;
+
+    // pitch: positive looks up
+    float vy = d.y * rot.z - fz * rot.w;
+    float vz = fz * rot.z + d.y * rot.w;
+
+    float depth = (vz - proj.z) * proj.w / (proj.w - proj.z);
+    position = float4(vx * proj.x, vy * proj.y, depth, vz);
+
+    v_n = nrm;
+    v_c = col;
+    v_w = pos;
+    v_cam = cam.xyz;
+    v_fx = fx.xy;
+}

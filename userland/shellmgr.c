@@ -1,7 +1,6 @@
 #include "libc/libc.h"
-#include "lib_cfg.h"
+#include "reg.h"
 
-#define AUTOSTART "/ModuOS/shared/config/.autoshell.cfg"
 #define MAX_APPS 16
 
 #define ANSI_RED     "\033[31m"
@@ -63,8 +62,8 @@ int md_main(long argc, char **argv) {
     (void)argv;
 
     config_file_t cfg;
-    if (OpenFile(AUTOSTART, &cfg) != 0) {
-        printf("ERR: Could not open config file (%s)\n", AUTOSTART);
+    if (reg_open(&cfg) != 0) {
+        printf("ERR: Could not open the registry (%s)\n", REG_FILE);
         return -1;
     }
 
@@ -72,8 +71,8 @@ int md_main(long argc, char **argv) {
     int app_count = 0;
 
     for (int i = 1; i <= MAX_APPS; i++) {
-        char section[32];
-        snprintf(section, sizeof(section), "App%d", i);
+        char section[48];
+        snprintf(section, sizeof(section), REG_KEY_AUTOSTART "/App%d", i);
 
         char path[128];
         if (GetStringValue(section, "path", &cfg, path, sizeof(path)) != 0) {
@@ -92,7 +91,7 @@ int md_main(long argc, char **argv) {
     CloseFile(&cfg);
 
     if (app_count == 0) {
-        printf("No applications found in config.\n");
+        printf("No applications found in %s.\n", REG_KEY_AUTOSTART);
         return 0;
     }
 

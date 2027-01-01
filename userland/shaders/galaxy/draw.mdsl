@@ -1,0 +1,35 @@
+shader compute;
+local_size(64, 1, 1);
+buffer float body : 0;
+buffer int heat : 1;
+buffer int pix : 2;
+uniform int count;
+uniform int splat;
+uniform int w_px;
+uniform int h_px;
+uniform float scale;
+void main() {
+    int i = global_x;
+    if (i < count) {
+        if (splat == 1) {
+            int x = int(body[i * 4] * scale + float(w_px) * 0.5);
+            int y = int(body[i * 4 + 1] * scale + float(h_px) * 0.5);
+            if (x >= 0 && x < w_px - 1 && y >= 0 && y < h_px - 1) {
+                int p = y * w_px + x;
+                atomic_add(heat[p], 90);
+                atomic_add(heat[p + 1], 40);
+                atomic_add(heat[p + w_px], 40);
+            }
+        } else {
+            int h = heat[i];
+            int r = h;
+            int g = h / 2;
+            int b = h / 4 + h / 8;
+            if (r > 255) { r = 255; }
+            if (g > 255) { g = 255; }
+            if (b > 255) { b = 255; }
+            pix[i] = r * 65536 + g * 256 + b - 16777216;
+            heat[i] = h * 3 / 4;
+        }
+    }
+}

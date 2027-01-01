@@ -65,7 +65,9 @@ DYNAMIC_APPS="demo_dyn:demo_gfx
     teseraris:fnt
     screensaver:fnt
     gfxclock:fnt
+    mousedemo:fnt
     mdw:fnt
+    mdw_gpu3d:fnt
     demo_welcome:fnt
     demo_notes:fnt
     mdw_test:fnt
@@ -81,6 +83,10 @@ DYNAMIC_APPS="demo_dyn:demo_gfx
     sshc:crypto
     sshd:crypto
     zenith5.1:cfg
+    zsfetch:cfg
+    coreutils/uname:cfg
+    coreutils_uname:cfg
+    proc:cfg
     comview:fnt
     mdwlogon:fnt,windows,guitk
     setup:fnt,windows,guitk
@@ -92,12 +98,29 @@ DYNAMIC_APPS="demo_dyn:demo_gfx
     mdnet:fnt,windows,guitk
     mdclock:fnt,windows,guitk
     plainedit:fnt,windows,guitk
-    taskmgr:fnt,windows,guitk
+    taskmgr:fnt,windows,guitk,cfg
     mdqr:fnt,windows,guitk,qrcode
     mdpaint:fnt,windows,guitk
     mdplay:fnt,windows,guitk
+    audiofy:fnt,windows,guitk
     mdaudmgr:fnt,windows,guitk
-    mdlock:fnt,windows,guitk"
+    mdlock:fnt,windows,guitk
+    regedit:fnt,windows,guitk
+    bowling:fnt,windows,guitk
+    dash3d:fnt,windows,guitk
+    fps3d:fnt,windows,guitk
+    golf3d:fnt,windows,guitk
+    pool8:fnt,windows,guitk
+    racer3d:fnt,windows,guitk
+    shsphere:fnt,windows,guitk
+    spacewar3d:fnt,windows,guitk
+    pong:fnt,windows,guitk
+    cube3d:fnt,windows,guitk
+    galaxy:fnt,windows,guitk
+    rays:fnt,windows,guitk
+    mygame:fnt,windows,guitk
+    medemo:fnt,windows,guitk
+    diagtest:fnt,windows,guitk"
 
 list_has() {
     for item in $2; do
@@ -124,6 +147,10 @@ dyn_app_libs() {
 ld_app() {
     app="$1"
     shift
+    case "$app" in
+        bowling|dash3d|fps3d|golf3d|pool8|racer3d|shsphere|spacewar3d|pong|cube3d|galaxy|rays|mygame|medemo)
+            set -- "$BUILD_DIR/lib_gpupopup.o" "$@" ;;
+    esac
     app_libs=$(dyn_app_libs "$app")
 
     count=$#
@@ -381,8 +408,8 @@ for obj in "$BUILD_DIR"/*.o; do
             ld_app "$base" "$obj" "$BUILD_DIR/nodds_client.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
                 --hash-style=sysv
             ;;
-            
-        calcgfx|snakegfx|raygfx|froggergfx|mousedemo|sysmon|miniwm|neontank|gfxtest)
+
+        calcgfx|snakegfx|raygfx|froggergfx|mousedemo|miniwm|neontank|gfxtest)
             bin="$DIST_DIR/${base}.sqr"
             echo "[BUILD] LD(app static NodGL) $obj + lib_NodGL.o + lib_gfx2d.o -> $bin"
             ld_app "$base" "$obj" "$BUILD_DIR/lib_NodGL.o" "$BUILD_DIR/lib_gfx2d.o" -T "$LD_SCRIPT_APP" -o "$bin" \
@@ -401,7 +428,7 @@ for obj in "$BUILD_DIR"/*.o; do
             ld_app "$base" "$obj" "$BUILD_DIR/lib_NodGL.o" "$BUILD_DIR/lib_gfx2d.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
                 --hash-style=sysv
             ;;
-        NodGL_demo|NodGL_benchmark|NodGL_triangle|NodGL_stress_test|NodGLDiag|malwar)
+        NodGL_demo|NodGL_benchmark|NodGL_triangle|NodGL_stress_test|NodGLDiag|gputest|computedemo|cube3d|galaxy|rays|gpudiag|malwar)
             bin="$DIST_DIR/${base}.sqr"
             echo "[BUILD] LD(app static NodGL) $obj + lib_NodGL.o + lib_gfx2d.o -> $bin"
             ld_app "$base" "$obj" "$BUILD_DIR/lib_NodGL.o" "$BUILD_DIR/lib_gfx2d.o" -T "$LD_SCRIPT_APP" -o "$bin" \
@@ -413,10 +440,28 @@ for obj in "$BUILD_DIR"/*.o; do
             ld_app "$base" "$obj" "$BUILD_DIR/lib_NodGL.o" "$BUILD_DIR/lib_gfx2d.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
                 --hash-style=sysv
             ;;
+        mdw_gpu3d)
+            bin="$DIST_DIR/${base}.sqr"
+            echo "[BUILD] LD(app static gfx2d+fnt) $obj + lib_gfx2d.o + lib_fnt.o -> $bin"
+            ld_app "$base" "$obj" "$BUILD_DIR/lib_gfx2d.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
+                --hash-style=sysv
+            ;;
         demo_welcome|demo_notes|mdw_test|mdterm|mdparted_gui|mdbindkeys|mdinfo|mdfm|mdedit|mdtaskbar|mddesktop)
             bin="$DIST_DIR/${base}.sqr"
             echo "[BUILD] LD(app static fnt) $obj + lib_fnt.o -> $bin"
             ld_app "$base" "$obj" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
+                --hash-style=sysv
+            ;;
+        mygame|medemo)
+            bin="$DIST_DIR/${base}.sqr"
+            echo "[BUILD] LD(app static mdengine) $obj -> $bin"
+            ld_app "$base" "$obj" "$BUILD_DIR/lib_mdengine.o" "$BUILD_DIR/lib_gfx2d.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
+                --hash-style=sysv
+            ;;
+        shsphere)
+            bin="$DIST_DIR/${base}.sqr"
+            echo "[BUILD] LD(app static gfx2d+fnt) $obj + lib_gfx2d.o + lib_fnt.o -> $bin"
+            ld_app "$base" "$obj" "$BUILD_DIR/lib_gfx2d.o" "$BUILD_DIR/lib_fnt.o" -T "$LD_SCRIPT_APP" -o "$bin" \
                 --hash-style=sysv
             ;;
         shader_demo)

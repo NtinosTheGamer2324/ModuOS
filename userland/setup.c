@@ -1,28 +1,36 @@
 /*
- * setup.c -- ModuOS SETUP (GUI installer, mdw client built on guitk)
+ * setup.c -- ModuOS SETUP (classic GUI installer, mdw client built on guitk)
  *
  * Runs as a normal window under mdw: widgets come from lib_guitk, input and
  * cursor handling belong to mdw. Start mdw first (the installer ISO's
  * autostart does).
  *
- * This DOES NOT install a bootloader. Run SETUP first, then GRUBINSTALL.
+ * When the Boot Configuration component is selected, setup runs
+ * /Apps/grub-install.sqr after copying files to install GRUB on the target
+ * disk (BIOS/MBR only).
  *
  * Wizard pages:
  *   1. Welcome
- *   2. Target disk   -- partition table editor (from mdparted_gui), mount /
+ *   2. Components    -- optional feature selection; Core System is required
+ *   3. Destination   -- partition table editor (from mdparted_gui), mount /
  *                       unmount (from coreutils mount/umount), FS choice + label
- *   3. Confirm       -- summary, "format" checkbox
- *   4. Installing    -- [format ->] mount -> mkdirs -> copies, with progress bar
- *   5. Done
+ *   4. Summary       -- selected components, target summary, format checkbox
+ *   5. Installing    -- [format ->] mount -> mkdirs -> copies, with progress
+ *   6. Finish
+ *
+ * Launch arguments:
+ *   --cannot-exit    Removes the title-bar minimize, maximize and close
+ *                    buttons and disables the installer's own Quit/Close
+ *                    actions.
  *
  * Engines are the same ones the console tools use:
  *   partitioning : vdrive_read_sector()/vdrive_write_sector() on the MBR
  *   formatting   : vfs_mkfs()  (same request the `mkfs` coreutil builds)
  *   mounting     : mount_drive() / unmount_slot() / list_mounts()
  *
- * Destructive disk actions (Wipe, Delete) need a typed "yes" on a dedicated
- * confirmation page. Formatting only happens from the Confirm page with the
- * Format box ticked.
+ * Destructive disk actions (Wipe, Delete) need a typed "yes" in a modal popup
+ * dialog. Formatting only happens from the Summary page with the Format box
+ * ticked.
  *
  * The install runs synchronously inside the Install button callback. It keeps
  * the window painted through ui_pump(), which drops every input event except
@@ -42,6 +50,7 @@ static char g_disk_path[256] = "";
 
 /* Directories to create on the target */
 const char *mk_dirs[] = {
+    "/appdata/",
     "/Apps/",
     "/Users/",
     "/ModuOS/",
@@ -75,157 +84,238 @@ const char *mk_dirs[] = {
     "/ModuOS/System64/boot/grub/",
     "/ModuOS/System64/boot/krane/",
     "/ModuOS/System64/md/",
+    "/ModuOS/System64/registry/",
     "/ModuOS/System64/ssh/",
 };
 int g_mkdirs = sizeof(mk_dirs) / sizeof(mk_dirs[0]);
+
+/* Selectable installation components. Every cp_files entry belongs to one
+ * bit; the Core System bit is always present and cannot be cleared from the
+ * Components page. */
+#define FEAT_CORE    (1u << 0)
+#define FEAT_DESKTOP (1u << 1)
+#define FEAT_NETWORK (1u << 2)
+#define FEAT_DRIVERS (1u << 3)
+#define FEAT_UTILS   (1u << 4)
+#define FEAT_BOOT    (1u << 5)
+#define FEAT_GAMES   (1u << 6)
+#define FEAT_ALL     (FEAT_CORE | FEAT_DESKTOP | FEAT_GAMES | FEAT_NETWORK | \
+                      FEAT_DRIVERS | FEAT_UTILS | FEAT_BOOT)
 
 /* Files to copy from ISO root to target */
 typedef struct {
     const char *src;
     const char *dst;
+    unsigned    feat;
 } cp_file_t;
 
 const cp_file_t cp_files[] = {
 
-    /* Root applications */
-    {"/Apps/", "/Apps/"},
+    /* Desktop environment and applications */
+    {"/Apps/", "/Apps/", FEAT_DESKTOP},
+
+    /* Games (also listed explicitly so /Apps/ can skip them) */
+    {"/Apps/bowling.sqr",      "/Apps/bowling.sqr",      FEAT_GAMES},
+    {"/Apps/breakout.sqr",     "/Apps/breakout.sqr",     FEAT_GAMES},
+    {"/Apps/dash3d.sqr",       "/Apps/dash3d.sqr",       FEAT_GAMES},
+    {"/Apps/doomgeneric.sqr",  "/Apps/doomgeneric.sqr",  FEAT_GAMES},
+    {"/Apps/fps3d.sqr",        "/Apps/fps3d.sqr",        FEAT_GAMES},
+    {"/Apps/froggergfx.sqr",   "/Apps/froggergfx.sqr",   FEAT_GAMES},
+    {"/Apps/golf3d.sqr",       "/Apps/golf3d.sqr",       FEAT_GAMES},
+    {"/Apps/maze2d.sqr",       "/Apps/maze2d.sqr",       FEAT_GAMES},
+    {"/Apps/mddino.sqr",       "/Apps/mddino.sqr",       FEAT_GAMES},
+    {"/Apps/medemo.sqr",       "/Apps/medemo.sqr",       FEAT_GAMES},
+    {"/Apps/minesgfx.sqr",     "/Apps/minesgfx.sqr",     FEAT_GAMES},
+    {"/Apps/mygame.sqr",       "/Apps/mygame.sqr",       FEAT_GAMES},
+    {"/Apps/neontank.sqr",     "/Apps/neontank.sqr",     FEAT_GAMES},
+    {"/Apps/platformer.sqr",   "/Apps/platformer.sqr",   FEAT_GAMES},
+    {"/Apps/pong.sqr",         "/Apps/pong.sqr",         FEAT_GAMES},
+    {"/Apps/pool8.sqr",        "/Apps/pool8.sqr",        FEAT_GAMES},
+    {"/Apps/racer3d.sqr",      "/Apps/racer3d.sqr",      FEAT_GAMES},
+    {"/Apps/racergfx.sqr",     "/Apps/racergfx.sqr",     FEAT_GAMES},
+    {"/Apps/raygfx.sqr",       "/Apps/raygfx.sqr",       FEAT_GAMES},
+    {"/Apps/rays.sqr",         "/Apps/rays.sqr",         FEAT_GAMES},
+    {"/Apps/shooter.sqr",      "/Apps/shooter.sqr",      FEAT_GAMES},
+    {"/Apps/snakegfx.sqr",     "/Apps/snakegfx.sqr",     FEAT_GAMES},
+    {"/Apps/spacewar.sqr",     "/Apps/spacewar.sqr",     FEAT_GAMES},
+    {"/Apps/spacewar3d.sqr",   "/Apps/spacewar3d.sqr",   FEAT_GAMES},
+    {"/Apps/teseraris.sqr",    "/Apps/teseraris.sqr",    FEAT_GAMES},
+
+    {"/appdata/doom/",     "/appdata/doom/",     FEAT_GAMES},
+    {"/appdata/mddino/",   "/appdata/mddino/",   FEAT_GAMES},
+    {"/appdata/minesgfx/", "/appdata/minesgfx/", FEAT_GAMES},
 
     /* Shared assets */
     {"/ModuOS/shared/assets/bimg.ilib",
-     "/ModuOS/shared/assets/bimg.ilib"},
+     "/ModuOS/shared/assets/bimg.ilib", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/icons.ilib",
-     "/ModuOS/shared/assets/icons.ilib"},
+     "/ModuOS/shared/assets/icons.ilib", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse.ilib",
-     "/ModuOS/shared/assets/mouse.ilib"},
+     "/ModuOS/shared/assets/mouse.ilib", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/fonts/Terminus.fnt",
-     "/ModuOS/shared/assets/fonts/Terminus.fnt"},
+     "/ModuOS/shared/assets/fonts/Terminus.fnt", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/fonts/Unicode.fnt",
-     "/ModuOS/shared/assets/fonts/Unicode.fnt"},
+     "/ModuOS/shared/assets/fonts/Unicode.fnt", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/arrow.bmp",
-     "/ModuOS/shared/assets/mouse/arrow.bmp"},
+     "/ModuOS/shared/assets/mouse/arrow.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/cross.bmp",
-     "/ModuOS/shared/assets/mouse/cross.bmp"},
+     "/ModuOS/shared/assets/mouse/cross.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/eraser.bmp",
-     "/ModuOS/shared/assets/mouse/eraser.bmp"},
+     "/ModuOS/shared/assets/mouse/eraser.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/hand.bmp",
-     "/ModuOS/shared/assets/mouse/hand.bmp"},
+     "/ModuOS/shared/assets/mouse/hand.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/move.bmp",
-     "/ModuOS/shared/assets/mouse/move.bmp"},
+     "/ModuOS/shared/assets/mouse/move.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/not-allowed.bmp",
-     "/ModuOS/shared/assets/mouse/not-allowed.bmp"},
+     "/ModuOS/shared/assets/mouse/not-allowed.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/pencil.bmp",
-     "/ModuOS/shared/assets/mouse/pencil.bmp"},
+     "/ModuOS/shared/assets/mouse/pencil.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/text.bmp",
-     "/ModuOS/shared/assets/mouse/text.bmp"},
+     "/ModuOS/shared/assets/mouse/text.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/mouse/watch.bmp",
-     "/ModuOS/shared/assets/mouse/watch.bmp"},
+     "/ModuOS/shared/assets/mouse/watch.bmp", FEAT_DESKTOP},
 
     {"/ModuOS/shared/assets/wallpapers/MDWallpaper.bmp",
-     "/ModuOS/shared/assets/wallpapers/MDWallpaper.bmp"},
+     "/ModuOS/shared/assets/wallpapers/MDWallpaper.bmp", FEAT_DESKTOP},
 
     /* Certificates */
     {"/ModuOS/shared/certs/cacert.pem",
-     "/ModuOS/shared/certs/cacert.pem"},
+     "/ModuOS/shared/certs/cacert.pem", FEAT_NETWORK},
 
-    /* Configuration */
-    {"/ModuOS/shared/config/.autoshell.cfg",
-     "/ModuOS/shared/config/.autoshell.cfg"},
-
-    {"/ModuOS/shared/config/.fext.ini",
-     "/ModuOS/shared/config/.fext.ini"},
-
-    {"/ModuOS/shared/config/.mdbk.ini",
-     "/ModuOS/shared/config/.mdbk.ini"},
+    /* Registry */
+    {"/ModuOS/System64/registry/reg.mreg",
+     "/ModuOS/System64/registry/reg.mreg", FEAT_CORE},
 
     /* Shared libraries */
+    {"/ModuOS/shared/lib/cfg.sqrl",
+     "/ModuOS/shared/lib/cfg.sqrl", FEAT_CORE},
+
+    {"/ModuOS/shared/lib/guitk.sqrl",
+     "/ModuOS/shared/lib/guitk.sqrl", FEAT_CORE},
+
+    {"/ModuOS/shared/lib/qrcode.sqrl",
+     "/ModuOS/shared/lib/qrcode.sqrl", FEAT_CORE},
+
     {"/ModuOS/shared/lib/crypto.sqrl",
-     "/ModuOS/shared/lib/crypto.sqrl"},
+     "/ModuOS/shared/lib/crypto.sqrl", FEAT_CORE},
 
     {"/ModuOS/shared/lib/fnt.sqrl",
-     "/ModuOS/shared/lib/fnt.sqrl"},
+     "/ModuOS/shared/lib/fnt.sqrl", FEAT_CORE},
 
     {"/ModuOS/shared/lib/ld-moduos.sqrl",
-     "/ModuOS/shared/lib/ld-moduos.sqrl"},
+     "/ModuOS/shared/lib/ld-moduos.sqrl", FEAT_CORE},
 
     {"/ModuOS/shared/lib/libc.sqrl",
-     "/ModuOS/shared/lib/libc.sqrl"},
+     "/ModuOS/shared/lib/libc.sqrl", FEAT_CORE},
 
     {"/ModuOS/shared/lib/mdwebkit.sqrl",
-     "/ModuOS/shared/lib/mdwebkit.sqrl"},
+     "/ModuOS/shared/lib/mdwebkit.sqrl", FEAT_CORE},
 
     {"/ModuOS/shared/lib/tls.sqrl",
-     "/ModuOS/shared/lib/tls.sqrl"},
+     "/ModuOS/shared/lib/tls.sqrl", FEAT_CORE},
 
     {"/ModuOS/shared/lib/windows.sqrl",
-     "/ModuOS/shared/lib/windows.sqrl"},
+     "/ModuOS/shared/lib/windows.sqrl", FEAT_CORE},
 
     /* System packages */
     {"/ModuOS/shared/pak/coreutils.pak",
-     "/ModuOS/shared/pak/coreutils.pak"},
+     "/ModuOS/shared/pak/coreutils.pak", FEAT_UTILS},
 
     {"/ModuOS/shared/pak/minhwdrivers.pak",
-     "/ModuOS/shared/pak/minhwdrivers.pak"},
+     "/ModuOS/shared/pak/minhwdrivers.pak", FEAT_DRIVERS},
 
     /* System executables and configuration */
     {"/ModuOS/System64/automan.sqr",
-     "/ModuOS/System64/automan.sqr"},
+     "/ModuOS/System64/automan.sqr", FEAT_CORE},
 
     {"/ModuOS/System64/initmod.tpk",
-     "/ModuOS/System64/initmod.tpk"},
+     "/ModuOS/System64/initmod.tpk", FEAT_CORE},
 
     {"/ModuOS/System64/mdsys.sqr",
-     "/ModuOS/System64/mdsys.sqr"},
+     "/ModuOS/System64/mdsys.sqr", FEAT_CORE},
 
     {"/ModuOS/System64/pcname.txt",
-     "/ModuOS/System64/pcname.txt"},
-
-    {"/ModuOS/System64/system.cfg",
-     "/ModuOS/System64/system.cfg"},
+     "/ModuOS/System64/pcname.txt", FEAT_CORE},
 
     /* Root account */
     {"/ModuOS/System64/Auth/usr/mdman/user.scf",
-     "/ModuOS/System64/Auth/usr/mdman/user.scf"},
+     "/ModuOS/System64/Auth/usr/mdman/user.scf", FEAT_CORE},
 
     /* Autostart */
     {"/ModuOS/System64/auto/automan.txt",
-     "/ModuOS/System64/auto/automan.txt"},
+     "/ModuOS/System64/auto/automan.txt", FEAT_CORE},
 
     {"/ModuOS/System64/auto/autostart",
-     "/ModuOS/System64/auto/autostart"},
+     "/ModuOS/System64/auto/autostart", FEAT_CORE},
 
-    /* Bootloader configurations (not the bootloader itself) */
+    /* Boot loader and configurations */
+    {"/Apps/grub-install.sqr",
+     "/Apps/grub-install.sqr", FEAT_BOOT},
+
+    {"/appdata/grub-install/",
+     "/appdata/grub-install/", FEAT_BOOT},
+
     {"/ModuOS/System64/boot/grub/grub.cfg",
-     "/ModuOS/System64/boot/grub/grub.cfg"},
+     "/ModuOS/System64/boot/grub/grub.cfg", FEAT_BOOT},
 
     {"/ModuOS/System64/boot/krane/krane.cfg",
-     "/ModuOS/System64/boot/krane/krane.cfg"},
+     "/ModuOS/System64/boot/krane/krane.cfg", FEAT_BOOT},
 
     /* Kernel modules */
     {"/ModuOS/System64/md/",
-     "/ModuOS/System64/md/"},
+     "/ModuOS/System64/md/", FEAT_DRIVERS},
 
     /* Network daemon */
     {"/ModuOS/System64/Apps/netd.sqr",
-     "/ModuOS/System64/Apps/netd.sqr"},
+     "/ModuOS/System64/Apps/netd.sqr", FEAT_NETWORK},
 };
 
 /* Keep this after cp_files: its size is now known. */
 int g_cpfiles = sizeof(cp_files) / sizeof(cp_files[0]);
 
+typedef struct {
+    unsigned    bit;
+    const char *name;
+    const char *short_name;
+    const char *desc;
+    int         required;
+} feature_t;
+
+static const feature_t g_features[] = {
+    {FEAT_CORE, "Core System", "Core",
+     "Required system libraries, startup files, registry and root account.", 1},
+    {FEAT_DESKTOP, "Desktop and Applications", "Desktop",
+     "Desktop environment, bundled applications, fonts, icons and wallpaper.", 0},
+    {FEAT_GAMES, "Games", "Games",
+     "Bundled games and their data files.", 0},
+    {FEAT_NETWORK, "Networking", "Networking",
+     "Network service and trusted root certificate store.", 0},
+    {FEAT_DRIVERS, "Hardware Drivers", "Drivers",
+     "Minimal driver package and loadable kernel modules.", 0},
+    {FEAT_UTILS, "Command-line Utilities", "Utilities",
+     "Core shell utilities used from the terminal.", 0},
+    {FEAT_BOOT, "Boot Configuration", "Boot config",
+     "GRUB boot loader installation and boot menu configuration files.", 0},
+};
+#define FEATURE_COUNT ((int)(sizeof(g_features) / sizeof(g_features[0])))
+
 #define TOTAL_STEPS (g_total_steps)
+
+#define GRUB_INSTALL_APP "/Apps/grub-install.sqr"
+#define GRUB_INSTALL_DIR "/appdata/grub-install"
 
 #define MAX_PARTS     4
 #define MAX_DRIVES    16
@@ -235,13 +325,27 @@ int g_cpfiles = sizeof(cp_files) / sizeof(cp_files[0]);
 #define WIN_W   660
 #define WIN_H   540
 
-/* Log line colours (0xAARRGGBB). 0 = use the theme's text colour. */
+/* ModuOS standard theme colours (0xAARRGGBB). 0 = theme text colour. */
+#define C_BG                WIN_RGB(30, 32, 44)
+#define C_PANEL             WIN_RGB(38, 41, 56)
+#define C_DEEP              WIN_RGB(20, 22, 32)
+#define C_BORDER            WIN_RGB(70, 74, 96)
+#define C_SELECT            WIN_RGB(60, 110, 230)
 #define C_TEXT_DEFAULT      0u
-#define C_TEXT_DIM          0xFF8C94A6u
-#define C_ACCENT            0xFF6FB2FFu
-#define C_OK                0xFF5FD37Fu
-#define C_WARN              0xFFE8C468u
-#define C_ERR               0xFFE0483Fu
+#define C_TEXT_DIM          WIN_RGB(140, 148, 166)
+#define C_ACCENT            WIN_RGB(111, 178, 255)
+#define C_OK                WIN_RGB(95, 211, 127)
+#define C_WARN              WIN_RGB(232, 196, 104)
+#define C_ERR               WIN_RGB(224, 72, 63)
+
+/* ModuOS squirrel logo colours (matches mdtaskbar). */
+#define C_SQ_TAIL           WIN_RGB(196, 104, 48)
+#define C_SQ_SHINE          WIN_RGB(240, 164, 86)
+#define C_SQ_FUR            WIN_RGB(224, 132, 60)
+#define C_SQ_CHEST          WIN_RGB(250, 222, 180)
+#define C_SQ_EYE            WIN_RGB(20, 23, 29)
+#define C_SQ_NUT            WIN_RGB(226, 180, 76)
+#define C_SQ_CAP            WIN_RGB(140, 92, 52)
 
 /* ---- Model ------------------------------------------------------- */
 
@@ -390,9 +494,15 @@ static uint32_t rd32(const uint8_t *p) {
 
 /* ---- UI state ---------------------------------------------------- */
 
-typedef enum { PG_WELCOME = 0, PG_DISK, PG_CONFIRM, PG_INSTALL, PG_DONE } page_t;
+typedef enum {
+    PG_WELCOME = 0,
+    PG_FEATURES,
+    PG_DISK,
+    PG_CONFIRM,
+    PG_INSTALL,
+    PG_DONE
+} page_t;
 typedef enum { FS_FAT32 = 0, FS_EXT2 = 1 } fs_choice_t;
-typedef enum { SMOD_NONE = 0, SMOD_WIPE, SMOD_DELETE } modal_t;
 
 #define LOG_LINES 5
 
@@ -401,14 +511,13 @@ static struct {
     drive_t   drives[MAX_DRIVES];
     int       ndrives, cur, sel_part;
 
+    unsigned  features;
     fs_choice_t fs;
     int       do_format;
     char      f_size[16];
     char      f_label[16];
 
-    modal_t   modal;
-
-    /* install target (captured on Confirm) */
+    /* install target (captured on Summary) */
     int       t_vid;
     int       t_part;          /* 0-based */
 
@@ -419,12 +528,29 @@ static struct {
     /* progress page */
     char      phase[24];
     char      item[96];
-    int       step, errors, dirs_done, copies_done, total;
+    int       step, errors, dirs_done, copies_done, cp_total, total;
     int       failed_now;
     int       install_ok;
 } ui;
 
 static int g_total_steps = 1;
+static int g_cannot_exit = 0;
+
+static int feature_selected(unsigned bit) { return (ui.features & bit) != 0; }
+
+static int selected_cp_count(void) {
+    int n = 0;
+    for (int i = 0; i < g_cpfiles; i++)
+        if (feature_selected(cp_files[i].feat)) n++;
+    return n;
+}
+
+static int feature_cp_count(unsigned bit) {
+    int n = 0;
+    for (int i = 0; i < g_cpfiles; i++)
+        if (cp_files[i].feat == bit) n++;
+    return n;
+}
 
 static drive_t *curd(void) { return &ui.drives[ui.cur]; }
 
@@ -780,6 +906,13 @@ static void mkdirs(void) {
     }
 }
 
+/* Children with their own cp_files entry are copied by that entry instead. */
+static int cp_has_explicit_entry(const char *src) {
+    for (int i = 0; i < g_cpfiles; i++)
+        if (str_eq(cp_files[i].src, src)) return 1;
+    return 0;
+}
+
 int copy(const char *src, const char *dst) {
     int dir_fd = opendir(src);
     if (dir_fd >= 0) {
@@ -804,6 +937,9 @@ int copy(const char *src, const char *dst) {
             strcpy(sub_src, src);
             if (sub_src[strlen(sub_src) - 1] != '/') strcat(sub_src, "/");
             strcat(sub_src, name_buf);
+
+            if (cp_has_explicit_entry(sub_src))
+                continue;
 
             strcpy(sub_dst, dst);
             if (sub_dst[strlen(sub_dst) - 1] != '/') strcat(sub_dst, "/");
@@ -850,18 +986,36 @@ int copy(const char *src, const char *dst) {
 
     free(buf);
     close(in);
-    close(out);
+    if (close(out) != 0) return 5;
     return 0;
+}
+
+static int file_exists(const char *path) {
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
+/* Installer media boots into setup via autostart; the installed system gets
+ * the normal startup script from autostart_instalee when it is present. */
+static const char *install_autostart_src(const char *src) {
+    if (str_eq(src, "/ModuOS/System64/auto/autostart") &&
+        file_exists("/ModuOS/System64/auto/autostart_instalee"))
+        return "/ModuOS/System64/auto/autostart_instalee";
+    return src;
 }
 
 static void copies(void) {
     char path[512];
 
     for (int i = 0; i < g_cpfiles; i++) {
+        if (!feature_selected(cp_files[i].feat)) continue;
+
         sset(path, sizeof(path), g_disk_path);
         scat(path, sizeof(path), cp_files[i].dst);
 
-        int rc = copy(cp_files[i].src, path);
+        int rc = copy(install_autostart_src(cp_files[i].src), path);
 
         ui.step++;
         ui.copies_done++;
@@ -878,14 +1032,109 @@ static int install_fail(const char *msg) {
     return 0;
 }
 
-/* Whole install: [unmount -> mkfs] -> mount -> mkdirs -> copies. */
+static int install_has_bootloader(void) {
+    return feature_selected(FEAT_BOOT) != 0;
+}
+
+static int install_total_steps(void) {
+    return (ui.do_format ? 1 : 0) + 1 + g_mkdirs + selected_cp_count() +
+           (install_has_bootloader() ? 1 : 0);
+}
+
+/* Runs grub-install as a child so the target disk gets its boot code and the
+ * installer keeps ownership of its own stdout. Output is relayed to the
+ * installer log; the raw wait status is returned for the caller to judge. */
+static int run_grub_install(int vid, int part1, int *out_status) {
+    char dev[32], part[16];
+    int fds[2];
+
+    sset(dev, sizeof(dev), "vDrive");
+    scat_u(dev, sizeof(dev), (uint64_t)vid);
+    part[0] = '\0';
+    scat_u(part, sizeof(part), (uint64_t)part1);
+
+    if (!file_exists(GRUB_INSTALL_APP)) {
+        log_line("grub-install not found on the boot volume.", C_ERR);
+        return -1;
+    }
+    if (pipe(fds) != 0) {
+        log_line("Could not create pipe for grub-install.", C_ERR);
+        return -1;
+    }
+
+    int pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        log_line("fork() failed while starting grub-install.", C_ERR);
+        return -1;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        if (fds[1] != STDOUT_FILENO && fds[1] != STDERR_FILENO)
+            close(fds[1]);
+
+        char *argv[9];
+        argv[0] = (char *)GRUB_INSTALL_APP;
+        argv[1] = dev;
+        argv[2] = (char *)"--part";
+        argv[3] = part;
+        argv[4] = (char *)"--dir";
+        argv[5] = (char *)GRUB_INSTALL_DIR;
+        argv[6] = (char *)"--yes";
+        argv[7] = NULL;
+        execve(GRUB_INSTALL_APP, argv, NULL);
+        static const char err_msg[] = "grub-install: exec failed\n";
+        write(STDERR_FILENO, err_msg, sizeof(err_msg) - 1);
+        _exit(127);
+    }
+    close(fds[1]);
+
+    char line[96];
+    int line_len = 0;
+    char buf[128];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                line[line_len] = '\0';
+                if (line_len > 0) log_line(line, C_TEXT_DIM);
+                line_len = 0;
+            } else if (line_len < (int)sizeof(line) - 1) {
+                line[line_len++] = c;
+            }
+        }
+        ui_pump();
+    }
+    if (line_len > 0) {
+        line[line_len] = '\0';
+        log_line(line, C_TEXT_DIM);
+    }
+    close(fds[0]);
+
+    int status = -1;
+    pid_t wr;
+    do {
+        wr = waitpid(pid, &status, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr < 0) return -1;
+    *out_status = status;
+    return 0;
+}
+
+/* Whole install: [unmount -> mkfs] -> mount -> mkdirs -> copies -> GRUB. */
 static int run_install(void) {
     drive_t *d = curd();
     part_t  *pt = &d->parts[ui.t_part];
     int vid = ui.t_vid;
 
     ui.step = ui.errors = ui.dirs_done = ui.copies_done = 0;
-    g_total_steps = (ui.do_format ? 1 : 0) + 1 + g_mkdirs + g_cpfiles;
+    ui.cp_total = selected_cp_count();
+    g_total_steps = install_total_steps();
     ui.total = g_total_steps;
     ui.log_count = 0;
 
@@ -947,6 +1196,20 @@ static int run_install(void) {
     mkdirs();
     copies();
 
+    /* -- boot loader -- */
+    if (install_has_bootloader()) {
+        set_item("Boot loader", "GRUB", 0);
+        int status = -1;
+        int rc = run_grub_install(vid, pt->index, &status);
+        ui.step++;
+        if (rc != 0 || status != 0) {
+            ui.errors++;
+            log_line("GRUB boot loader installation failed.", C_ERR);
+        } else {
+            log_line("GRUB boot loader installed.", C_OK);
+        }
+    }
+
     set_item(ui.errors ? "Finished with errors" : "Finished", "", ui.errors != 0);
     return ui.errors == 0;
 }
@@ -959,18 +1222,22 @@ static int run_install(void) {
 
 static struct {
     tk_ui_t     *ui;
-    tk_widget_t *step;
-    tk_widget_t *pg_welcome, *pg_disk, *pg_confirm, *pg_install, *pg_done, *pg_modal;
+    tk_widget_t *header, *sidebar;
+    tk_widget_t *pg_welcome, *pg_features, *pg_disk, *pg_confirm;
+    tk_widget_t *pg_install, *pg_done;
     tk_widget_t *footer, *btn_back, *btn_next;
+
+    tk_widget_t *f_chk[FEATURE_COUNT];
+    tk_widget_t *f_summary;
 
     tk_widget_t *d_info, *d_detail, *d_list, *d_gap;
     tk_widget_t *d_prev, *d_next, *d_refresh, *d_new, *d_whole, *d_delete, *d_wipe;
     tk_widget_t *d_mount, *d_unmount, *d_fat32, *d_ext2, *d_size, *d_label;
 
-    tk_widget_t *c_disk, *c_part, *c_fs, *c_count, *c_format, *c_note;
+    tk_widget_t *c_disk, *c_part, *c_fs, *c_boot, *c_features, *c_count;
+    tk_widget_t *c_format, *c_note;
     tk_widget_t *i_phase, *i_bar, *i_item, *i_counts;
     tk_widget_t *n_title, *n_body;
-    tk_widget_t *m_title, *m_field;
 
     tk_widget_t *log_line_w[LOG_VIEWS][LOG_LINES];
 } gw;
@@ -982,6 +1249,134 @@ static int sel_ok(void) {
 static void set_fg_or_theme(tk_widget_t *w, uint32_t col) {
     if (col) tk_set_fg(w, col);
     else     tk_clear_colors(w);
+}
+
+/* ---- wizard chrome ------------------------------------------------- */
+
+static int page_step(void) {
+    switch (ui.page) {
+    case PG_WELCOME:  return 0;
+    case PG_FEATURES: return 1;
+    case PG_DISK:     return 2;
+    case PG_CONFIRM:  return 3;
+    case PG_INSTALL:  return 4;
+    case PG_DONE:     return 5;
+    default:          return 0;
+    }
+}
+
+static const char *page_title(void) {
+    switch (ui.page) {
+    case PG_WELCOME:  return "Welcome to ModuOS Setup";
+    case PG_FEATURES: return "Choose Components";
+    case PG_DISK:     return "Choose Destination";
+    case PG_CONFIRM:  return "Ready to Install";
+    case PG_INSTALL:  return "Installing ModuOS";
+    case PG_DONE:     return ui.install_ok ? "Setup Complete" : "Setup Failed";
+    default:          return "ModuOS Setup";
+    }
+}
+
+static const char *page_subtitle(void) {
+    switch (ui.page) {
+    case PG_WELCOME:  return "Install the operating system on your computer.";
+    case PG_FEATURES: return "Select the components to install.";
+    case PG_DISK:     return "Select the target disk and partition.";
+    case PG_CONFIRM:  return "Review the installation settings.";
+    case PG_INSTALL:  return "Setup is installing files and the boot loader.";
+    case PG_DONE:     return ui.install_ok ? "ModuOS has been installed successfully."
+                                           : "Setup did not complete successfully.";
+    default:          return "";
+    }
+}
+
+/* ModuOS squirrel (with acorn), 16x16 pixel art; '.' is transparent. */
+#define LOGO_SZ 16
+static const char k_logo[LOGO_SZ][LOGO_SZ + 1] = {
+    "..TTTT..........",
+    ".TTHHTT.........",
+    "TTHHHHTT..B.....",
+    "TTHHTTTT..BB....",
+    "TTHHTTTT.BBBB...",
+    "TTHHTT...BBEBB..",
+    "TTHHTT...BBBBBB.",
+    "TTHHTT...BBBBB..",
+    "TTHHTTT..BBB....",
+    ".TTHHTT.BBCCB...",
+    ".TTHHTTBBCCCKKK.",
+    "..TTHTTBBCCBNNN.",
+    "..TTTTBBBBCCNNN.",
+    "...TTTBBBBCC.N..",
+    "....TTBBBBB.....",
+    "......BBBBBBB...",
+};
+
+static void draw_logo(win_t *win, int x, int y, int scale) {
+    for (int row = 0; row < LOGO_SZ; row++) {
+        for (int col = 0; col < LOGO_SZ; col++) {
+            uint32_t c;
+            switch (k_logo[row][col]) {
+            case 'T': c = C_SQ_TAIL;  break;
+            case 'H': c = C_SQ_SHINE; break;
+            case 'B': c = C_SQ_FUR;   break;
+            case 'C': c = C_SQ_CHEST; break;
+            case 'E': c = C_SQ_EYE;   break;
+            case 'N': c = C_SQ_NUT;   break;
+            case 'K': c = C_SQ_CAP;   break;
+            default:  continue;
+            }
+            win_fill_rect(win, x + col * scale, y + row * scale,
+                          scale, scale, c);
+        }
+    }
+}
+
+static void draw_header(tk_widget_t *w, win_t *win, int x, int y, int cw, int ch,
+                        void *user) {
+    (void)w; (void)user;
+
+    win_fill_rect(win, x, y, cw, ch, C_PANEL);
+    win_fill_rect(win, x, y, cw, 1, C_BORDER);
+    win_fill_rect(win, x, y + ch - 2, cw, 1, C_SELECT);
+    win_fill_rect(win, x, y + ch - 1, cw, 1, C_BORDER);
+
+    int ix = x + 12, iy = y + (ch - 34) / 2;
+    win_fill_rect(win, ix, iy, 34, 34, C_DEEP);
+    win_rect(win, ix, iy, 34, 34, C_BORDER);
+    win_fill_rect(win, ix + 1, iy + 1, 32, 1, WIN_RGB(120, 160, 250));
+    win_fill_rect(win, ix + 1, iy + 1, 1, 32, WIN_RGB(120, 160, 250));
+    draw_logo(win, ix + 1, iy + 1, 2);
+
+    win_text_scaled(win, x + 58, y + 12, page_title(), WIN_RGB(225, 228, 240), 2);
+    win_text(win, x + 59, y + 35, page_subtitle(), C_TEXT_DIM);
+}
+
+static void draw_sidebar(tk_widget_t *w, win_t *win, int x, int y, int cw, int ch,
+                         void *user) {
+    static const char *const steps[] = {
+        "Welcome", "Components", "Destination", "Summary", "Installing", "Finish"
+    };
+    (void)w; (void)user;
+
+    win_fill_rect(win, x, y, cw, ch, C_DEEP);
+    win_fill_rect(win, x, y, 1, ch, C_BORDER);
+    win_fill_rect(win, x + cw - 1, y, 1, ch, C_BORDER);
+
+    win_text(win, x + 12, y + 14, "ModuOS Setup", C_ACCENT);
+    win_fill_rect(win, x + 12, y + 28, cw - 24, 1, C_BORDER);
+
+    int cur = page_step();
+    for (int i = 0; i < 6; i++) {
+        int sy = y + 46 + i * 28;
+        if (i == cur) {
+            win_fill_rect(win, x + 7, sy - 4, cw - 14, 17, C_SELECT);
+            win_fill_rect(win, x + 11, sy + 1, 8, 8, WIN_RGB(255, 255, 255));
+            win_text(win, x + 25, sy, steps[i], WIN_RGB(255, 255, 255));
+        } else {
+            win_fill_rect(win, x + 13, sy + 2, 4, 4, C_BORDER);
+            win_text(win, x + 25, sy, steps[i], C_TEXT_DIM);
+        }
+    }
 }
 
 /* ---- text helpers ------------------------------------------------ */
@@ -1023,6 +1418,37 @@ static void part_row_text(drive_t *d, int i, char *out, int cap) {
     fmt_row(out, cap, num, lba, size, fs_show, pt->mounted ? "yes" : "no", slot);
 }
 
+static int selected_feature_count(void) {
+    int n = 0;
+    for (int i = 0; i < FEATURE_COUNT; i++)
+        if (feature_selected(g_features[i].bit)) n++;
+    return n;
+}
+
+/* Comma-separated short names, wrapped onto a second line if needed. */
+static void feature_summary_text(char *out, int cap) {
+    int first = 1, col = 0;
+    out[0] = '\0';
+    for (int i = 0; i < FEATURE_COUNT; i++) {
+        if (!feature_selected(g_features[i].bit)) continue;
+        const char *nm = g_features[i].short_name;
+        int len = sl(nm);
+        if (!first) {
+            if (col + 2 + len > 56) {
+                scat(out, cap, "\n              ");
+                col = 14;
+            } else {
+                scat(out, cap, ", ");
+                col += 2;
+            }
+        }
+        scat(out, cap, nm);
+        col += len;
+        first = 0;
+    }
+    if (first) scat(out, cap, "(none)");
+}
+
 /* ---- view sync: model -> widgets ---------------------------------- */
 
 static void log_refresh(void) {
@@ -1035,6 +1461,22 @@ static void log_refresh(void) {
             set_fg_or_theme(l, i < ui.log_count ? ui.log_col[i] : C_TEXT_DEFAULT);
         }
     }
+}
+
+static void sync_features(void) {
+    char line[160];
+    for (int i = 0; i < FEATURE_COUNT; i++) {
+        if (gw.f_chk[i])
+            tk_set_checked(gw.f_chk[i], feature_selected(g_features[i].bit));
+    }
+    sset(line, sizeof(line), "");
+    scat_u(line, sizeof(line), (uint64_t)selected_feature_count());
+    scat(line, sizeof(line), " of ");
+    scat_u(line, sizeof(line), (uint64_t)FEATURE_COUNT);
+    scat(line, sizeof(line), " components selected   ");
+    scat_u(line, sizeof(line), (uint64_t)selected_cp_count());
+    scat(line, sizeof(line), " items will be copied");
+    tk_set_text(gw.f_summary, line);
 }
 
 static void sync_disk_buttons(void) {
@@ -1064,9 +1506,9 @@ static void sync_disk_rows(void) {
     fmt_mb(d->capacity_mb, cap, sizeof(cap));
     sset(line, sizeof(line), "type=");
     scat(line, sizeof(line), d->type[0] ? d->type : "?");
-    scat(line, sizeof(line), "  capacity=");
+    scat(line, sizeof(line), "   capacity=");
     scat(line, sizeof(line), cap);
-    scat(line, sizeof(line), "  read_only=");
+    scat(line, sizeof(line), "   read-only=");
     scat(line, sizeof(line), d->read_only ? "yes" : "no");
     tk_set_text(gw.d_detail, line);
     tk_set_fg(gw.d_detail, d->read_only ? C_WARN : C_TEXT_DIM);
@@ -1080,7 +1522,7 @@ static void sync_disk_rows(void) {
 
     uint64_t gs, gap = largest_gap(d, &gs);
     fmt_mb(gap / MB_SECTORS, fr, sizeof(fr));
-    sset(line, sizeof(line), "Largest free gap: ");
+    sset(line, sizeof(line), "Largest free space: ");
     scat(line, sizeof(line), gap >= MB_SECTORS ? fr : "none");
     tk_set_text(gw.d_gap, line);
 
@@ -1093,32 +1535,65 @@ static void sync_disk_rows(void) {
 static void sync_confirm(void) {
     drive_t *d = curd();
     part_t  *pt = &d->parts[ui.t_part];
-    char line[160], t[24];
+    char line[320], names[160], t[24];
 
-    sset(line, sizeof(line), "Disk:       "); scat(line, sizeof(line), d->dev_path);
-    scat(line, sizeof(line), "  "); scat(line, sizeof(line), d->model);
+    sset(line, sizeof(line), "Disk:        ");
+    scat(line, sizeof(line), d->dev_path);
+    scat(line, sizeof(line), "   ");
+    scat(line, sizeof(line), d->model);
     tk_set_text(gw.c_disk, line);
 
-    sset(line, sizeof(line), "Partition:  #"); scat_u(line, sizeof(line), (uint64_t)pt->index);
-    scat(line, sizeof(line), "   start LBA "); scat_u(line, sizeof(line), pt->lba_start);
-    scat(line, sizeof(line), "   size "); fmt_mb(pt->size_mb, t, sizeof(t)); scat(line, sizeof(line), t);
+    sset(line, sizeof(line), "Partition:   #");
+    scat_u(line, sizeof(line), (uint64_t)pt->index);
+    scat(line, sizeof(line), "   start LBA ");
+    scat_u(line, sizeof(line), pt->lba_start);
+    scat(line, sizeof(line), "   size ");
+    fmt_mb(pt->size_mb, t, sizeof(t));
+    scat(line, sizeof(line), t);
     tk_set_text(gw.c_part, line);
 
-    sset(line, sizeof(line), "Filesystem: ");
+    sset(line, sizeof(line), "Filesystem:  ");
     scat(line, sizeof(line), ui.do_format ? (ui.fs == FS_EXT2 ? "ext2 (new)" : "FAT32 (new)")
-                                          : (pt->fstype[0] ? pt->fstype : (pt->fs[0] ? pt->fs : "existing")));
-    if (ui.do_format) { scat(line, sizeof(line), "   label "); scat(line, sizeof(line), ui.f_label[0] ? ui.f_label : "MODUOS"); }
+                                          : (pt->fstype[0] ? pt->fstype
+                                                           : (pt->fs[0] ? pt->fs : "existing")));
+    if (ui.do_format) {
+        scat(line, sizeof(line), "   label ");
+        scat(line, sizeof(line), ui.f_label[0] ? ui.f_label : "MODUOS");
+    }
     tk_set_text(gw.c_fs, line);
 
-    sset(line, sizeof(line), "Will create ");
-    scat_u(line, sizeof(line), (uint64_t)g_mkdirs); scat(line, sizeof(line), " directories and copy ");
-    scat_u(line, sizeof(line), (uint64_t)g_cpfiles); scat(line, sizeof(line), " items.");
+    if (install_has_bootloader()) {
+        sset(line, sizeof(line), "Boot loader: GRUB (BIOS/MBR) on vDrive");
+        scat_u(line, sizeof(line), (uint64_t)ui.t_vid);
+        scat(line, sizeof(line), ", partition ");
+        scat_u(line, sizeof(line), (uint64_t)(ui.t_part + 1));
+        scat(line, sizeof(line), ".");
+    } else {
+        sset(line, sizeof(line),
+             "Boot loader: not installed (Boot Configuration not selected).");
+    }
+    tk_set_text(gw.c_boot, line);
+
+    feature_summary_text(names, sizeof(names));
+    sset(line, sizeof(line), "Components:  ");
+    scat_u(line, sizeof(line), (uint64_t)selected_feature_count());
+    scat(line, sizeof(line), " of ");
+    scat_u(line, sizeof(line), (uint64_t)FEATURE_COUNT);
+    scat(line, sizeof(line), " selected\n             ");
+    scat(line, sizeof(line), names);
+    tk_set_text(gw.c_features, line);
+
+    sset(line, sizeof(line), "Target tree: ");
+    scat_u(line, sizeof(line), (uint64_t)g_mkdirs);
+    scat(line, sizeof(line), " directories and ");
+    scat_u(line, sizeof(line), (uint64_t)selected_cp_count());
+    scat(line, sizeof(line), " selected items.");
     tk_set_text(gw.c_count, line);
 
     tk_set_checked(gw.c_format, ui.do_format);
     if (ui.do_format) {
-        tk_set_text(gw.c_note, "Everything currently on this partition will be lost.");
-        tk_set_fg(gw.c_note, C_WARN);
+        tk_set_text(gw.c_note, "Everything currently on this partition will be erased.");
+        tk_set_fg(gw.c_note, C_ERR);
     } else {
         tk_set_text(gw.c_note, "Existing files are kept; same-named files are overwritten.");
         tk_set_fg(gw.c_note, C_TEXT_DIM);
@@ -1134,19 +1609,27 @@ static void sync_install(void) {
     tk_set_fg(gw.i_phase, ui.failed_now ? C_ERR : C_ACCENT);
 
     tk_set_value(gw.i_bar, percent);
-    tk_set_fg(gw.i_bar, ui.errors ? C_WARN : C_OK);
+    tk_set_fg(gw.i_bar, ui.errors ? C_WARN : C_ACCENT);
 
     tk_set_text(gw.i_item, ui.item[0] ? ui.item : " ");
     set_fg_or_theme(gw.i_item, ui.failed_now ? C_ERR : C_TEXT_DEFAULT);
 
-    sset(line, sizeof(line), ""); scat_u(line, sizeof(line), (uint64_t)percent);
-    scat(line, sizeof(line), "%   Step "); scat_u(line, sizeof(line), (uint64_t)ui.step);
-    scat(line, sizeof(line), "/");         scat_u(line, sizeof(line), (uint64_t)ui.total);
-    scat(line, sizeof(line), "   DIR ");   scat_u(line, sizeof(line), (uint64_t)ui.dirs_done);
-    scat(line, sizeof(line), "/");         scat_u(line, sizeof(line), (uint64_t)g_mkdirs);
-    scat(line, sizeof(line), "   COPY ");  scat_u(line, sizeof(line), (uint64_t)ui.copies_done);
-    scat(line, sizeof(line), "/");         scat_u(line, sizeof(line), (uint64_t)g_cpfiles);
-    scat(line, sizeof(line), "   ERR ");   scat_u(line, sizeof(line), (uint64_t)ui.errors);
+    sset(line, sizeof(line), "");
+    scat_u(line, sizeof(line), (uint64_t)percent);
+    scat(line, sizeof(line), "%   Step ");
+    scat_u(line, sizeof(line), (uint64_t)ui.step);
+    scat(line, sizeof(line), "/");
+    scat_u(line, sizeof(line), (uint64_t)ui.total);
+    scat(line, sizeof(line), "   DIR ");
+    scat_u(line, sizeof(line), (uint64_t)ui.dirs_done);
+    scat(line, sizeof(line), "/");
+    scat_u(line, sizeof(line), (uint64_t)g_mkdirs);
+    scat(line, sizeof(line), "   COPY ");
+    scat_u(line, sizeof(line), (uint64_t)ui.copies_done);
+    scat(line, sizeof(line), "/");
+    scat_u(line, sizeof(line), (uint64_t)ui.cp_total);
+    scat(line, sizeof(line), "   ERR ");
+    scat_u(line, sizeof(line), (uint64_t)ui.errors);
     tk_set_text(gw.i_counts, line);
 }
 
@@ -1154,10 +1637,15 @@ static void sync_done(void) {
     if (ui.install_ok) {
         tk_set_text(gw.n_title, "ModuOS setup completed successfully.");
         tk_set_fg(gw.n_title, C_OK);
-        tk_set_text(gw.n_body,
-                    "Setup did NOT install a bootloader.\n"
-                    "Next: run GRUBINSTALL on this disk, then remove the installer media\n"
-                    "and restart.");
+        if (install_has_bootloader()) {
+            tk_set_text(gw.n_body,
+                        "ModuOS and the GRUB boot loader were installed.\n"
+                        "Remove the installer media and restart the computer.");
+        } else {
+            tk_set_text(gw.n_body,
+                        "ModuOS was installed without a boot loader.\n"
+                        "Run grub-install later or boot from another boot loader.");
+        }
     } else {
         char line[96];
         sset(line, sizeof(line), "Setup finished with ");
@@ -1165,17 +1653,25 @@ static void sync_done(void) {
         scat(line, sizeof(line), " error(s).");
         tk_set_text(gw.n_title, line);
         tk_set_fg(gw.n_title, C_ERR);
-        tk_set_text(gw.n_body, "Review the messages below. Back returns to disk selection.");
+        tk_set_text(gw.n_body,
+                    "Review the messages below.\n"
+                    "Click Back to return to the destination page and try again.");
     }
 }
 
 static void sync_footer(void) {
     tk_set_visible(gw.btn_back, 1);
+    tk_set_enabled(gw.btn_back, 1);
     tk_set_enabled(gw.btn_next, 1);
 
     switch (ui.page) {
     case PG_WELCOME:
         tk_set_text(gw.btn_back, "Quit");
+        tk_set_enabled(gw.btn_back, !g_cannot_exit);
+        tk_set_text(gw.btn_next, "Next >");
+        break;
+    case PG_FEATURES:
+        tk_set_text(gw.btn_back, "< Back");
         tk_set_text(gw.btn_next, "Next >");
         break;
     case PG_DISK:
@@ -1189,6 +1685,7 @@ static void sync_footer(void) {
         break;
     case PG_DONE:
         tk_set_text(gw.btn_next, "Close");
+        tk_set_enabled(gw.btn_next, !g_cannot_exit);
         tk_set_text(gw.btn_back, "< Back");
         tk_set_visible(gw.btn_back, !ui.install_ok);
         break;
@@ -1198,30 +1695,26 @@ static void sync_footer(void) {
 }
 
 static void sync_all(void) {
-    static const char *const step_names[] = {
-        "Step 1 of 4 - Welcome", "Step 2 of 4 - Target disk", "Step 3 of 4 - Confirm",
-        "Step 4 of 4 - Installing", "Done"
-    };
-    int modal = ui.modal != SMOD_NONE;
-
-    tk_set_visible(gw.pg_welcome, !modal && ui.page == PG_WELCOME);
-    tk_set_visible(gw.pg_disk,    !modal && ui.page == PG_DISK);
-    tk_set_visible(gw.pg_confirm, !modal && ui.page == PG_CONFIRM);
-    tk_set_visible(gw.pg_install, !modal && ui.page == PG_INSTALL);
-    tk_set_visible(gw.pg_done,    !modal && ui.page == PG_DONE);
-    tk_set_visible(gw.pg_modal,   modal);
-    tk_set_visible(gw.footer,     !modal && ui.page != PG_INSTALL);
-    tk_set_text(gw.step, step_names[ui.page]);
+    tk_set_visible(gw.pg_welcome,  ui.page == PG_WELCOME);
+    tk_set_visible(gw.pg_features, ui.page == PG_FEATURES);
+    tk_set_visible(gw.pg_disk,     ui.page == PG_DISK);
+    tk_set_visible(gw.pg_confirm,  ui.page == PG_CONFIRM);
+    tk_set_visible(gw.pg_install,  ui.page == PG_INSTALL);
+    tk_set_visible(gw.pg_done,     ui.page == PG_DONE);
+    tk_set_visible(gw.footer,      ui.page != PG_INSTALL);
 
     switch (ui.page) {
-    case PG_DISK:    sync_disk_rows(); break;
-    case PG_CONFIRM: sync_confirm();   break;
-    case PG_INSTALL: sync_install();   break;
-    case PG_DONE:    sync_done();      break;
+    case PG_FEATURES: sync_features(); break;
+    case PG_DISK:     sync_disk_rows(); break;
+    case PG_CONFIRM:  sync_confirm();   break;
+    case PG_INSTALL:  sync_install();   break;
+    case PG_DONE:     sync_done();      break;
     default: break;
     }
     sync_footer();
     log_refresh();
+    tk_invalidate(gw.header);
+    tk_invalidate(gw.sidebar);
 }
 
 /* ---- actions ----------------------------------------------------- */
@@ -1237,12 +1730,15 @@ static void go_confirm(void) {
     if (!sel_ok()) { log_line("Select a partition first.", C_WARN); return; }
     part_t *pt = &curd()->parts[ui.sel_part];
     if (curd()->read_only) { log_line("Drive is read-only.", C_ERR); return; }
-    if (pt->fstype[0] && starts_with(pt->fstype, "ISO")) { log_line("That is the installer media.", C_ERR); return; }
+    if (pt->fstype[0] && starts_with(pt->fstype, "ISO")) {
+        log_line("That is the installer media.", C_ERR);
+        return;
+    }
 
     ui.t_vid  = (int)vid_from_path(curd()->dev_path);
     ui.t_part = ui.sel_part;
-    /* Default: format unless it already has a recognised filesystem. */
-    ui.do_format = !(pt->mounted && pt->fstype[0]);
+    /* Default: format only when the partition has no recognised filesystem. */
+    ui.do_format = !(pt->fstype[0] || pt->fs[0]);
     ui.page = PG_CONFIRM;
 }
 
@@ -1269,8 +1765,9 @@ static void start_install(void) {
     sset(ui.phase, sizeof(ui.phase), "Starting");
     ui.item[0] = '\0';
     ui.step = ui.errors = ui.dirs_done = ui.copies_done = 0;
-    ui.total = (ui.do_format ? 1 : 0) + 1 + g_mkdirs + g_cpfiles;
-    g_total_steps = ui.total;
+    ui.cp_total = selected_cp_count();
+    g_total_steps = install_total_steps();
+    ui.total = g_total_steps;
     sync_all();
     ui_pump();
 
@@ -1279,39 +1776,51 @@ static void start_install(void) {
     sync_all();
 }
 
-static void begin_modal(modal_t kind) {
-    ui.modal = kind;
-    tk_set_text(gw.m_title, kind == SMOD_WIPE ? "This destroys ALL partition info on this drive."
-                                              : "Delete the selected partition?");
-    tk_set_text(gw.m_field, "");
-    sync_all();
-    tk_focus(gw.m_field);
-}
-
-static void modal_commit(void) {
-    modal_t what = ui.modal;
-    int ok = str_eq(tk_get_text(gw.m_field), "yes");
-    ui.modal = SMOD_NONE;
-    tk_set_text(gw.m_field, "");
-    if (!ok) {
-        log_line("Aborted - nothing written.", C_TEXT_DIM);
-    } else if (what == SMOD_WIPE) {
-        do_wipe();
-    } else if (what == SMOD_DELETE) {
-        do_delete(ui.sel_part);
-    }
-    sync_all();
+/* Destructive actions ask for a typed confirmation in a modal popup window. */
+static int confirm_typed_yes(const char *title, const char *prompt) {
+    char field[16];
+    field[0] = '\0';
+    if (!tk_input_box(gw.ui, title, prompt, field, sizeof(field), 0))
+        return 0;
+    return str_eq(field, "yes");
 }
 
 /* ---- callbacks --------------------------------------------------- */
 
+static void on_feature_toggle(tk_widget_t *w, void *user) {
+    unsigned bit = (unsigned)(uintptr_t)user;
+    if (tk_get_checked(w)) ui.features |= bit;
+    else                   ui.features &= ~bit;
+    ui.features |= FEAT_CORE;
+    sync_features();
+}
+
+static void on_features_all(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    ui.features = FEAT_ALL;
+    sync_features();
+}
+
+static void on_features_clear(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    ui.features = FEAT_CORE;
+    sync_features();
+}
+
 static void on_back(tk_widget_t *w, void *user) {
     (void)w; (void)user;
     switch (ui.page) {
-    case PG_WELCOME: tk_ui_quit(gw.ui); return;
-    case PG_DISK:    ui.page = PG_WELCOME; break;
-    case PG_CONFIRM: ui.page = PG_DISK; break;
-    case PG_DONE:    drive_load(curd()); ui.log_count = 0; ui.page = PG_DISK; break;
+    case PG_WELCOME:
+        if (!g_cannot_exit) tk_ui_quit(gw.ui);
+        return;
+    case PG_FEATURES: ui.page = PG_WELCOME; break;
+    case PG_DISK:     ui.page = PG_FEATURES; break;
+    case PG_CONFIRM:  ui.page = PG_DISK; break;
+    case PG_DONE:
+        drive_load(curd());
+        ui.log_count = 0;
+        ui.page = PG_DISK;
+        break;
     default: return;
     }
     sync_all();
@@ -1320,10 +1829,13 @@ static void on_back(tk_widget_t *w, void *user) {
 static void on_next(tk_widget_t *w, void *user) {
     (void)w; (void)user;
     switch (ui.page) {
-    case PG_WELCOME: ui.page = PG_DISK; break;
-    case PG_DISK:    go_confirm(); break;
-    case PG_CONFIRM: start_install(); return;
-    case PG_DONE:    tk_ui_quit(gw.ui); return;
+    case PG_WELCOME:  ui.page = PG_FEATURES; break;
+    case PG_FEATURES: ui.page = PG_DISK; break;
+    case PG_DISK:     go_confirm(); break;
+    case PG_CONFIRM:  start_install(); return;
+    case PG_DONE:
+        if (!g_cannot_exit) tk_ui_quit(gw.ui);
+        return;
     default: return;
     }
     sync_all();
@@ -1352,10 +1864,27 @@ static void on_whole(tk_widget_t *w, void *user) { (void)w; (void)user; act_new(
 static void on_delete(tk_widget_t *w, void *user) {
     (void)w; (void)user;
     if (!sel_ok()) { log_line("Select a partition first.", C_WARN); return; }
-    begin_modal(SMOD_DELETE);
+    if (confirm_typed_yes("Delete Partition",
+            "Delete the selected partition?\n\n"
+            "This cannot be undone. Type  yes  and click OK to confirm.")) {
+        do_delete(ui.sel_part);
+    } else {
+        log_line("Cancelled - nothing was written.", C_TEXT_DIM);
+    }
+    sync_all();
 }
 
-static void on_wipe(tk_widget_t *w, void *user) { (void)w; (void)user; begin_modal(SMOD_WIPE); }
+static void on_wipe(tk_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (confirm_typed_yes("Wipe Disk",
+            "This will erase the partition table on this drive.\n\n"
+            "All partitions will be removed. Type  yes  and click OK to confirm.")) {
+        do_wipe();
+    } else {
+        log_line("Cancelled - nothing was written.", C_TEXT_DIM);
+    }
+    sync_all();
+}
 
 static void on_mount(tk_widget_t *w, void *user) {
     (void)w; (void)user;
@@ -1407,21 +1936,11 @@ static void on_label_changed(tk_widget_t *w, void *user) {
     sset(ui.f_label, sizeof(ui.f_label), f);
 }
 
-static void on_modal_ok(tk_widget_t *w, void *user) { (void)w; (void)user; modal_commit(); }
-
-static void on_modal_cancel(tk_widget_t *w, void *user) {
-    (void)w; (void)user;
-    ui.modal = SMOD_NONE;
-    tk_set_text(gw.m_field, "");
-    log_line("Cancelled.", C_TEXT_DIM);
-    sync_all();
-}
-
 /* ---- widget construction ----------------------------------------- */
 
 static tk_widget_t *make_page(tk_widget_t *root) {
     tk_widget_t *p = tk_panel(root, TK_LAYOUT_VBOX);
-    tk_set_layout(p, TK_LAYOUT_VBOX, 0, 6);
+    tk_set_layout(p, TK_LAYOUT_VBOX, 0, 8);
     tk_set_weight(p, 1);
     return p;
 }
@@ -1430,6 +1949,14 @@ static tk_widget_t *make_row(tk_widget_t *parent) {
     tk_widget_t *r = tk_panel(parent, TK_LAYOUT_HBOX);
     tk_set_layout(r, TK_LAYOUT_HBOX, 0, 6);
     return r;
+}
+
+static tk_widget_t *make_group(tk_widget_t *parent, const char *title) {
+    tk_widget_t *g = tk_panel(parent, TK_LAYOUT_VBOX);
+    tk_set_layout(g, TK_LAYOUT_VBOX, 10, 4);
+    tk_panel_set_border(g, 1);
+    tk_set_text(g, title);
+    return g;
 }
 
 static tk_widget_t *row_button(tk_widget_t *row, const char *text, tk_cb_t cb) {
@@ -1452,89 +1979,139 @@ static void make_log(tk_widget_t *parent, int view) {
 
 static void build_welcome(void) {
     tk_widget_t *p = gw.pg_welcome;
-    tk_label(p, "Welcome to ModuOS Setup");
+    dim_label(p, "This wizard installs ModuOS on a disk drive.");
+    tk_widget_t *g = make_group(p, "Before you continue");
+    tk_label(g, "- Choose which components to install.");
+    tk_label(g, "- Create, delete and format disk partitions.");
+    tk_label(g, "- Formatting a partition erases all data on it.");
+    tk_label(g, "- Setup installs the GRUB boot loader on the target disk.");
+    tk_label(g, "  Clear Boot Configuration to skip the boot loader.");
     tk_label(p, " ");
-    dim_label(p, "This wizard will:");
-    tk_label(p, "   1. Let you partition and mount a disk");
-    tk_label(p, "   2. Optionally format the target partition");
-    tk_label(p, "   3. Create the ModuOS directory tree and copy system files");
-    tk_label(p, " ");
-    tk_widget_t *w = tk_label(p, "It does not install a bootloader - run GRUBINSTALL afterwards.");
+    tk_widget_t *w = tk_label(p, "Back up important data before continuing.");
     tk_set_fg(w, C_WARN);
+}
+
+static void build_features(void) {
+    tk_widget_t *p = gw.pg_features;
+    dim_label(p, "Select the components to include in this installation.");
+    tk_widget_t *g = make_group(p, "Components");
+
+    for (int i = 0; i < FEATURE_COUNT; i++) {
+        char label[128], dbuf[176];
+        sset(label, sizeof(label), g_features[i].name);
+        scat(label, sizeof(label), " (");
+        scat_u(label, sizeof(label), (uint64_t)feature_cp_count(g_features[i].bit));
+        scat(label, sizeof(label), " items)");
+
+        int required = g_features[i].required;
+        tk_widget_t *c = tk_checkbox(g, label, 1,
+            required ? NULL : on_feature_toggle,
+            (void *)(uintptr_t)g_features[i].bit);
+        if (required) tk_set_enabled(c, 0);
+        gw.f_chk[i] = c;
+
+        sset(dbuf, sizeof(dbuf), "       ");
+        scat(dbuf, sizeof(dbuf), g_features[i].desc);
+        tk_widget_t *d = tk_label(g, dbuf);
+        tk_set_fg(d, C_TEXT_DIM);
+    }
+
+    gw.f_summary = tk_label(p, " ");
+    tk_set_fg(gw.f_summary, C_ACCENT);
+
+    tk_widget_t *r = make_row(p);
+    tk_widget_t *all = tk_button(r, "Select All", on_features_all, NULL);
+    tk_widget_t *clr = tk_button(r, "Clear Optional", on_features_clear, NULL);
+    tk_set_size(all, 110, 0);
+    tk_set_size(clr, 130, 0);
+    tk_widget_t *sp = tk_label(r, " ");
+    tk_set_weight(sp, 1);
 }
 
 static void build_disk(void) {
     tk_widget_t *p = gw.pg_disk;
-    tk_widget_t *r = make_row(p);
     char cols[96];
 
+    tk_widget_t *g = make_group(p, "Target disk");
+    tk_widget_t *r = make_row(g);
     gw.d_info = tk_label(r, " ");
     tk_set_weight(gw.d_info, 1);
     tk_set_fg(gw.d_info, C_ACCENT);
     gw.d_prev = tk_button(r, "<", on_prev_drive, NULL);
-    tk_set_size(gw.d_prev, 32, 0);
+    tk_set_size(gw.d_prev, 28, 0);
     gw.d_next = tk_button(r, ">", on_next_drive, NULL);
-    tk_set_size(gw.d_next, 32, 0);
+    tk_set_size(gw.d_next, 28, 0);
+    gw.d_detail = tk_label(g, " ");
 
-    gw.d_detail = tk_label(p, " ");
-
+    g = make_group(p, "Partitions");
     fmt_row(cols, sizeof(cols), "#", "START LBA", "SIZE", "FS", "MOUNTED", "SLOT");
-    dim_label(p, cols);
-    gw.d_list = tk_list(p, on_list_sel, NULL);
-    tk_set_size(gw.d_list, 0, 96);
-    gw.d_gap = dim_label(p, " ");
+    dim_label(g, cols);
+    gw.d_list = tk_list(g, on_list_sel, NULL);
+    tk_set_size(gw.d_list, 0, 72);
+    gw.d_gap = dim_label(g, " ");
 
-    r = make_row(p);
-    gw.d_refresh = row_button(r, "Refresh",   on_refresh);
-    gw.d_new     = row_button(r, "New (MB)",  on_new);
-    gw.d_whole   = row_button(r, "Use free",  on_whole);
-    gw.d_delete  = row_button(r, "Delete",    on_delete);
-    gw.d_wipe    = row_button(r, "Wipe disk", on_wipe);
+    r = make_row(g);
+    gw.d_refresh = row_button(r, "Refresh",  on_refresh);
+    gw.d_new     = row_button(r, "New (MB)", on_new);
+    gw.d_whole   = row_button(r, "Use Free", on_whole);
+    gw.d_delete  = row_button(r, "Delete",   on_delete);
+    gw.d_wipe    = row_button(r, "Wipe Disk", on_wipe);
 
-    r = make_row(p);
+    g = make_group(p, "Partition settings");
+    r = make_row(g);
     gw.d_mount   = tk_button(r, "Mount",   on_mount,   NULL);
     gw.d_unmount = tk_button(r, "Unmount", on_unmount, NULL);
-    tk_set_size(gw.d_mount,   100, 0);
-    tk_set_size(gw.d_unmount, 100, 0);
+    tk_set_size(gw.d_mount,   78, 0);
+    tk_set_size(gw.d_unmount, 78, 0);
     tk_widget_t *sp = tk_label(r, " ");
     tk_set_weight(sp, 1);
     dim_label(r, "Format as:");
-    gw.d_fat32 = tk_radio(r, "FAT32", 1, 1, on_fs_fat32, NULL);
-    gw.d_ext2  = tk_radio(r, "ext2",  1, 0, on_fs_ext2,  NULL);
+    gw.d_ext2  = tk_radio(r, "ext2",  1, 1, on_fs_ext2,  NULL);
+    gw.d_fat32 = tk_radio(r, "FAT32", 1, 0, on_fs_fat32, NULL);
 
-    r = make_row(p);
+    r = make_row(g);
     dim_label(r, "Size (MB):");
     gw.d_size = tk_textbox(r, "", 8, on_size_changed, NULL);
-    tk_set_size(gw.d_size, 90, 0);
+    tk_set_size(gw.d_size, 70, 0);
     dim_label(r, "Label:");
     gw.d_label = tk_textbox(r, "MODUOS", 11, on_label_changed, NULL);
-    tk_set_size(gw.d_label, 130, 0);
-    dim_label(r, "Select a row, then Next.");
+    tk_set_size(gw.d_label, 120, 0);
+    dim_label(r, "Select a partition.");
 
     make_log(p, 0);
 }
 
 static void build_confirm(void) {
     tk_widget_t *p = gw.pg_confirm;
-    tk_label(p, "Ready to install ModuOS");
-    tk_label(p, " ");
-    gw.c_disk  = tk_label(p, " ");
-    gw.c_part  = tk_label(p, " ");
-    gw.c_fs    = tk_label(p, " ");
-    gw.c_count = dim_label(p, " ");
-    tk_label(p, " ");
-    gw.c_format = tk_checkbox(p, "Format the partition first (erases ALL data on it)", 1, on_format_chk, NULL);
-    gw.c_note   = tk_label(p, " ");
+    dim_label(p, "Review the settings below, then click Install to begin.");
+
+    tk_widget_t *g = make_group(p, "Installation summary");
+    gw.c_disk     = tk_label(g, " ");
+    gw.c_part     = tk_label(g, " ");
+    gw.c_fs       = tk_label(g, " ");
+    gw.c_boot     = tk_label(g, " ");
+    gw.c_features = tk_label(g, " ");
+    gw.c_count    = dim_label(g, " ");
+
+    g = make_group(p, "Partition options");
+    gw.c_format = tk_checkbox(g,
+        "Format the partition before installing (erases all data on it)",
+        1, on_format_chk, NULL);
+    gw.c_note = tk_label(g, " ");
 }
 
 static void build_install(void) {
     tk_widget_t *p = gw.pg_install;
-    gw.i_phase = tk_label(p, "Starting");
-    gw.i_bar = tk_progress(p, 0, 100, 0);
-    tk_set_size(gw.i_bar, 0, 22);
-    gw.i_item = tk_label(p, " ");
-    gw.i_counts = dim_label(p, " ");
-    dim_label(p, "Progress counts completed setup entries, not bytes. Please do not power off.");
+
+    tk_widget_t *g = make_group(p, "Progress");
+    gw.i_phase = tk_label(g, "Starting");
+    tk_set_fg(gw.i_phase, C_ACCENT);
+    gw.i_bar = tk_progress(g, 0, 100, 0);
+    tk_set_size(gw.i_bar, 0, 18);
+    gw.i_item = tk_label(g, " ");
+    gw.i_counts = dim_label(g, " ");
+
+    dim_label(p, "Setup is copying files. Do not turn off the computer.");
     make_log(p, 1);
 }
 
@@ -1545,58 +2122,53 @@ static void build_done(void) {
     make_log(p, 2);
 }
 
-static void build_modal(void) {
-    tk_widget_t *p = gw.pg_modal;
-    gw.m_title = tk_label(p, " ");
-    tk_set_fg(gw.m_title, C_WARN);
-    tk_label(p, "Type  yes  and press Confirm (or Enter):");
-    gw.m_field = tk_textbox(p, "", 15, NULL, NULL);
-    tk_set_size(gw.m_field, 300, 0);
-    tk_set_activate(gw.m_field, on_modal_ok);
-
-    tk_widget_t *r = make_row(p);
-    tk_widget_t *ok = tk_button(r, "Confirm", on_modal_ok, NULL);
-    tk_widget_t *no = tk_button(r, "Cancel", on_modal_cancel, NULL);
-    tk_set_size(ok, 100, 0);
-    tk_set_size(no, 100, 0);
-}
-
 static int build_ui(void) {
-    gw.ui = tk_ui_create_window("ModuOS Setup", WIN_W, WIN_H);
+    unsigned wflags = g_cannot_exit ? WIN_FLAG_NO_BUTTONS : 0;
+
+    gw.ui = tk_ui_create_window_flags("ModuOS Setup", WIN_W, WIN_H, wflags);
     if (!gw.ui) return 0;
 
     tk_widget_t *root = tk_ui_root(gw.ui);
-    tk_set_layout(root, TK_LAYOUT_VBOX, 12, 8);
+    tk_set_layout(root, TK_LAYOUT_VBOX, 0, 0);
+    tk_set_bg(root, C_BG);
 
-    tk_widget_t *hdr = make_row(root);
-    tk_widget_t *title = tk_label(hdr, "ModuOS Setup");
-    tk_set_fg(title, C_ACCENT);
-    gw.step = dim_label(hdr, " ");
-    tk_set_align(gw.step, TK_ALIGN_RIGHT);
-    tk_set_weight(gw.step, 1);
-    tk_separator(root);
+    gw.header = tk_canvas(root, draw_header, NULL, NULL);
+    tk_set_size(gw.header, 0, 54);
 
-    gw.pg_welcome = make_page(root);
-    gw.pg_disk    = make_page(root);
-    gw.pg_confirm = make_page(root);
-    gw.pg_install = make_page(root);
-    gw.pg_done    = make_page(root);
-    gw.pg_modal   = make_page(root);
+    tk_widget_t *body = tk_panel(root, TK_LAYOUT_HBOX);
+    tk_set_layout(body, TK_LAYOUT_HBOX, 0, 0);
+    tk_set_weight(body, 1);
+
+    gw.sidebar = tk_canvas(body, draw_sidebar, NULL, NULL);
+    tk_set_size(gw.sidebar, 140, 0);
+
+    tk_widget_t *content = tk_panel(body, TK_LAYOUT_VBOX);
+    tk_set_layout(content, TK_LAYOUT_VBOX, 12, 8);
+    tk_set_weight(content, 1);
+
+    gw.pg_welcome  = make_page(content);
+    gw.pg_features = make_page(content);
+    gw.pg_disk     = make_page(content);
+    gw.pg_confirm  = make_page(content);
+    gw.pg_install  = make_page(content);
+    gw.pg_done     = make_page(content);
+
     build_welcome();
+    build_features();
     build_disk();
     build_confirm();
     build_install();
     build_done();
-    build_modal();
 
     tk_separator(root);
-    gw.footer = make_row(root);
-    gw.btn_back = tk_button(gw.footer, "Quit", on_back, NULL);
-    tk_set_size(gw.btn_back, 100, 0);
+    gw.footer = tk_panel(root, TK_LAYOUT_HBOX);
+    tk_set_layout(gw.footer, TK_LAYOUT_HBOX, 10, 8);
     tk_widget_t *spacer = tk_label(gw.footer, " ");
     tk_set_weight(spacer, 1);
+    gw.btn_back = tk_button(gw.footer, "Cancel", on_back, NULL);
+    tk_set_size(gw.btn_back, 96, 0);
     gw.btn_next = tk_button(gw.footer, "Next >", on_next, NULL);
-    tk_set_size(gw.btn_next, 100, 0);
+    tk_set_size(gw.btn_next, 96, 0);
     return 1;
 }
 
@@ -1605,12 +2177,16 @@ static int build_ui(void) {
  * ==================================================================== */
 
 int md_main(long argc, char **argv) {
-    (void)argc; (void)argv;
+    for (long i = 1; i < argc; i++) {
+        if (argv[i] && str_eq(argv[i], "--cannot-exit"))
+            g_cannot_exit = 1;
+    }
 
     memset(&ui, 0, sizeof(ui));
     ui.page = PG_WELCOME;
     ui.sel_part = -1;
-    ui.fs = FS_FAT32;
+    ui.features = FEAT_ALL;
+    ui.fs = FS_EXT2;
     ui.do_format = 1;
     sset(ui.f_size,  sizeof(ui.f_size),  "");
     sset(ui.f_label, sizeof(ui.f_label), "MODUOS");

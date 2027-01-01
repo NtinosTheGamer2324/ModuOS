@@ -1,0 +1,25 @@
+shader fragment;
+
+in float3 v_normal;     // varying 0
+in float2 v_uv;         // varying 1
+
+void main() {
+    float3 n = normalize(v_normal);
+    float3 light = normalize(float3(-0.5, 0.6, -0.65));
+    float3 view = float3(0.0, 0.0, -1.0);
+
+    // checker pattern so the rotation is visible
+    float cell = floor(v_uv.x * 16.0) + floor(v_uv.y * 8.0);
+    float odd = step(0.5, fract(cell * 0.5));
+    float3 base = mix(float3(0.10, 0.35, 0.90), float3(0.95, 0.55, 0.12), odd);
+
+    float diffuse = max(dot(n, light), 0.0);
+    float3 h = normalize(light + view);
+    float spec = pow(max(dot(n, h), 0.0001), 48.0);
+    float rim = pow(clamp(1.0 - dot(n, view), 0.0001, 1.0), 3.0);
+
+    float3 rgb = base * (0.15 + 0.85 * diffuse)
+               + float3(0.8) * spec
+               + float3(0.20, 0.35, 0.60) * rim;
+    color = float4(saturate(rgb), 1.0);
+}

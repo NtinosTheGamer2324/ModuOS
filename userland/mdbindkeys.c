@@ -1,6 +1,6 @@
 /*
  * mdbindkeys.c — global hotkey daemon for ModuOS.
- * Reads /ModuOS/shared/config/.mdbk.ini and launches the mapped .sqr app
+ * Reads the registry key "Session/Hotkeys" and launches the mapped .sqr app
  * when the key combo is pressed. Uses mdw's windowless key feed
  * (WM_CMD_KEYFEED_OPEN) — no window, no root, just mdw's SHM ring.
  *
@@ -17,9 +17,10 @@
 #include "libc/libc.h"
 #include "libc/string.h"
 #include "wm_protocol.h"
+#include "reg.h"
 #include <stdint.h>
 
-#define MDBK_CONFIG      "/ModuOS/shared/config/.mdbk.ini"
+#define MDBK_SECTION     "[" REG_KEY_HOTKEYS "]"
 #define MDBK_MAX_BIND    64
 #define MDBK_MAX_PATH    256
 #define MDBK_REFIRE_MS   250
@@ -95,13 +96,15 @@ static int parse_line(char *line, mdbk_binding_t *out) {
     return 1;
 }
 
+/* lib_cfg cannot list the keys of a section, so the file is scanned here. */
 static void load_config(void) {
-    int fd = open(MDBK_CONFIG, O_RDONLY, 0);
-    if (fd < 0) { puts("mdbindkeys: cannot open " MDBK_CONFIG "\n"); return; }
+    int fd = open(REG_FILE, O_RDONLY, 0);
+    if (fd < 0) fd = open(REG_FILE_OLD, O_RDONLY, 0);
+    if (fd < 0) { puts("mdbindkeys: cannot open " REG_FILE "\n"); return; }
 
     long fsz = lseek(fd, 0, SEEK_END);
     lseek(fd, 0, SEEK_SET);
-    if (fsz <= 0 || fsz > 64 * 1024) { close(fd); return; }
+    if (fsz <= 0 || fsz > 512 * 1024) { close(fd); return; }
 
     char *data = (char *)malloc((size_t)fsz + 1);
     if (!data) { close(fd); return; }
@@ -116,6 +119,7 @@ static void load_config(void) {
     data[got] = 0;
 
     char *p = data;
+    int in_section = 0;
     while (*p && g_bind_count < MDBK_MAX_BIND) {
         char *line = p;
         while (*p && *p != '\n') p++;
@@ -125,7 +129,11 @@ static void load_config(void) {
 
         char *ls = line;
         while (*ls && is_space(*ls)) ls++;
-        if (ls[0] && ls[0] != '#' && ls[0] != ';') {
+        if (ls[0] == '[') {
+            in_section = strncmp(ls, MDBK_SECTION, sizeof(MDBK_SECTION) - 1) == 0;
+            continue;
+        }
+        if (in_section && ls[0] && ls[0] != '#' && ls[0] != ';') {
             mdbk_binding_t b; memset(&b, 0, sizeof(b));
             if (parse_line(ls, &b)) g_bind[g_bind_count++] = b;
         }

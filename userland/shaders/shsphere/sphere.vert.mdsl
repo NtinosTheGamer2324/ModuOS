@@ -1,0 +1,27 @@
+shader vertex;
+
+uniform float angle;    // spin around Y, radians
+uniform float tilt;     // lean around X, radians
+
+in float2 grid;         // location 0: (u, v) in [0,1]
+
+out float3 v_normal;    // varying 0
+out float2 v_uv;        // varying 1
+
+void main() {
+    float theta = grid.x * 6.2831853 + angle;
+    float phi = grid.y * 3.1415927;
+
+    float3 p = float3(sin(phi) * cos(theta), cos(phi), sin(phi) * sin(theta));
+
+    float c = cos(tilt);
+    float s = sin(tilt);
+    float3 n = float3(p.x, p.y * c - p.z * s, p.y * s + p.z * c);
+
+    // camera 3 units back, looking down +z, near 1, far 5
+    float z = n.z + 3.0;
+    position = float4(n.x * 2.4, n.y * 2.4, (z - 1.0) * 1.25, z);
+
+    v_normal = n;
+    v_uv = grid;
+}

@@ -5,7 +5,13 @@
 #define AUTOSTART_PATH   "/ModuOS/System64/auto/autostart"
 #define MAX_LINE         1280
 #define MAX_SERVICES     64         // Maximum tracked services
-#define MAX_NAME_LEN     128        // Max service path length
+#define MAX_NAME_LEN     256        // Max command line length (path + args + redirects)
+#define MAX_ARGS         32         // Max words in one command line
+#define AUTOSTART_MAX    16384      // Max autostart file size
+#define MAX_VARS         8          // Variables set by 'input'
+#define MAX_VAR_NAME     32
+#define MAX_VAR_VALUE    128
+#define MAX_IF_DEPTH     8
 #define RESPAWN_DELAY    2          // Seconds before respawning a crashed service
 #define MAX_RESPAWN_RATE 5          // Max respawns within RESPAWN_WINDOW seconds
 #define RESPAWN_WINDOW   30         // Sliding window for respawn rate limiting (seconds)
@@ -49,6 +55,14 @@ static int       g_shutdown_requested = 0;
 static int       g_reboot_requested   = 0;
 static int       g_power_fd           = 0;
 
+static struct { char name[MAX_VAR_NAME]; char value[MAX_VAR_VALUE]; } g_vars[MAX_VARS];
+static int g_var_count = 0;
+
+// Open if-blocks. 'run' says whether the lines in the current branch execute.
+static struct { int outer; int cond; int in_else; int run; } g_if[MAX_IF_DEPTH];
+static int g_if_depth     = 0;
+static int g_script_error = 0;
+
 // 
 // String / parsing utilities
 // 
@@ -72,8 +86,10 @@ static int parse_sleep_ms(const char *arg) {
 static void strip_comments_inplace(char *line) {
     if (!line) return;
     char *in = line, *out = line;
+    int quoted = 0;
     while (*in) {
-        if (in[0] == '/' && in[1] == '/') {
+        if (*in == '"') quoted = !quoted;
+        if (!quoted && in[0] == '/' && in[1] == '/') {
             if (in == line || is_space(*(in - 1))) break;
         }
         *out++ = *in++;
@@ -114,8 +130,9 @@ static service_t *svc_find_by_path(const char *path) {
 }
 
 static service_t *svc_register(const char *path, unsigned int flags) {
-    if (g_svc_count >= MAX_SERVICES) {
-        printf("[AutoMan] ERROR: service table full, cannot register %s\n", path);
+    // A cut-off line could redirect into the wrong file, so refuse it instead
+    if (strlen(path) >= MAX_NAME_LEN) {
+        printf("[AutoMan] ERROR: command too long: %s\n", path);
         return NULL;
     }
     // Reuse a dead/done slot if available
@@ -128,6 +145,10 @@ static service_t *svc_register(const char *path, unsigned int flags) {
             s->state = SVC_STOPPED;
             return s;
         }
+    }
+    if (g_svc_count >= MAX_SERVICES) {
+        printf("[AutoMan] ERROR: service table full, cannot register %s\n", path);
+        return NULL;
     }
     service_t *s = &g_services[g_svc_count++];
     memset(s, 0, sizeof(*s));
@@ -159,6 +180,87 @@ static void svc_record_respawn(service_t *s) {
 }
 
 // 
+// Command line parsing and I/O redirection (child side)
+// 
+
+// Open 'path' and put it on descriptor 'target'. Errors go to stderr.
+static int redirect_fd(const char *path, int flags, int target) {
+    int fd = open(path, flags, 0666);
+    if (fd < 0) {
+        fprintf(stderr, "[AutoMan] cannot open %s (errno=%d)\n", path, errno);
+        return -1;
+    }
+    if (fd != target) {
+        if (dup2(fd, target) < 0) {
+            fprintf(stderr, "[AutoMan] dup2 failed for %s (errno=%d)\n", path, errno);
+            close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+    return 0;
+}
+
+// Split 'cmdline' in place into argv, applying  < file, > file and >> file
+// (with or without a space before the file name). Returns argc, or -1.
+static int parse_command(char *cmdline, char **argv) {
+    char *words[MAX_ARGS];
+    char quoted[MAX_ARGS];     // a quoted ">" is text, not a redirection
+    int n = 0;
+    for (char *p = cmdline; *p; ) {
+        while (is_space(*p)) *p++ = 0;
+        if (!*p) break;
+        if (n >= MAX_ARGS) {
+            fprintf(stderr, "[AutoMan] too many arguments\n");
+            return -1;
+        }
+        quoted[n] = (*p == '"');
+        if (quoted[n]) {
+            words[n++] = ++p;
+            while (*p && *p != '"') p++;
+            if (!*p) {
+                fprintf(stderr, "[AutoMan] missing closing quote\n");
+                return -1;
+            }
+            *p++ = 0;
+        } else {
+            words[n++] = p;
+            while (*p && !is_space(*p)) p++;
+        }
+    }
+
+    int argc = 0;
+    for (int i = 0; i < n; i++) {
+        char *w = words[i];
+        if (quoted[i] || (*w != '<' && *w != '>')) { argv[argc++] = w; continue; }
+
+        int target = 1;
+        int flags  = O_WRONLY | O_CREAT | O_TRUNC;
+        if (*w == '<') {
+            target = 0;
+            flags  = O_RDONLY;
+            w++;
+        } else if (w[1] == '>') {
+            flags = O_WRONLY | O_CREAT | O_APPEND;
+            w += 2;
+        } else {
+            w++;
+        }
+
+        if (!*w) {
+            if (i + 1 >= n) {
+                fprintf(stderr, "[AutoMan] missing file after redirection\n");
+                return -1;
+            }
+            w = words[++i];
+        }
+        if (redirect_fd(w, flags, target) != 0) return -1;
+    }
+    argv[argc] = NULL;
+    return argc;
+}
+
+// 
 // Launch a service (fork + execve)
 // 
 
@@ -174,22 +276,17 @@ static int svc_launch(service_t *s) {
     }
     if (pid == 0) {
         // Child process
-        // Autostart lines may carry arguments: "<path> [arg ...]" (e.g. getty 2).
-        char cmdline[MAX_NAME_LEN + 1];
+        // Autostart lines may carry arguments and redirections:
+        // "<path> [arg ...] [< in] [> out | >> out]"
+        char cmdline[MAX_NAME_LEN];
         safe_copy(cmdline, s->path, sizeof(cmdline));
-        char *argv[9];
-        int argc = 0;
-        for (char *p = cmdline; *p && argc < 8; ) {
-            while (*p == ' ' || *p == '\t') *p++ = 0;
-            if (!*p) break;
-            argv[argc++] = p;
-            while (*p && *p != ' ' && *p != '\t') p++;
-        }
-        argv[argc] = NULL;
+        char *argv[MAX_ARGS + 1];
+        if (parse_command(cmdline, argv) <= 0) exit(1);
         char *envp[] = { NULL };
-        int rc = execve(argv[0] ? argv[0] : s->path, argv, envp);
-        printf("[AutoMan] execve failed for %s (rc=%d errno=%d)\n",
-               s->path, rc, errno);
+        int rc = execve(argv[0], argv, envp);
+        // stderr: stdout may now point at a log file
+        fprintf(stderr, "[AutoMan] execve failed for %s (rc=%d errno=%d)\n",
+                s->path, rc, errno);
         exit(1);
     }
     // Parent
@@ -343,12 +440,165 @@ static void print_service_status(void) {
 }
 
 // 
+// Variables, input and if-blocks
+// 
+
+static const char *var_get(const char *name) {
+    for (int i = 0; i < g_var_count; i++)
+        if (strcmp(g_vars[i].name, name) == 0) return g_vars[i].value;
+    return NULL;
+}
+
+static void var_set(const char *name, const char *value) {
+    int i = 0;
+    while (i < g_var_count && strcmp(g_vars[i].name, name) != 0) i++;
+    if (i == MAX_VARS) { printf("[AutoMan] too many variables\n"); return; }
+    if (i == g_var_count) safe_copy(g_vars[g_var_count++].name, name, MAX_VAR_NAME);
+    safe_copy(g_vars[i].value, value, MAX_VAR_VALUE);
+}
+
+static char *unquote(char *s) {
+    size_t n = strlen(s);
+    if (n >= 2 && s[0] == '"' && s[n - 1] == '"') { s[n - 1] = 0; return s + 1; }
+    return s;
+}
+
+static int equals_nocase(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return 0;
+    }
+    return *a == *b;
+}
+
+//  input <name> ["prompt"]
+static void builtin_input(char *arg) {
+    if (!arg || !*arg) { printf("[AutoMan] usage: input <name> \"prompt\"\n"); return; }
+    char *p = arg;
+    while (*p && !is_space(*p)) p++;
+    if (*p) *p++ = 0;
+    char *prompt = unquote(trim(p));
+
+    input_flush();             // ignore keys pressed before the question
+    printf("%s", prompt);
+
+    char value[MAX_VAR_VALUE];
+    if (input_line_to_buffer(value, sizeof(value)) < 0) {
+        printf("\n[AutoMan] input failed; '%s' left unset\n", arg);
+        return;
+    }
+    var_set(arg, trim(value));
+}
+
+// Next word of a condition: "text" (quotes kept off), |, {, or a bare word.
+static int cond_word(char **pp, char *out, size_t max, int *quoted) {
+    char *p = *pp;
+    size_t n = 0;
+    while (is_space(*p)) p++;
+    if (!*p) return 0;
+    *quoted = (*p == '"');
+    if (*quoted) {
+        for (p++; *p && *p != '"'; p++)
+            if (n + 1 < max) out[n++] = *p;
+        if (!*p) return 0;
+        p++;
+    } else if (*p == '|' || *p == '{') {
+        out[n++] = *p++;
+    } else {
+        while (*p && !is_space(*p) && *p != '|' && *p != '{' && *p != '"') {
+            if (n + 1 < max) out[n++] = *p;
+            p++;
+        }
+    }
+    out[n] = 0;
+    *pp = p;
+    return 1;
+}
+
+// Parses  $name ==|!= "a" [| "b" ...] {   Returns 0/1, or -1 if malformed.
+static int eval_condition(char *p) {
+    char w[MAX_VAR_VALUE], op[4];
+    int q;
+    if (!cond_word(&p, w, sizeof(w), &q) || w[0] != '$') return -1;
+    const char *value = var_get(w + 1);
+    if (!value) printf("[AutoMan] '%s' is not set; condition is false\n", w);
+
+    if (!cond_word(&p, w, sizeof(w), &q)) return -1;
+    if (strcmp(w, "==") != 0 && strcmp(w, "!=") != 0) return -1;
+    safe_copy(op, w, sizeof(op));
+
+    int match = 0;
+    for (;;) {
+        if (!cond_word(&p, w, sizeof(w), &q)) return -1;
+        if (!q && (w[0] == '{' || w[0] == '|')) return -1;
+        if (value && equals_nocase(value, w)) match = 1;
+        if (!cond_word(&p, w, sizeof(w), &q) || q) return -1;
+        if (w[0] == '{') break;
+        if (w[0] != '|') return -1;
+    }
+    if (*trim(p)) return -1;
+    if (!value) return 0;
+    return (op[0] == '=') ? match : !match;
+}
+
+static void script_fail(const char *why) {
+    printf("[AutoMan] ERROR: %s; rest of autostart skipped\n", why);
+    g_script_error = 1;
+}
+
+static int if_running(void) {
+    return g_if_depth == 0 || g_if[g_if_depth - 1].run;
+}
+
+// Handles 'if', '} else {' and '}'. Returns 1 if the line was one of those.
+static int handle_block_line(char *line) {
+    if (line[0] == 'i' && line[1] == 'f' && (is_space(line[2]) || !line[2])) {
+        if (g_if_depth >= MAX_IF_DEPTH) { script_fail("if nested too deeply"); return 1; }
+        size_t n = strlen(line);
+        if (line[n - 1] != '{') { script_fail("'if' must end with '{'"); return 1; }
+        int outer = if_running();
+        int cond  = 0;
+        if (outer) {
+            cond = eval_condition(line + 2);
+            if (cond < 0) { script_fail("bad 'if' condition"); return 1; }
+        }
+        g_if[g_if_depth].outer   = outer;
+        g_if[g_if_depth].cond    = cond;
+        g_if[g_if_depth].in_else = 0;
+        g_if[g_if_depth].run     = outer && cond;
+        g_if_depth++;
+        return 1;
+    }
+
+    if (line[0] != '}') return 0;
+    if (g_if_depth == 0) { script_fail("'}' without 'if'"); return 1; }
+
+    char *rest = trim(line + 1);
+    if (!*rest) { g_if_depth--; return 1; }
+
+    if (strncmp(rest, "else", 4) == 0 && strcmp(trim(rest + 4), "{") == 0 &&
+        !g_if[g_if_depth - 1].in_else) {
+        g_if[g_if_depth - 1].in_else = 1;
+        g_if[g_if_depth - 1].run =
+            g_if[g_if_depth - 1].outer && !g_if[g_if_depth - 1].cond;
+        return 1;
+    }
+    script_fail("expected '}' or '} else {'");
+    return 1;
+}
+
+// 
 // Autostart file: parse and execute each line
 // 
 
 static void execute_autostart_line(char *line) {
     line = trim(line);
     if (!line || !*line) return;
+
+    if (handle_block_line(line)) return;
+    if (!if_running()) return;          // inside a branch that was not taken
 
     // Tokenize: <cmd> [<arg>]
     char *cmd = line;
@@ -389,8 +639,10 @@ static void execute_autostart_line(char *line) {
             printf("[AutoMan] Foreground: %s (PID %d)\n", arg, pid);
             int status = 0;
             waitpid(pid, &status, 0);
-            s->pid   = 0;
-            s->state = SVC_DONE;
+            s->pid              = 0;
+            s->last_exit_status = status;
+            s->state            = SVC_DONE;
+            if (status != 0) printf("[AutoMan] %s exited with %d\n", arg, status);
         }
         return;
     }
@@ -432,9 +684,15 @@ static void execute_autostart_line(char *line) {
         return;
     }
 
+    //  input <name> "prompt"
+    if (strcmp(cmd, "input") == 0) {
+        builtin_input(arg);
+        return;
+    }
+
     //  echo <message>  
     if (strcmp(cmd, "echo") == 0) {
-        printf("[AutoMan] %s\n", arg ? arg : "");
+        printf("[AutoMan] %s\n", arg ? unquote(arg) : "");
         return;
     }
 
@@ -477,13 +735,15 @@ static void load_autostart(void) {
         return;
     }
 
-    char buffer[4096];
+    static char buffer[AUTOSTART_MAX];
     int total = 0, n;
     while ((n = read(fd, buffer + total, sizeof(buffer) - total - 1)) > 0) {
         total += n;
         if (total >= (int)sizeof(buffer) - 1) break;
     }
     buffer[total] = 0;
+    if (total >= (int)sizeof(buffer) - 1)
+        printf("[AutoMan] WARNING: autostart is too big and was cut off\n");
     close(fd);
 
     char *line_start = buffer;
@@ -493,11 +753,13 @@ static void load_autostart(void) {
             buffer[i] = 0;
             strip_comments_inplace(line_start);
             execute_autostart_line(line_start);
-            if (g_shutdown_requested || g_reboot_requested) break;
+            if (g_shutdown_requested || g_reboot_requested || g_script_error) break;
             if (old == 0) break;
             line_start = &buffer[i + 1];
         }
     }
+    if (g_if_depth > 0 && !g_script_error && !g_shutdown_requested && !g_reboot_requested)
+        printf("[AutoMan] WARNING: missing '}' at end of autostart\n");
 }
 
 // 

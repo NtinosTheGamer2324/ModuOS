@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FNT Font Editor
+FNT Font Editor  (FNT1 v1 = bitmap only, v2 adds FONTTYPE: BITMAP / VECTOR)
 """
 
 import tkinter as tk
@@ -10,124 +10,317 @@ import struct
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 import io
 
+
+# ---------------------------------------------------------------------------
+# Vector helpers
+# ---------------------------------------------------------------------------
+
+def flatten_contour(pts, closed, steps=10):
+    """Flatten a TrueType-style quadratic contour into a polyline.
+    pts: list of (x, y, on_curve). Returns list of (x, y) floats."""
+    n = len(pts)
+    if n == 0:
+        return []
+    if n == 1:
+        return [(pts[0][0], pts[0][1])]
+
+    expanded = []
+    for i in range(n):
+        cur = pts[i]
+        nxt = pts[(i + 1) % n]
+        expanded.append((cur[0], cur[1], 1 if cur[2] else 0))
+        if (not cur[2]) and (not nxt[2]) and (closed or i < n - 1):
+            expanded.append(((cur[0] + nxt[0]) / 2.0, (cur[1] + nxt[1]) / 2.0, 1))
+
+    if closed:
+        start = next((i for i, p in enumerate(expanded) if p[2]), None)
+        if start is None:
+            return [(p[0], p[1]) for p in expanded]
+        seq = expanded[start:] + expanded[:start]
+        seq.append(seq[0])
+    else:
+        seq = list(expanded)
+        if not seq[0][2]:
+            seq.insert(0, (seq[0][0], seq[0][1], 1))
+        if not seq[-1][2]:
+            seq.append((seq[-1][0], seq[-1][1], 1))
+
+    out = [(seq[0][0], seq[0][1])]
+    i = 1
+    while i < len(seq):
+        p = seq[i]
+        if p[2]:
+            out.append((p[0], p[1]))
+            i += 1
+        else:
+            if i + 1 >= len(seq):
+                break
+            p0 = out[-1]
+            p1 = (p[0], p[1])
+            p2 = (seq[i + 1][0], seq[i + 1][1])
+            for s in range(1, steps + 1):
+                t = s / steps
+                u = 1 - t
+                out.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                            u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+            i += 2
+    return out
+
+
+def glyph_polylines(glyph):
+    """Return [(flat_points, closed), ...] for a vector glyph dict."""
+    result = []
+    for c in glyph.get('contours', []):
+        flat = flatten_contour(c['points'], c.get('closed', True))
+        if len(flat) >= 2:
+            result.append((flat, c.get('closed', True)))
+    return result
+
+
+
+# ---------------------------------------------------------------------------
+# Freehand stroke -> vector contour
+# ---------------------------------------------------------------------------
+
+def _rdp(pts, eps):
+    """Ramer-Douglas-Peucker polyline simplification."""
+    if len(pts) < 3:
+        return list(pts)
+    (x1, y1), (x2, y2) = pts[0], pts[-1]
+    dx, dy = x2 - x1, y2 - y1
+    L = (dx * dx + dy * dy) ** 0.5
+    best_i, best_d = 0, -1.0
+    for i in range(1, len(pts) - 1):
+        px, py = pts[i]
+        if L == 0:
+            d = ((px - x1) ** 2 + (py - y1) ** 2) ** 0.5
+        else:
+            d = abs(dy * px - dx * py + x2 * y1 - y2 * x1) / L
+        if d > best_d:
+            best_d, best_i = d, i
+    if best_d <= eps:
+        return [pts[0], pts[-1]]
+    left = _rdp(pts[:best_i + 1], eps)
+    right = _rdp(pts[best_i:], eps)
+    return left[:-1] + right
+
+
+def fit_stroke(pts, grid_w, grid_h, eps=0.7, corner_deg=55.0):
+    """Turn a freehand path (grid-unit floats) into a contour dict, or None.
+
+    Sharp turns become on-curve points; smooth stretches become off-curve
+    (quadratic control) points. A path that ends near where it started is closed."""
+    import math
+    clean = [pts[0]]
+    for p in pts[1:]:
+        if math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 0.05:
+            clean.append(p)
+    if len(clean) < 2:
+        return None
+
+    sm = clean   # RDP tolerance already absorbs hand jitter
+
+    length = sum(math.hypot(sm[i + 1][0] - sm[i][0], sm[i + 1][1] - sm[i][1])
+                 for i in range(len(sm) - 1))
+    gap = math.hypot(sm[0][0] - sm[-1][0], sm[0][1] - sm[-1][1])
+    closed = len(sm) > 4 and length > 3 and gap <= max(2.0, 0.15 * length)
+
+    if closed:
+        far = max(range(len(sm)), key=lambda i: math.hypot(sm[i][0] - sm[0][0],
+                                                            sm[i][1] - sm[0][1]))
+        a = _rdp(sm[:far + 1], eps)
+        b = _rdp(sm[far:] + [sm[0]], eps)
+        verts = a[:-1] + b[:-1]
+        if len(verts) < 3:
+            return None
+    else:
+        verts = _rdp(sm, eps)
+        if len(verts) < 2:
+            return None
+
+    # collapse clusters of near-duplicate vertices (they make fake tiny curves at corners)
+    merged = []
+    for i, v in enumerate(verts):
+        is_end = (not closed) and i == len(verts) - 1
+        if merged and math.hypot(v[0] - merged[-1][0], v[1] - merged[-1][1]) < 2 * eps:
+            if is_end:
+                merged[-1] = v
+            continue
+        merged.append(v)
+    if closed and len(merged) > 2 and \
+            math.hypot(merged[0][0] - merged[-1][0], merged[0][1] - merged[-1][1]) < 2 * eps:
+        merged.pop()
+    verts = merged
+    if len(verts) < (3 if closed else 2):
+        return None
+
+    n = len(verts)
+    corner = []
+    for i in range(n):
+        if not closed and (i == 0 or i == n - 1):
+            corner.append(True)
+            continue
+        p, v, q = verts[i - 1], verts[i], verts[(i + 1) % n]
+        a1 = math.atan2(v[1] - p[1], v[0] - p[0])
+        a2 = math.atan2(q[1] - v[1], q[0] - v[0])
+        turn = abs(math.degrees(math.atan2(math.sin(a2 - a1), math.cos(a2 - a1))))
+        corner.append(turn > corner_deg)
+
+    out = []
+    for i in range(n):
+        v = verts[i]
+        if corner[i]:
+            x, y, on = v[0], v[1], 1
+        else:
+            p, q = verts[i - 1], verts[(i + 1) % n]
+            neighbours_on = corner[i - 1] + corner[(i + 1) % n]
+            k = (0.33, 0.6, 1.0)[neighbours_on]
+            ox = k * (v[0] - (p[0] + q[0]) / 2.0)
+            oy = k * (v[1] - (p[1] + q[1]) / 2.0)
+            cap = 0.5 * min(math.hypot(v[0] - p[0], v[1] - p[1]),
+                            math.hypot(v[0] - q[0], v[1] - q[1]))
+            mag = math.hypot(ox, oy)
+            if mag > cap > 0:
+                ox, oy = ox * cap / mag, oy * cap / mag
+            x, y = v[0] + ox, v[1] + oy
+            on = 0
+        pt = [max(0, min(grid_w, int(round(x)))), max(0, min(grid_h, int(round(y)))), on]
+        if out and out[-1] == pt:
+            continue
+        out.append(pt)
+    if len(out) < 2:
+        return None
+    return {'closed': closed, 'points': out}
+
+
 class FNTFormat:
-    """Custom FNT font format handler"""
-    
+    """FNT format handler. v1 = bitmap only, v2 adds FONTTYPE (BITMAP / VECTOR)."""
+
     MAGIC = b'FNT1'
-    VERSION = 1
-    
+    VERSION = 2
+    TYPE_BITMAP = 0
+    TYPE_VECTOR = 1
+    TYPE_NAMES = {0: 'BITMAP', 1: 'VECTOR'}
+
     @staticmethod
     def save(font_data, filename):
-        """Save font in custom FNT format"""
+        """Save font. Bitmap/vector glyph dicts:
+           bitmap: {'width': w, 'bitmap': [[0/1,...],...]}
+           vector: {'width': w, 'contours': [{'closed': bool, 'points': [(x, y, on_curve), ...]}]}"""
+        font_type = font_data.get('font_type', FNTFormat.TYPE_BITMAP)
         with open(filename, 'wb') as f:
-            # Header
             f.write(FNTFormat.MAGIC)
             f.write(struct.pack('<H', FNTFormat.VERSION))
-            
-            # Font metadata
+            f.write(struct.pack('<B', font_type))
+
             name_bytes = font_data['name'].encode('utf-8')
             f.write(struct.pack('<H', len(name_bytes)))
             f.write(name_bytes)
-            
+
             f.write(struct.pack('<H', font_data['glyph_width']))
             f.write(struct.pack('<H', font_data['glyph_height']))
             f.write(struct.pack('<H', font_data['baseline']))
-            
-            # Glyph count
+
             glyphs = font_data['glyphs']
             f.write(struct.pack('<I', len(glyphs)))
-            
-            # Glyph data
-            for codepoint, glyph_data in sorted(glyphs.items()):
-                f.write(struct.pack('<I', codepoint))  # Unicode codepoint
-                f.write(struct.pack('<H', glyph_data['width']))
-                
-                # Bitmap data (1 bit per pixel, packed)
-                bitmap = glyph_data['bitmap']
-                height = len(bitmap)
-                width = len(bitmap[0]) if height > 0 else 0
-                
-                f.write(struct.pack('<H', width))
-                f.write(struct.pack('<H', height))
-                
-                # Pack bits
-                for row in bitmap:
-                    byte_val = 0
-                    bit_pos = 7
-                    for pixel in row:
-                        if pixel:
-                            byte_val |= (1 << bit_pos)
-                        bit_pos -= 1
-                        if bit_pos < 0:
-                            f.write(struct.pack('B', byte_val))
-                            byte_val = 0
-                            bit_pos = 7
-                    # Write remaining bits
-                    if bit_pos < 7:
-                        f.write(struct.pack('B', byte_val))
-    
+
+            for codepoint, g in sorted(glyphs.items()):
+                f.write(struct.pack('<I', codepoint))
+                f.write(struct.pack('<H', g['width']))
+
+                if font_type == FNTFormat.TYPE_VECTOR:
+                    contours = g.get('contours', [])
+                    f.write(struct.pack('<H', len(contours)))
+                    for c in contours:
+                        pts = c['points']
+                        f.write(struct.pack('<H', len(pts)))
+                        f.write(struct.pack('<B', 1 if c.get('closed', True) else 0))
+                        for pt in pts:
+                            x, y = int(pt[0]), int(pt[1])
+                            on = pt[2] if len(pt) > 2 else 1
+                            f.write(struct.pack('<hhB', x, y, 1 if on else 0))
+                else:
+                    bitmap = g['bitmap']
+                    height = len(bitmap)
+                    width = len(bitmap[0]) if height > 0 else 0
+                    f.write(struct.pack('<H', width))
+                    f.write(struct.pack('<H', height))
+
+                    # Continuous bit stream (matches the C loader's (w*h+7)/8)
+                    acc, nbits = 0, 0
+                    out = bytearray()
+                    for row in bitmap:
+                        for pixel in row:
+                            acc = (acc << 1) | (1 if pixel else 0)
+                            nbits += 1
+                            if nbits == 8:
+                                out.append(acc)
+                                acc, nbits = 0, 0
+                    if nbits:
+                        out.append(acc << (8 - nbits))
+                    f.write(bytes(out))
+
     @staticmethod
     def load(filename):
-        """Load font from custom FNT format"""
+        """Load FNT v1 (bitmap) or v2 (bitmap/vector)."""
         with open(filename, 'rb') as f:
-            # Verify magic
-            magic = f.read(4)
-            if magic != FNTFormat.MAGIC:
+            if f.read(4) != FNTFormat.MAGIC:
                 raise ValueError("Invalid FNT file")
-            
+
             version = struct.unpack('<H', f.read(2))[0]
-            if version != FNTFormat.VERSION:
+            if version < 1 or version > FNTFormat.VERSION:
                 raise ValueError(f"Unsupported FNT version: {version}")
-            
-            # Read metadata
+
+            font_type = FNTFormat.TYPE_BITMAP
+            if version >= 2:
+                font_type = struct.unpack('<B', f.read(1))[0]
+                if font_type not in FNTFormat.TYPE_NAMES:
+                    raise ValueError(f"Unknown font type: {font_type}")
+
             name_len = struct.unpack('<H', f.read(2))[0]
             name = f.read(name_len).decode('utf-8')
-            
+
             glyph_width = struct.unpack('<H', f.read(2))[0]
             glyph_height = struct.unpack('<H', f.read(2))[0]
             baseline = struct.unpack('<H', f.read(2))[0]
-            
-            # Read glyphs
+
             glyph_count = struct.unpack('<I', f.read(4))[0]
             glyphs = {}
-            
+
             for _ in range(glyph_count):
                 codepoint = struct.unpack('<I', f.read(4))[0]
-                glyph_width_actual = struct.unpack('<H', f.read(2))[0]
-                width = struct.unpack('<H', f.read(2))[0]
-                height = struct.unpack('<H', f.read(2))[0]
-                
-                # Unpack bitmap
-                bitmap = []
-                bytes_per_row = (width + 7) // 8
-                
-                for _ in range(height):
-                    row = []
-                    byte_data = f.read(bytes_per_row)
-                    bit_pos = 7
-                    byte_idx = 0
-                    
-                    for _ in range(width):
-                        if byte_idx < len(byte_data):
-                            pixel = (byte_data[byte_idx] >> bit_pos) & 1
-                            row.append(pixel)
-                        else:
-                            row.append(0)
-                        
-                        bit_pos -= 1
-                        if bit_pos < 0:
-                            bit_pos = 7
-                            byte_idx += 1
-                    
-                    bitmap.append(row)
-                
-                glyphs[codepoint] = {
-                    'width': glyph_width_actual,
-                    'bitmap': bitmap
-                }
-            
+                adv = struct.unpack('<H', f.read(2))[0]
+
+                if font_type == FNTFormat.TYPE_VECTOR:
+                    n_contours = struct.unpack('<H', f.read(2))[0]
+                    contours = []
+                    for _c in range(n_contours):
+                        n_pts = struct.unpack('<H', f.read(2))[0]
+                        cflags = struct.unpack('<B', f.read(1))[0]
+                        pts = []
+                        for _p in range(n_pts):
+                            x, y, pf = struct.unpack('<hhB', f.read(5))
+                            pts.append((x, y, pf & 1))
+                        contours.append({'closed': bool(cflags & 1), 'points': pts})
+                    glyphs[codepoint] = {'width': adv, 'contours': contours}
+                else:
+                    width = struct.unpack('<H', f.read(2))[0]
+                    height = struct.unpack('<H', f.read(2))[0]
+                    nbytes = (width * height + 7) // 8
+                    data = f.read(nbytes)
+                    bitmap = []
+                    for y in range(height):
+                        row = []
+                        for x in range(width):
+                            bit = y * width + x
+                            row.append((data[bit >> 3] >> (7 - (bit & 7))) & 1
+                                       if (bit >> 3) < len(data) else 0)
+                        bitmap.append(row)
+                    glyphs[codepoint] = {'width': adv, 'bitmap': bitmap}
+
             return {
                 'name': name,
+                'font_type': font_type,
                 'glyph_width': glyph_width,
                 'glyph_height': glyph_height,
                 'baseline': baseline,
@@ -195,6 +388,13 @@ class GlyphEditor(tk.Canvas):
         """Draw a faded reference character in the background"""
         if not self.show_reference.get():
             return
+        
+        key = (self.current_char, self.grid_width, self.grid_height, self.pixel_size)
+        if getattr(self, '_ref_key', None) == key and getattr(self, 'reference_image', None):
+            self.create_image(0, 0, anchor=tk.NW, image=self.reference_image, tags='reference')
+            self.tag_lower('reference')
+            return
+        self._ref_key = key
         
         try:
             # Create an image with the reference character
@@ -322,6 +522,476 @@ class GlyphEditor(tk.Canvas):
         """Get current bitmap data"""
         return [row[:] for row in self.pixels]
 
+    # Unified glyph interface (shared with VectorGlyphEditor)
+    def load_glyph(self, glyph):
+        self.load_bitmap(glyph['bitmap'])
+
+    def get_glyph_data(self):
+        return {'bitmap': self.get_bitmap()}
+
+
+class VectorGlyphEditor(GlyphEditor):
+    """Vector glyph editor: contours of on-curve / off-curve (quadratic) points.
+
+    Drag on empty space      : FREEHAND - draw a shape, it becomes points automatically
+    Click empty space        : add a single point
+    Ctrl+click               : add the opposite kind of point (on <-> off-curve)
+    Shift+click on a line    : insert a point into that segment
+    Drag a point             : move it
+    Double-click a point     : toggle on-curve / off-curve
+    Right-click a point      : delete it
+    Arrow keys / Delete      : nudge / delete the selected point
+    Ctrl+Z / Ctrl+Y          : undo / redo
+    """
+
+    HIT_RADIUS = 9
+    MAX_UNDO = 100
+
+    def __init__(self, parent, width, height, pixel_size=20):
+        self.contours = []          # [{'closed': bool, 'points': [[x, y, on], ...]}]
+        self.active = 0
+        self.selected = None        # (contour index, point index)
+        self.hover = None
+        self.offcurve_mode = False
+        self.show_fill = True
+        self.drag_target = None
+        self.drag_moved = False
+        self.draw_mode = True       # freehand: drag to draw, auto-converted to points
+        self.stroke = None
+        self.undo_stack = []
+        self.redo_stack = []
+        self.on_status = None       # optional callback(str)
+        self.on_change = None       # optional callback()
+        super().__init__(parent, width, height, pixel_size)
+        self.configure(takefocus=True, cursor='crosshair')
+        self.bind('<Button-3>', self.on_right_click)
+        self.bind('<Motion>', self.on_motion)
+        self.bind('<Leave>', self.on_leave)
+        self.bind('<Double-Button-1>', self.on_double_click)
+        self.bind('<Control-z>', lambda e: self.undo())
+        self.bind('<Control-y>', lambda e: self.redo())
+        self.bind('<Control-Shift-Z>', lambda e: self.redo())
+        self.bind('<Delete>', lambda e: self.delete_selected())
+        self.bind('<BackSpace>', lambda e: self.delete_selected())
+        for key, (dx, dy) in {'Left': (-1, 0), 'Right': (1, 0),
+                              'Up': (0, -1), 'Down': (0, 1)}.items():
+            self.bind('<%s>' % key, lambda e, dx=dx, dy=dy: self.nudge(dx, dy))
+
+    # ---- history ----
+    def _snapshot(self):
+        return ([{'closed': c['closed'], 'points': [p[:] for p in c['points']]}
+                 for c in self.contours], self.active)
+
+    def _restore(self, snap):
+        contours, active = snap
+        self.contours = [{'closed': c['closed'], 'points': [p[:] for p in c['points']]}
+                         for c in contours]
+        self.active = active
+        self.selected = None
+        self.redraw()
+        self._changed()
+
+    def push_undo(self):
+        self.undo_stack.append(self._snapshot())
+        if len(self.undo_stack) > self.MAX_UNDO:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def undo(self):
+        if not self.undo_stack:
+            return 'break'
+        self.redo_stack.append(self._snapshot())
+        self._restore(self.undo_stack.pop())
+        return 'break'
+
+    def redo(self):
+        if not self.redo_stack:
+            return 'break'
+        self.undo_stack.append(self._snapshot())
+        self._restore(self.redo_stack.pop())
+        return 'break'
+
+    def _changed(self):
+        if self.on_change:
+            self.on_change()
+
+    def _status(self, text):
+        if self.on_status:
+            self.on_status(text)
+
+    # ---- helpers ----
+    def _to_grid(self, event):
+        gx = int(round(event.x / self.pixel_size))
+        gy = int(round(event.y / self.pixel_size))
+        return max(0, min(self.grid_width, gx)), max(0, min(self.grid_height, gy))
+
+    def _find_point(self, event):
+        best, best_d = None, self.HIT_RADIUS * self.HIT_RADIUS
+        # iterate active contour last so it wins ties
+        order = [i for i in range(len(self.contours)) if i != self.active]
+        if self.contours:
+            order.append(min(self.active, len(self.contours) - 1))
+        for ci in order:
+            for pi, pt in enumerate(self.contours[ci]['points']):
+                dx = pt[0] * self.pixel_size - event.x
+                dy = pt[1] * self.pixel_size - event.y
+                d = dx * dx + dy * dy
+                if d <= best_d:
+                    best_d, best = d, (ci, pi)
+        return best
+
+    def _find_segment(self, event):
+        """Nearest control-polygon segment of the active contour -> (index to insert at)."""
+        if not self.contours:
+            return None
+        c = self.contours[self.active]
+        pts, n = c['points'], len(c['points'])
+        if n < 2:
+            return None
+        ps = self.pixel_size
+        best, best_d = None, (self.HIT_RADIUS + 3) ** 2
+        last = n if c['closed'] else n - 1
+        for i in range(last):
+            a, b = pts[i], pts[(i + 1) % n]
+            ax, ay, bx, by = a[0] * ps, a[1] * ps, b[0] * ps, b[1] * ps
+            vx, vy = bx - ax, by - ay
+            L = vx * vx + vy * vy
+            t = 0 if L == 0 else max(0, min(1, ((event.x - ax) * vx + (event.y - ay) * vy) / L))
+            qx, qy = ax + t * vx, ay + t * vy
+            d = (event.x - qx) ** 2 + (event.y - qy) ** 2
+            if d <= best_d:
+                best_d, best = d, i + 1
+        return best
+
+    def _ensure_contour(self):
+        if not self.contours:
+            self.contours.append({'closed': True, 'points': []})
+            self.active = 0
+        self.active = max(0, min(self.active, len(self.contours) - 1))
+
+    # ---- mouse ----
+    def on_mouse_down(self, event):
+        self.focus_set()
+        hit = self._find_point(event)
+        if hit:
+            self.push_undo()
+            self.drag_target = hit
+            self.drag_moved = False
+            self.active = hit[0]
+            self.selected = hit
+        elif self.draw_mode and not (event.state & 0x5):
+            self.stroke = [(event.x, event.y)]      # start a freehand stroke
+            self.drag_target = None
+            return
+        else:
+            self.push_undo()
+            self._ensure_contour()
+            gx, gy = self._to_grid(event)
+            on = 0 if self.offcurve_mode else 1
+            if event.state & 0x4:           # Ctrl: flip the current mode
+                on = 1 - on
+            c = self.contours[self.active]
+            seg = self._find_segment(event) if (event.state & 0x1) else None  # Shift
+            if seg is not None:
+                c['points'].insert(seg, [gx, gy, on])
+                self.selected = (self.active, seg)
+            else:
+                c['points'].append([gx, gy, on])
+                self.selected = (self.active, len(c['points']) - 1)
+            self.drag_target = self.selected   # let the new point be dragged immediately
+            self.drag_moved = True
+            self._changed()
+        self.redraw()
+
+    def on_mouse_drag(self, event):
+        if self.stroke is not None:
+            self.stroke.append((event.x, event.y))
+            self.delete('stroke')
+            if len(self.stroke) >= 2:
+                coords = [c for p in self.stroke for c in p]
+                self.create_line(*coords, fill='#cc3300', width=2, tags='stroke')
+            return
+        if self.drag_target:
+            ci, pi = self.drag_target
+            gx, gy = self._to_grid(event)
+            pt = self.contours[ci]['points'][pi]
+            if pt[0] != gx or pt[1] != gy:
+                pt[0], pt[1] = gx, gy
+                self.drag_moved = True
+                self.redraw()
+                self._status('Point (%d, %d)' % (gx, gy))
+
+    def _finish_stroke(self, event):
+        import math
+        raw, self.stroke = self.stroke, None
+        self.delete('stroke')
+        ps = self.pixel_size
+        travelled = sum(math.hypot(raw[i + 1][0] - raw[i][0], raw[i + 1][1] - raw[i][1])
+                        for i in range(len(raw) - 1))
+        if travelled < 6:
+            # tiny movement = a plain click: add a single point
+            self.push_undo()
+            self._ensure_contour()
+            gx, gy = self._to_grid(event)
+            self.contours[self.active]['points'].append(
+                [gx, gy, 0 if self.offcurve_mode else 1])
+            self.selected = (self.active, len(self.contours[self.active]['points']) - 1)
+            self.redraw()
+            self._changed()
+            return
+        eps = max(0.5, 3.5 / ps)        # ~3.5 screen pixels of tolerance
+        contour = fit_stroke([(x / ps, y / ps) for x, y in raw],
+                             self.grid_width, self.grid_height, eps=eps)
+        if contour is None:
+            return
+        self.push_undo()
+        self.contours.append(contour)
+        self.active = len(self.contours) - 1
+        self.selected = None
+        self.redraw()
+        self._changed()
+        self._status('Drew %d points%s' % (len(contour['points']),
+                                           '' if contour['closed'] else ' (open stroke)'))
+
+    def set_draw_mode(self, value):
+        self.draw_mode = bool(value)
+
+    def on_mouse_up(self, event):
+        if self.stroke is not None:
+            self._finish_stroke(event)
+            return
+        if self.drag_target and not self.drag_moved and self.undo_stack:
+            self.undo_stack.pop()           # plain click on a point: nothing changed
+        elif self.drag_target:
+            self._changed()
+        self.drag_target = None
+
+    def on_double_click(self, event):
+        hit = self._find_point(event)
+        if hit:
+            ci, pi = hit
+            pt = self.contours[ci]['points'][pi]
+            self.push_undo()
+            pt[2] = 0 if pt[2] else 1
+            self.redraw()
+            self._changed()
+        return 'break'
+
+    def on_right_click(self, event):
+        hit = self._find_point(event)
+        if hit:
+            self.push_undo()
+            self._delete_point(*hit)
+
+    def on_motion(self, event):
+        hit = self._find_point(event)
+        if hit != self.hover:
+            self.hover = hit
+            self.redraw()
+        gx, gy = self._to_grid(event)
+        self._status('Grid (%d, %d)' % (gx, gy))
+
+    def on_leave(self, event):
+        if self.hover is not None:
+            self.hover = None
+            self.redraw()
+
+    def _delete_point(self, ci, pi):
+        del self.contours[ci]['points'][pi]
+        if not self.contours[ci]['points']:
+            del self.contours[ci]
+        self.active = max(0, min(self.active, len(self.contours) - 1))
+        self.selected = None
+        self.hover = None
+        self.redraw()
+        self._changed()
+
+    def delete_selected(self):
+        if self.selected:
+            ci, pi = self.selected
+            if ci < len(self.contours) and pi < len(self.contours[ci]['points']):
+                self.push_undo()
+                self._delete_point(ci, pi)
+        return 'break'
+
+    def nudge(self, dx, dy):
+        if not self.selected:
+            return 'break'
+        ci, pi = self.selected
+        pt = self.contours[ci]['points'][pi]
+        self.push_undo()
+        pt[0] = max(0, min(self.grid_width, pt[0] + dx))
+        pt[1] = max(0, min(self.grid_height, pt[1] + dy))
+        self.redraw()
+        self._changed()
+        return 'break'
+
+    # ---- tools ----
+    def set_offcurve_mode(self, value):
+        self.offcurve_mode = bool(value)
+
+    def set_show_fill(self, value):
+        self.show_fill = bool(value)
+        self.redraw()
+
+    def new_contour(self):
+        if self.contours and not self.contours[-1]['points']:
+            return
+        self.push_undo()
+        self.contours.append({'closed': True, 'points': []})
+        self.active = len(self.contours) - 1
+        self.selected = None
+        self.redraw()
+
+    def delete_contour(self):
+        if self.contours:
+            self.push_undo()
+            del self.contours[self.active]
+            self.active = max(0, min(self.active, len(self.contours) - 1))
+            self.selected = None
+            self.redraw()
+            self._changed()
+
+    def next_contour(self):
+        if self.contours:
+            self.active = (self.active + 1) % len(self.contours)
+            self.selected = None
+            self.redraw()
+
+    def toggle_closed(self):
+        if self.contours:
+            self.push_undo()
+            c = self.contours[self.active]
+            c['closed'] = not c['closed']
+            self.redraw()
+            self._changed()
+
+    def undo_point(self):
+        self.undo()
+
+    # ---- drawing ----
+    def _fill_image(self):
+        """Even-odd filled preview of all closed contours (holes work)."""
+        W, H = self.grid_width * self.pixel_size, self.grid_height * self.pixel_size
+        ps = self.pixel_size
+        mask = Image.new('1', (W, H), 0)
+        any_poly = False
+        for c in self.contours:
+            if not c['closed'] or len(c['points']) < 3:
+                continue
+            flat = flatten_contour(c['points'], True)
+            if len(flat) < 3:
+                continue
+            layer = Image.new('1', (W, H), 0)
+            ImageDraw.Draw(layer).polygon([(x * ps, y * ps) for x, y in flat], fill=1)
+            mask = _xor_masks(mask, layer)
+            any_poly = True
+        if not any_poly:
+            return None
+        rgba = Image.new('RGBA', (W, H), (40, 90, 200, 0))
+        alpha = mask.convert('L').point(lambda v: 70 if v else 0)
+        rgba.putalpha(alpha)
+        return ImageTk.PhotoImage(rgba)
+
+    def redraw(self):
+        self.delete('pixel')
+        self.delete('baseline')
+        self.delete('reference')
+        self.delete('vec')
+        self.delete('fill')
+
+        self.draw_reference_character()
+
+        ps = self.pixel_size
+        if self.show_fill:
+            try:
+                self.fill_image = self._fill_image()
+                if self.fill_image is not None:
+                    self.create_image(0, 0, anchor=tk.NW, image=self.fill_image, tags='fill')
+            except Exception:
+                self.fill_image = None
+
+        for ci, c in enumerate(self.contours):
+            pts = c['points']
+            is_active = (ci == self.active)
+            color = 'black' if is_active else '#666666'
+
+            # control handles (dashed) from off-curve points to their neighbours
+            n = len(pts)
+            for i, pt in enumerate(pts):
+                if pt[2]:
+                    continue
+                for j in (i - 1, i + 1):
+                    if 0 <= j < n or c['closed']:
+                        q = pts[j % n]
+                        self.create_line(pt[0] * ps, pt[1] * ps, q[0] * ps, q[1] * ps,
+                                         fill='#9bbbe8', dash=(3, 3), tags='vec')
+
+            if n >= 2:
+                flat = flatten_contour(pts, c['closed'])
+                if c['closed'] and len(flat) >= 3:
+                    flat = flat + [flat[0]]
+                coords = []
+                for (x, y) in flat:
+                    coords.extend([x * ps, y * ps])
+                if len(coords) >= 4:
+                    self.create_line(*coords, fill=color, width=2 if is_active else 1,
+                                     tags='vec')
+
+            for pi, pt in enumerate(pts):
+                x, y = pt[0] * ps, pt[1] * ps
+                sel = (self.selected == (ci, pi))
+                hov = (self.hover == (ci, pi))
+                if pt[2]:
+                    fill = '#e08a00' if sel else ('#cc0000' if hov else
+                                                  ('#1a9a3a' if pi == 0 else color))
+                    r = 4 if (sel or hov) else 3
+                    self.create_rectangle(x - r, y - r, x + r, y + r,
+                                          fill=fill, outline='white', tags='vec')
+                else:
+                    outline = '#e08a00' if sel else ('#cc0000' if hov else '#0066cc')
+                    r = 5 if (sel or hov) else 4
+                    self.create_oval(x - r, y - r, x + r, y + r, fill='white',
+                                     outline=outline, width=2, tags='vec')
+
+        baseline_y = self.baseline * ps
+        self.create_line(0, baseline_y, self.grid_width * ps,
+                         baseline_y, fill='red', width=2, tags='baseline')
+
+    def clear(self):
+        self.contours = []
+        self.active = 0
+        self.selected = None
+        self.hover = None
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.redraw()
+
+    # ---- unified glyph interface ----
+    def load_glyph(self, glyph):
+        self.contours = [
+            {'closed': bool(c.get('closed', True)),
+             'points': [[p[0], p[1], 1 if (len(p) < 3 or p[2]) else 0] for p in c['points']]}
+            for c in glyph.get('contours', [])
+        ]
+        self.active = max(0, len(self.contours) - 1)
+        self.selected = None
+        self.hover = None
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.redraw()
+
+    def get_glyph_data(self):
+        return {'contours': [
+            {'closed': c['closed'], 'points': [(p[0], p[1], p[2]) for p in c['points']]}
+            for c in self.contours if c['points']
+        ]}
+
+
+def _xor_masks(a, b):
+    from PIL import ImageChops
+    return ImageChops.logical_xor(a, b)
+
 
 class FontEditorApp:
     """Main font editor application"""
@@ -333,12 +1003,14 @@ class FontEditorApp:
         
         # Font data
         self.font_name = "New Font"
+        self.font_type = FNTFormat.TYPE_BITMAP
         self.glyph_width = 16
         self.glyph_height = 24
         self.baseline = 18
         self.glyphs = {}
         self.current_codepoint = ord('A')
         self.current_file = None
+        self.glyph_editor = None
         
         self.setup_ui()
         self.update_glyph_editor()
@@ -391,6 +1063,13 @@ class FontEditorApp:
         self.font_name_entry.insert(0, self.font_name)
         self.font_name_entry.pack(fill=tk.X, pady=(0, 10))
         self.font_name_entry.bind('<KeyRelease>', lambda e: self.update_font_name())
+        
+        ttk.Label(left_panel, text="Font Type:").pack(anchor=tk.W)
+        self.font_type_combo = ttk.Combobox(left_panel, values=['BITMAP', 'VECTOR'],
+                                            state='readonly', width=22)
+        self.font_type_combo.set(FNTFormat.TYPE_NAMES[self.font_type])
+        self.font_type_combo.pack(fill=tk.X, pady=(0, 10))
+        self.font_type_combo.bind('<<ComboboxSelected>>', lambda e: self.on_font_type_changed())
         
         ttk.Label(left_panel, text="Glyph Dimensions:").pack(anchor=tk.W, pady=(10, 0))
         
@@ -476,12 +1155,43 @@ class FontEditorApp:
         ttk.Button(nav_frame, text="Paste", command=self.paste_glyph).pack(side=tk.LEFT, padx=2)
         
         # Glyph editor canvas
-        editor_container = ttk.Frame(center_panel)
-        editor_container.pack(fill=tk.BOTH, expand=True)
+        self.editor_container = ttk.Frame(center_panel)
+        self.editor_container.pack(fill=tk.BOTH, expand=True)
         
-        self.glyph_editor = GlyphEditor(editor_container, self.glyph_width, 
-                                       self.glyph_height, pixel_size=20)
-        self.glyph_editor.pack()
+        # Vector tools (only shown for VECTOR fonts)
+        self.vector_frame = ttk.Frame(center_panel)
+        row1 = ttk.Frame(self.vector_frame)
+        row1.pack(fill=tk.X)
+        row2 = ttk.Frame(self.vector_frame)
+        row2.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(row1, text="New Contour",
+                   command=lambda: self.glyph_editor.new_contour()).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row1, text="Next Contour",
+                   command=lambda: self.glyph_editor.next_contour()).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row1, text="Delete Contour",
+                   command=lambda: self.glyph_editor.delete_contour()).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row1, text="Open/Close",
+                   command=lambda: self.glyph_editor.toggle_closed()).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row1, text="Undo",
+                   command=lambda: self.glyph_editor.undo()).pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Button(row1, text="Redo",
+                   command=lambda: self.glyph_editor.redo()).pack(side=tk.LEFT, padx=2)
+        self.offcurve_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row2, text="Off-curve points",
+                        variable=self.offcurve_var,
+                        command=self.toggle_offcurve).pack(side=tk.LEFT, padx=4)
+        self.draw_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row2, text="Freehand draw", variable=self.draw_var,
+                        command=self.toggle_draw).pack(side=tk.LEFT, padx=4)
+        self.fill_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row2, text="Fill preview", variable=self.fill_var,
+                        command=self.toggle_fill).pack(side=tk.LEFT, padx=4)
+        ttk.Label(row2, foreground='#555555',
+                  text="Drag to draw (auto points) | Click add | Shift+click on line insert | Ctrl+click opposite type | "
+                       "Drag move | Dbl-click toggle on/off | Right-click/Del delete | "
+                       "Arrows nudge | Ctrl+Z/Y").pack(side=tk.LEFT, padx=8)
+        
+        self.create_glyph_editor()
         
         # Right panel - Character sets and preview
         right_panel = ttk.Frame(main_frame)
@@ -634,7 +1344,78 @@ class FontEditorApp:
                               relief=tk.SUNKEN, anchor=tk.W)
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
         
-        self.clipboard_bitmap = None
+        self.clipboard_glyph = None
+    
+    # ------------------------------------------------------------------
+    # Editor widget management
+    # ------------------------------------------------------------------
+    def is_vector(self):
+        return self.font_type == FNTFormat.TYPE_VECTOR
+    
+    def create_glyph_editor(self):
+        """(Re)create the glyph editor widget for the current font type/dimensions"""
+        if self.glyph_editor is not None:
+            self.glyph_editor.destroy()
+        
+        cls = VectorGlyphEditor if self.is_vector() else GlyphEditor
+        ps = max(6, min(20, 560 // max(1, self.glyph_height)))
+        self.glyph_editor = cls(self.editor_container, self.glyph_width,
+                                self.glyph_height, pixel_size=ps)
+        self.glyph_editor.pack()
+        self.glyph_editor.baseline = self.baseline
+        self.glyph_editor.show_reference.set(self.show_reference_var.get())
+        
+        if self.is_vector():
+            self.glyph_editor.set_offcurve_mode(self.offcurve_var.get())
+            self.glyph_editor.set_show_fill(self.fill_var.get())
+            self.glyph_editor.set_draw_mode(self.draw_var.get())
+            self.glyph_editor.on_status = self.status_var.set
+            self.vector_frame.pack(fill=tk.X, pady=(10, 0))
+        else:
+            self.vector_frame.pack_forget()
+        
+        self.glyph_editor.redraw()
+    
+    def toggle_offcurve(self):
+        if self.is_vector():
+            self.glyph_editor.set_offcurve_mode(self.offcurve_var.get())
+    
+    def toggle_draw(self):
+        if self.is_vector():
+            self.glyph_editor.set_draw_mode(self.draw_var.get())
+    
+    def toggle_fill(self):
+        if self.is_vector():
+            self.glyph_editor.set_show_fill(self.fill_var.get())
+    
+    def on_font_type_changed(self):
+        """User picked a different font type in the combobox"""
+        new_type = FNTFormat.TYPE_VECTOR if self.font_type_combo.get() == 'VECTOR' \
+                   else FNTFormat.TYPE_BITMAP
+        if new_type == self.font_type:
+            return
+        
+        if self.glyphs and not messagebox.askyesno(
+                "Change Font Type",
+                "Changing the font type will clear all glyphs. Continue?"):
+            self.font_type_combo.set(FNTFormat.TYPE_NAMES[self.font_type])
+            return
+        
+        self.font_type = new_type
+        self.glyphs = {}
+        if new_type == FNTFormat.TYPE_VECTOR and (self.glyph_width, self.glyph_height) == (16, 24):
+            self.glyph_width, self.glyph_height = 64, 96
+            self.baseline = 72
+            for sb, val in ((self.width_spinbox, self.glyph_width),
+                            (self.height_spinbox, self.glyph_height)):
+                sb.delete(0, tk.END)
+                sb.insert(0, str(val))
+            self.baseline_scale.config(to=self.glyph_height - 1)
+            self.baseline_scale.set(self.baseline)
+        self.create_glyph_editor()
+        self.update_glyph_editor()
+        self.update_stats()
+        self.status_var.set(f"Font type: {FNTFormat.TYPE_NAMES[self.font_type]}")
     
     def toggle_reference(self):
         """Toggle reference character display"""
@@ -663,11 +1444,7 @@ class FontEditorApp:
                 self.glyphs = {}
                 
                 # Recreate editor
-                self.glyph_editor.destroy()
-                editor_container = self.glyph_editor.master
-                self.glyph_editor = GlyphEditor(editor_container, self.glyph_width, 
-                                               self.glyph_height, pixel_size=20)
-                self.glyph_editor.pack()
+                self.create_glyph_editor()
                 
                 self.baseline_scale.config(to=self.glyph_height-1)
                 self.baseline_scale.set(self.baseline)
@@ -681,32 +1458,36 @@ class FontEditorApp:
         """Update baseline position"""
         self.baseline = int(float(value))
         self.baseline_label.config(text=f"Position: {self.baseline}")
-        self.glyph_editor.set_baseline(self.baseline)
+        if self.glyph_editor is not None:
+            self.glyph_editor.set_baseline(self.baseline)
     
     def save_current_glyph(self):
         """Save current glyph to font data"""
-        bitmap = self.glyph_editor.get_bitmap()
-        # Calculate actual width (trim right whitespace)
-        actual_width = 0
-        for row in bitmap:
-            for x in range(len(row)-1, -1, -1):
-                if row[x]:
-                    actual_width = max(actual_width, x + 1)
-                    break
+        data = self.glyph_editor.get_glyph_data()
+        
+        if self.is_vector():
+            xs = [p[0] for c in data['contours'] for p in c['points']]
+            actual_width = (max(xs) + 1) if xs else 0
+        else:
+            # Calculate actual width (trim right whitespace)
+            actual_width = 0
+            for row in data['bitmap']:
+                for x in range(len(row)-1, -1, -1):
+                    if row[x]:
+                        actual_width = max(actual_width, x + 1)
+                        break
         
         if actual_width == 0:
             actual_width = self.glyph_width // 4  # Minimum width for empty glyphs
         
-        self.glyphs[self.current_codepoint] = {
-            'width': actual_width,
-            'bitmap': bitmap
-        }
+        data['width'] = actual_width
+        self.glyphs[self.current_codepoint] = data
         self.update_stats()
     
     def update_glyph_editor(self):
         """Update glyph editor with current character"""
         if self.current_codepoint in self.glyphs:
-            self.glyph_editor.load_bitmap(self.glyphs[self.current_codepoint]['bitmap'])
+            self.glyph_editor.load_glyph(self.glyphs[self.current_codepoint])
         else:
             self.glyph_editor.clear()
         
@@ -805,14 +1586,17 @@ class FontEditorApp:
     
     def copy_glyph(self):
         """Copy current glyph to clipboard"""
-        self.clipboard_bitmap = self.glyph_editor.get_bitmap()
+        self.clipboard_glyph = self.glyph_editor.get_glyph_data()
         self.status_var.set("Glyph copied")
     
     def paste_glyph(self):
         """Paste glyph from clipboard"""
-        if self.clipboard_bitmap:
-            self.glyph_editor.load_bitmap(self.clipboard_bitmap)
-            self.status_var.set("Glyph pasted")
+        if self.clipboard_glyph:
+            try:
+                self.glyph_editor.load_glyph(self.clipboard_glyph)
+                self.status_var.set("Glyph pasted")
+            except KeyError:
+                messagebox.showinfo("Info", "Clipboard glyph is from a different font type")
         else:
             messagebox.showinfo("Info", "No glyph in clipboard")
     
@@ -847,17 +1631,28 @@ class FontEditorApp:
             codepoint = ord(char)
             if codepoint in self.glyphs:
                 glyph = self.glyphs[codepoint]
-                bitmap = glyph['bitmap']
                 
-                # Draw glyph
-                for gy, row in enumerate(bitmap):
-                    for gx, pixel in enumerate(row):
-                        if pixel:
-                            self.preview_canvas.create_rectangle(
-                                x + gx * 2, y + gy * 2,
-                                x + gx * 2 + 2, y + gy * 2 + 2,
-                                fill='black', outline=''
-                            )
+                if self.is_vector():
+                    for flat, closed in glyph_polylines(glyph):
+                        pts = list(flat)
+                        if closed and len(pts) >= 3:
+                            pts.append(pts[0])
+                        coords = []
+                        for (px, py) in pts:
+                            coords.extend([x + px * 2, y + py * 2])
+                        if len(coords) >= 4:
+                            self.preview_canvas.create_line(*coords, fill='black', width=2)
+                else:
+                    bitmap = glyph['bitmap']
+                    # Draw glyph
+                    for gy, row in enumerate(bitmap):
+                        for gx, pixel in enumerate(row):
+                            if pixel:
+                                self.preview_canvas.create_rectangle(
+                                    x + gx * 2, y + gy * 2,
+                                    x + gx * 2 + 2, y + gy * 2 + 2,
+                                    fill='black', outline=''
+                                )
                 
                 x += glyph['width'] * 2 + 2
             else:
@@ -885,7 +1680,7 @@ class FontEditorApp:
             self.status_var.set("New font created")
     
     def open_font(self):
-        """Open an existing FNT file"""
+        """Open an existing FNT file (v1 or v2)"""
         filename = filedialog.askopenfilename(
             title="Open Font",
             filetypes=[("FNT Files", "*.fnt"), ("All Files", "*.*")]
@@ -896,6 +1691,7 @@ class FontEditorApp:
                 font_data = FNTFormat.load(filename)
                 
                 self.font_name = font_data['name']
+                self.font_type = font_data['font_type']
                 self.glyph_width = font_data['glyph_width']
                 self.glyph_height = font_data['glyph_height']
                 self.baseline = font_data['baseline']
@@ -905,6 +1701,7 @@ class FontEditorApp:
                 # Update UI
                 self.font_name_entry.delete(0, tk.END)
                 self.font_name_entry.insert(0, self.font_name)
+                self.font_type_combo.set(FNTFormat.TYPE_NAMES[self.font_type])
                 
                 self.width_spinbox.set(self.glyph_width)
                 self.height_spinbox.set(self.glyph_height)
@@ -912,12 +1709,7 @@ class FontEditorApp:
                 self.baseline_scale.set(self.baseline)
                 
                 # Recreate editor
-                self.glyph_editor.destroy()
-                editor_container = self.glyph_editor.master
-                self.glyph_editor = GlyphEditor(editor_container, self.glyph_width, 
-                                               self.glyph_height, pixel_size=20)
-                self.glyph_editor.pack()
-                self.glyph_editor.set_baseline(self.baseline)
+                self.create_glyph_editor()
                 
                 self.update_glyph_editor()
                 self.update_stats()
@@ -953,6 +1745,7 @@ class FontEditorApp:
         try:
             font_data = {
                 'name': self.font_name,
+                'font_type': self.font_type,
                 'glyph_width': self.glyph_width,
                 'glyph_height': self.glyph_height,
                 'baseline': self.baseline,
@@ -961,7 +1754,8 @@ class FontEditorApp:
             
             FNTFormat.save(font_data, filename)
             self.status_var.set(f"Saved: {filename}")
-            messagebox.showinfo("Success", f"Font saved successfully!\n{len(self.glyphs)} glyphs")
+            messagebox.showinfo("Success", f"Font saved successfully!\n{len(self.glyphs)} glyphs "
+                                           f"({FNTFormat.TYPE_NAMES[self.font_type]})")
             
         except Exception as e:
             messagebox.showerror("Error", f"Failed to save font:\n{str(e)}")
@@ -983,7 +1777,7 @@ class FontEditorApp:
                 rows = (len(self.glyphs) + chars_per_row - 1) // chars_per_row
                 
                 img_width = chars_per_row * (self.glyph_width + 4)
-                img_height = rows * (self.glyph_height + 4)
+                img_height = max(1, rows) * (self.glyph_height + 4)
                 
                 img = Image.new('RGB', (img_width, img_height), 'white')
                 draw = ImageDraw.Draw(img)
@@ -997,11 +1791,18 @@ class FontEditorApp:
                     x_offset = col * (self.glyph_width + 4) + 2
                     y_offset = row * (self.glyph_height + 4) + 2
                     
-                    bitmap = glyph['bitmap']
-                    for y, brow in enumerate(bitmap):
-                        for x, pixel in enumerate(brow):
-                            if pixel:
-                                draw.point((x_offset + x, y_offset + y), fill='black')
+                    if self.is_vector():
+                        for flat, closed in glyph_polylines(glyph):
+                            pts = [(x_offset + px, y_offset + py) for (px, py) in flat]
+                            if closed and len(pts) >= 3:
+                                pts.append(pts[0])
+                            draw.line(pts, fill='black', width=1)
+                    else:
+                        bitmap = glyph['bitmap']
+                        for y, brow in enumerate(bitmap):
+                            for x, pixel in enumerate(brow):
+                                if pixel:
+                                    draw.point((x_offset + x, y_offset + y), fill='black')
                 
                 img.save(filename)
                 self.status_var.set(f"Preview exported: {filename}")

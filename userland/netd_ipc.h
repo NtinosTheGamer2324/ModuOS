@@ -33,7 +33,7 @@
 // peer_ip/peer_port for that.
 //
 // Server side (netd):
-//   shm_open(NETD_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT, 0644, sizeof(netd_shm_t))
+//   shm_open(NETD_IPC_SHM_NAME, O_RDWR | SHM_O_CREAT, 0666, sizeof(netd_shm_t))
 //   mmap(..., MAP_SHARED, handle) once, memset to zero, then each loop
 //   iteration check netd_ipc_get_state() and, if NETD_SLOT_REQUEST_PENDING,
 //   answer via netd_ipc_set_state(NETD_SLOT_RESPONSE_READY).

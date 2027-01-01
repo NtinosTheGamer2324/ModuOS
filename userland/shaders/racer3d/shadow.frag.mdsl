@@ -1,0 +1,9 @@
+shader fragment;
+
+// Distance from the sun, spread over two 8-bit channels.
+in float v_d : 0;
+
+void main() {
+    float s = clamp(v_d, 0.0, 1.0) * 255.0;
+    color = float4(floor(s) / 255.0, fract(s), 0.0, 1.0);
+}

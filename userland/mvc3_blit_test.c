@@ -12,7 +12,7 @@
  * Build (example):
  *   moduos-cc mvc3_blit_test.c -o mvc3_blit_test
  *
- * Copyright © 2025-2026 New Technologies Software — GPL v2.0
+ * Copyright © 2027 New Technologies Software — GPL v2.0
  */
 
 #include "libc/libc.h"

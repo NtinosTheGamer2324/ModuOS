@@ -1,0 +1,50 @@
+shader fragment;
+
+// FXAA and speed-scaled radial motion blur for the finished scene.
+uniform float4 cam;     // xyz: camera position, w: motion-blur strength
+uniform float4 yaw;     // w: 0 = off, 1 = fast, 2 = smooth FXAA
+texture scene : 0;
+in float2 uv : 0;
+
+float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+void main() {
+    float2 px = uv / fragcoord.xy;      // one pixel: uv runs 0..1 over the screen
+    float3 m = texture(scene, uv).rgb;
+    float nw = luma(texture(scene, uv + px * float2(-0.5, -0.5)).rgb);
+    float ne = luma(texture(scene, uv + px * float2(0.5, -0.5)).rgb);
+    float sw = luma(texture(scene, uv + px * float2(-0.5, 0.5)).rgb);
+    float se = luma(texture(scene, uv + px * float2(0.5, 0.5)).rgb);
+    float lm = luma(m);
+    float lo = min(lm, min(min(nw, ne), min(sw, se)));
+    float hi = max(lm, max(max(nw, ne), max(sw, se)));
+    float3 c = m;
+
+    float cut = 1.0;
+    float span = 8.0;
+    if (yaw.w < 1.5) { cut = 2.0; span = 4.0; }     // fast: strong edges only
+    if (yaw.w > 0.5 && hi - lo > max(0.05, hi * 0.125) * cut) {
+        // blur along the edge, across the brightness gradient
+        float2 dir = float2((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+        float low = min(abs(dir.x), abs(dir.y));
+        float scale = 1.0 / (low + max((nw + ne + sw + se) * 0.03125, 0.0078));
+        dir = clamp(dir * scale, float2(-span, -span), float2(span, span)) * px;
+        float3 a = (texture(scene, uv + dir * -0.1667).rgb
+                  + texture(scene, uv + dir * 0.1667).rgb) * 0.5;
+        float3 b = a * 0.5 + (texture(scene, uv + dir * -0.5).rgb
+                            + texture(scene, uv + dir * 0.5).rgb) * 0.25;
+        float lb = luma(b);
+        c = b;
+        if (lb < lo || lb > hi) { c = a; }
+    }
+    float motion = clamp(cam.w, 0.0, 1.0);
+    if (motion > 0.01) {
+        float2 radial = (uv - float2(0.5, 0.5)) * (motion * 0.012);
+        float3 streak = m * 0.40
+                      + texture(scene, uv - radial * 0.25).rgb * 0.30
+                      + texture(scene, uv - radial * 0.60).rgb * 0.20
+                      + texture(scene, uv - radial).rgb * 0.10;
+        c = mix(c, streak, motion * 0.65);
+    }
+    color = float4(c, 1.0);
+}

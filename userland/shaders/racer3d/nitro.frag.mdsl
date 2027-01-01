@@ -1,0 +1,10 @@
+shader fragment;
+
+// racer3d nitro particle: a soft round dot, added on top of the scene.
+in float3 v_n : 0;      // xy = position in the quad (-1..1), z = brightness
+in float3 v_c : 1;
+
+void main() {
+    float a = max(1.0 - dot(v_n.xy, v_n.xy), 0.0);
+    color = float4(v_c * (v_n.z * a * a), 0.0);
+}
