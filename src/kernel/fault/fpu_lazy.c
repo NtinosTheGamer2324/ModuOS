@@ -28,12 +28,13 @@ static inline void clear_ts(void) {
 }
 
 void fpu_lazy_on_context_switch(process_t *next) {
-    /* Only use lazy FPU switching for user processes.
+    /* Only use lazy FPU switching for user processes and for kernel threads
+     * that opted in with fpu_user (see process_t).
      * During kernel boot and in kernel threads, trapping (#NM) is dangerous because
      * many kernel routines (memcpy/printf) may use SSE, and the #NM handler itself
      * uses fxsave/fxrstor.
      */
-    if (!next || !next->is_user) {
+    if (!next || !(next->is_user || next->fpu_user)) {
         clear_ts();
         return;
     }
@@ -69,7 +70,7 @@ void fpu_lazy_on_process_exit(process_t *p) {
 void fpu_lazy_handle_nm(void) {
     int cpu = fpu_cpu();
     process_t *cur = process_get_current();
-    if (!cur || !cur->is_user) {
+    if (!cur || !(cur->is_user || cur->fpu_user)) {
         /* Kernel should not be running with TS set; just clear it and continue. */
         clear_ts();
         return;

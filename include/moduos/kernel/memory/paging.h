@@ -19,6 +19,7 @@
  * pages are ref-counted and re-mapped into the child instead of being
  * physically copied like a normal private page would be. See shm.h. */
 #define PFLAG_SHARED 0x400
+#define PFLAG_NOINHERIT 0x800 /* software bit: fork() skips this page */
 
 /* amd64 PTE NX bit is handled elsewhere; for now we only need the USER bit */
 

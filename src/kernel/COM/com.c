@@ -204,6 +204,12 @@ int com_write_byte(uint16_t port, uint8_t data) {
 
     if (com_port_dead[port_idx]) return 0; /* transcript only */
 
+#ifdef MODUOS_QUIET_SERIAL
+    /* Keep the in-memory transcript but skip the (baud-rate limited) UART
+     * unless something like panic() asked for real output. */
+    if (!com_force_output) return 0;
+#endif
+
     if (com_tx_credit[port_idx] == 0) {
         if (wait_tx_ready(port) != 0) {
             com_port_dead[port_idx] = 1;
@@ -492,6 +498,29 @@ int com_printf(uint16_t port, const char* format, ...) {
     while (*format) {
         if (*format == '%' && *(format + 1)) {
             format++;
+            if (*format == 'l') {
+                /* %lu %ld %lx %llu %lld %llx. long is 64 bits here. */
+                while (*format == 'l') format++;
+                char type = *format;
+                uint64_t val = __builtin_va_arg(args, uint64_t);
+                unsigned base = type == 'x' ? 16u : 10u;
+                if (type == 'd' && (int64_t)val < 0) {
+                    com_write_byte(port, '-');
+                    count++;
+                    val = 0 - val;
+                }
+                char num[24];
+                int pos = sizeof(num) - 1;
+                num[pos] = '\0';
+                do {
+                    num[--pos] = "0123456789abcdef"[val % base];
+                    val /= base;
+                } while (val);
+                com_write_string(port, &num[pos]);
+                count += (int)sizeof(num) - 1 - pos;
+                if (type) format++;
+                continue;
+            }
             switch (*format) {
                 case 'd':
                 case 'i': {

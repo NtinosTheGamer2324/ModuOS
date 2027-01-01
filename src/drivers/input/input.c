@@ -1,6 +1,7 @@
 #include "moduos/drivers/input/input.h"
 #include "moduos/drivers/input/ps2/ps2.h" // ps2_init(), keyboard_irq_handler()
 #include "moduos/drivers/input/ps2/mouse.h"
+#include "moduos/arch/AMD64/interrupts/irq.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/macros.h"
 #include "moduos/kernel/events/events.h"
@@ -241,21 +242,40 @@ char* input(void) {
     return g_line_buf;
 }
 
+static int g_ps2_keyboard_initialized;
+static int g_ps2_keyboard_irq_installed;
+
+int input_keyboard_init(void) {
+    if (g_ps2_keyboard_initialized) return 0;
+
+    COM_LOG_INFO(COM1_PORT, "Initializing PS/2 keyboard input");
+    if (!g_ps2_keyboard_irq_installed) {
+        if (irq_install_handler(1, keyboard_irq_handler) != 0) {
+            COM_LOG_ERROR(COM1_PORT, "Could not install PS/2 keyboard IRQ handler");
+            return -1;
+        }
+        g_ps2_keyboard_irq_installed = 1;
+    }
+    if (ps2_init() != 0) {
+        COM_LOG_WARN(COM1_PORT, "No PS/2 Peripherals deteced.");
+        return -1;
+    } else {
+        g_ps2_keyboard_initialized = 1;
+        COM_LOG_OK(COM1_PORT, "PS/2 keyboard initialized");
+    }
+
+    return 0;
+}
+
 // Initialize all input subsystems
 int input_init(void) {
     COM_LOG_INFO(COM1_PORT, "Initializing input subsystem");
+    input_keyboard_init();
 
-    // PS/2
-    COM_LOG_INFO(COM1_PORT, "Initializing PS/2 input");
-    if (ps2_init() != 0) {
-        COM_LOG_WARN(COM1_PORT, "PS/2 did not respond! (This happens on some VMs)");
-    } else {
-        COM_LOG_OK(COM1_PORT, "PS/2 initialized");
-
-        // Best-effort PS/2 mouse init (IRQ12).
-        if (ps2_mouse_init() != 0) {
-            COM_LOG_WARN(COM1_PORT, "PS/2 mouse init failed");
-        }
+    // PS/2 mouse (IRQ12). Tried even when the keyboard init failed: a machine
+    // with a USB keyboard and a PS/2 mouse is common on real hardware.
+    if (ps2_mouse_init() != 0) {
+        COM_LOG_WARN(COM1_PORT, "PS/2 mouse init failed");
     }
 
     COM_LOG_OK(COM1_PORT, "Input subsystem initialized");

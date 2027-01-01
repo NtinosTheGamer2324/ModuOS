@@ -2,22 +2,26 @@
 ;
 ; Hardware interrupt entry stubs.
 ;   IRQ_STUB n         - line n, vector 0x20+n, calls irq_dispatch(RDI = n)
+;   MSI_STUB n         - MSI slot n, vector 0x90+n, calls msi_dispatch(RDI = n)
 ;   apic_timer_stub    - LAPIC timer vector, calls apic_timer_dispatch()
 ;   apic_resched_stub  - IPI vector, calls smp_resched_dispatch()
 ;   apic_error_stub    - LAPIC error vector, calls apic_error_dispatch()
 ;   apic_spurious_stub - LAPIC spurious vector; must not EOI, so it only irets
 
 global irq_stubs
+global msi_stubs
 global apic_timer_stub
 global apic_resched_stub
 global apic_error_stub
 global apic_spurious_stub
 extern irq_dispatch
+extern msi_dispatch
 extern apic_timer_dispatch
 extern smp_resched_dispatch
 extern apic_error_dispatch
 extern schedule
 extern should_reschedule
+extern check_sigkill_on_user_return
 
 ; C handlers can be interrupted at any point in kernel code, so the entry
 ; stack is not guaranteed to have the SysV call-site alignment.
@@ -76,6 +80,12 @@ global %1
     CALL_C_ALIGNED schedule
 
 .no_preempt:
+    test word [rsp + 15*8 + 8], 3
+    jz .no_sigkill_check
+    ; User code may not make another syscall to observe a pending SIGKILL.
+    CALL_C_ALIGNED check_sigkill_on_user_return
+
+.no_sigkill_check:
     pop r15
     pop r14
     pop r13
@@ -102,6 +112,10 @@ global %1
 
 %macro IRQ_STUB 1
 IRQ_BODY irq_stub%1, %1, irq_dispatch
+%endmacro
+
+%macro MSI_STUB 1
+IRQ_BODY msi_stub%1, %1, msi_dispatch
 %endmacro
 
 section .text
@@ -154,6 +168,71 @@ IRQ_STUB 44
 IRQ_STUB 45
 IRQ_STUB 46
 IRQ_STUB 47
+
+MSI_STUB 0
+MSI_STUB 1
+MSI_STUB 2
+MSI_STUB 3
+MSI_STUB 4
+MSI_STUB 5
+MSI_STUB 6
+MSI_STUB 7
+MSI_STUB 8
+MSI_STUB 9
+MSI_STUB 10
+MSI_STUB 11
+MSI_STUB 12
+MSI_STUB 13
+MSI_STUB 14
+MSI_STUB 15
+MSI_STUB 16
+MSI_STUB 17
+MSI_STUB 18
+MSI_STUB 19
+MSI_STUB 20
+MSI_STUB 21
+MSI_STUB 22
+MSI_STUB 23
+MSI_STUB 24
+MSI_STUB 25
+MSI_STUB 26
+MSI_STUB 27
+MSI_STUB 28
+MSI_STUB 29
+MSI_STUB 30
+MSI_STUB 31
+MSI_STUB 32
+MSI_STUB 33
+MSI_STUB 34
+MSI_STUB 35
+MSI_STUB 36
+MSI_STUB 37
+MSI_STUB 38
+MSI_STUB 39
+MSI_STUB 40
+MSI_STUB 41
+MSI_STUB 42
+MSI_STUB 43
+MSI_STUB 44
+MSI_STUB 45
+MSI_STUB 46
+MSI_STUB 47
+MSI_STUB 48
+MSI_STUB 49
+MSI_STUB 50
+MSI_STUB 51
+MSI_STUB 52
+MSI_STUB 53
+MSI_STUB 54
+MSI_STUB 55
+MSI_STUB 56
+MSI_STUB 57
+MSI_STUB 58
+MSI_STUB 59
+MSI_STUB 60
+MSI_STUB 61
+MSI_STUB 62
+MSI_STUB 63
 
 IRQ_BODY apic_timer_stub, 0, apic_timer_dispatch
 IRQ_BODY apic_resched_stub, 0, smp_resched_dispatch
@@ -214,3 +293,68 @@ irq_stubs:
     dq irq_stub45
     dq irq_stub46
     dq irq_stub47
+msi_stubs:
+    dq msi_stub0
+    dq msi_stub1
+    dq msi_stub2
+    dq msi_stub3
+    dq msi_stub4
+    dq msi_stub5
+    dq msi_stub6
+    dq msi_stub7
+    dq msi_stub8
+    dq msi_stub9
+    dq msi_stub10
+    dq msi_stub11
+    dq msi_stub12
+    dq msi_stub13
+    dq msi_stub14
+    dq msi_stub15
+    dq msi_stub16
+    dq msi_stub17
+    dq msi_stub18
+    dq msi_stub19
+    dq msi_stub20
+    dq msi_stub21
+    dq msi_stub22
+    dq msi_stub23
+    dq msi_stub24
+    dq msi_stub25
+    dq msi_stub26
+    dq msi_stub27
+    dq msi_stub28
+    dq msi_stub29
+    dq msi_stub30
+    dq msi_stub31
+    dq msi_stub32
+    dq msi_stub33
+    dq msi_stub34
+    dq msi_stub35
+    dq msi_stub36
+    dq msi_stub37
+    dq msi_stub38
+    dq msi_stub39
+    dq msi_stub40
+    dq msi_stub41
+    dq msi_stub42
+    dq msi_stub43
+    dq msi_stub44
+    dq msi_stub45
+    dq msi_stub46
+    dq msi_stub47
+    dq msi_stub48
+    dq msi_stub49
+    dq msi_stub50
+    dq msi_stub51
+    dq msi_stub52
+    dq msi_stub53
+    dq msi_stub54
+    dq msi_stub55
+    dq msi_stub56
+    dq msi_stub57
+    dq msi_stub58
+    dq msi_stub59
+    dq msi_stub60
+    dq msi_stub61
+    dq msi_stub62
+    dq msi_stub63

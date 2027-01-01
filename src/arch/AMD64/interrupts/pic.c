@@ -72,6 +72,9 @@ void pic_unmask_irq(uint8_t irq) {
     } else {
         port = PIC2_DATA;
         irq -= 8;
+        /* Slave lines only reach the CPU through the master's cascade input
+         * (IRQ2). Firmware on real machines may leave it masked; QEMU doesn't. */
+        outb(PIC1_DATA, inb(PIC1_DATA) & (uint8_t)~(1u << 2));
     }
     value = inb(port) & (uint8_t)~(1u << irq);
     outb(port, value);

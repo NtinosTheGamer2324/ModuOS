@@ -109,8 +109,12 @@ tty_t *tty_for_process(struct process *pp, int fallback_console) {
 /* ------------------------------------------------------------------ */
 
 void tty_wait_a_bit(void) {
-    process_yield();
-    hlt_wait_preserve_if();
+    /* Sleep one tick instead of yield + HLT.  The old version halted the whole
+     * CPU until the next interrupt every time a blocked reader looped, so
+     * every other process (shsphere, gpu3d, ...) lost a full timer tick per
+     * blocked tty.  A one-tick sleep takes this process off the runqueue and
+     * lets the CPU run whoever is actually runnable. */
+    process_sleep(1);
 }
 
 int tty_signal_pending_current(void);
@@ -613,25 +617,7 @@ int tty_sys_getsid(int pid) {
 /* keyboard                                                            */
 /* ------------------------------------------------------------------ */
 
-static uint8_t g_mods;         /* bit0 shift, bit1 ctrl, bit2 alt, bit3 super */
-#define M_SHIFT 1
-#define M_CTRL  2
-#define M_ALT   4
-#define M_SUPER 8
 static int g_swallow_release = -1;   /* keycode whose release we swallow after a hotkey */
-
-static void track_mods(const Event *e) {
-    int down = (e->type == EVENT_KEY_PRESSED);
-    uint8_t bit = 0;
-    switch (e->data.keyboard.keycode) {
-        case KEY_LEFT_SHIFT:  case KEY_RIGHT_SHIFT: bit = M_SHIFT; break;
-        case KEY_LEFT_CTRL:   case KEY_RIGHT_CTRL:  bit = M_CTRL;  break;
-        case KEY_LEFT_ALT:    case KEY_RIGHT_ALT:   bit = M_ALT;   break;
-        case KEY_LEFT_SUPER:  case KEY_RIGHT_SUPER: bit = M_SUPER; break;
-        default: return;
-    }
-    if (down) g_mods |= bit; else g_mods &= (uint8_t)~bit;
-}
 
 static const char *fkey_seq(KeyCode k) {
     switch (k) {
@@ -656,17 +642,17 @@ static const char *nav_seq(KeyCode k) {
     }
 }
 
-static int is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-
 /* Translate one key press into terminal bytes and run it through the line
  * discipline of the active VT. */
 static void feed_key_locked(tty_t *t, const Event *e) {
     KeyCode k = e->data.keyboard.keycode;
+    uint8_t modifiers = e->data.keyboard.modifiers;
     uint8_t buf[8];
     size_t n = 0;
 
     /* SHIFT+PgUp/PgDn: scrollback, never reaches the program */
-    if ((g_mods & M_SHIFT) && (k == KEY_PAGE_UP || k == KEY_PAGE_DOWN)) {
+    if ((modifiers & MOD_SHIFT) &&
+        (k == KEY_PAGE_UP || k == KEY_PAGE_DOWN)) {
         if (t->vt) vt_scroll_view_locked(t->vt, k == KEY_PAGE_UP ? (t->winsize.ws_row / 2 + 1)
                                                                 : -(t->winsize.ws_row / 2 + 1));
         return;
@@ -693,12 +679,7 @@ static void feed_key_locked(tty_t *t, const Event *e) {
     }
     if (!c) return;
 
-    if ((e->data.keyboard.modifiers & MOD_CAPS) && is_alpha(c) && !(g_mods & M_SHIFT)) {
-        /* ps2 layer folds SHIFT into ascii but not CAPS LOCK */
-        c = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)(c + 32);
-    }
-
-    if (g_mods & M_CTRL) {
+    if (modifiers & MOD_CTRL) {
         if (c >= 'a' && c <= 'z')      c = (char)(c - 'a' + 1);
         else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 1);
         else if (c == ' ' || c == '@') c = 0;
@@ -706,7 +687,8 @@ static void feed_key_locked(tty_t *t, const Event *e) {
         else if (c == '?')             c = 0x7F;
     }
 
-    if ((g_mods & M_ALT) && !(g_mods & M_CTRL)) buf[n++] = 0x1B;   /* meta prefix */
+    if ((modifiers & MOD_ALT) && !(modifiers & MOD_CTRL))
+        buf[n++] = 0x1B;   /* meta prefix */
     buf[n++] = (uint8_t)c;
     tty_receive_locked(t, buf, n);
 }
@@ -719,15 +701,15 @@ unsigned tty_input_event(const Event *e) {
     uint64_t f; tty_lock(&f);
     unsigned flags = TTY_EV_PASS;
 
-    track_mods(e);
-
     KeyCode k = e->data.keyboard.keycode;
 
     /* SHIFT + SUPER + ALT + F1..Fn  ->  switch VT */
     if (k >= KEY_F1 && k <= KEY_F12) {
         int n = (int)(k - KEY_F1) + 1;
         if (e->type == EVENT_KEY_PRESSED &&
-            (g_mods & (M_SHIFT | M_SUPER | M_ALT)) == (M_SHIFT | M_SUPER | M_ALT) &&
+            (e->data.keyboard.modifiers &
+             (MOD_SHIFT | MOD_SUPER | MOD_ALT)) ==
+            (MOD_SHIFT | MOD_SUPER | MOD_ALT) &&
             n <= TTY_NUM_VT) {
             vt_switch_locked(n);
             g_swallow_release = (int)k;

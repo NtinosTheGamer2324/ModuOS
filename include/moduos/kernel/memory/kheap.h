@@ -21,6 +21,14 @@ void *kmalloc(size_t size);
  */
 void *kmalloc_aligned(size_t size, size_t alignment);
 
+/* Heap virtual address space WITHOUT physical backing.  For callers (dma.c)
+ * that map their own frames: reserve VA, map frames, later unmap and release.
+ * kheap_va_release() requires the range to be unmapped already. */
+uint64_t kheap_va_reserve(uint64_t pages);
+void     kheap_va_release(uint64_t virt, uint64_t pages);
+int      kheap_va_map(uint64_t virt, uint64_t phys, uint64_t pages);
+void     kheap_va_unmap(uint64_t virt, uint64_t pages);
+
 /**
  * @brief Free memory allocated by kmalloc
  */

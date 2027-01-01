@@ -1,17 +1,13 @@
-// mdinit.c - kernel initialization sequence extracted from kernel.c
+// mdinit.c - Kernel/Hardware/Module Initialisation.
 
 #include "moduos/kernel/mdinit.h"
 #include "moduos/kernel/smp.h"
 #include "moduos/arch/AMD64/gdt.h"
 
-// We include the old kernel.c dependencies here so init behavior remains unchanged.
 #include "moduos/kernel/kernel.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/debug.h"
 #include "moduos/kernel/memory/memory.h"
-
-// from src/kernel/memory/memory.c
-void memory_smoke_test(void);
 
 #include "moduos/kernel/memory/paging.h"
 #include "moduos/kernel/memory/string.h"
@@ -32,9 +28,6 @@ void memory_smoke_test(void);
 #include "moduos/drivers/input/input.h"
 #include "moduos/drivers/input/ps2/ps2.h"
 #include "moduos/drivers/PCI/pci.h"
-#include "moduos/drivers/Drive/SATA/AHCI.h"
-#include "moduos/drivers/Drive/SATA/SATA.h"
-#include "moduos/drivers/Drive/ATA/ata.h"
 #include "moduos/drivers/Drive/vDrive.h"
 #include "moduos/drivers/power/ACPI.h"
 #include "moduos/drivers/graphics/VGA.h"
@@ -45,11 +38,8 @@ void memory_smoke_test(void);
 #include "moduos/kernel/ipc/shm.h"
 #include "moduos/fs/devfs.h"
 
-// process_new.h supersedes the old process.h — it includes all declarations
-// needed by the new POSIX-compliant process system (process_management_init etc.)
 #include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/syscall/syscall.h"
-/* Kernel shell removed - boot messages go to serial */
 
 #include "moduos/arch/AMD64/cpu_features.h"
 
@@ -182,53 +172,16 @@ static void storage_early_init(void) {
     pci_init();
     COM_LOG_OK(COM1_PORT, "PCI subsystem initialized");
 
-    // AHCI Initialization
-    COM_LOG_INFO(COM1_PORT, "Initializing AHCI");
-    int ahci_status = ahci_init();
-    if (ahci_status == 0) {
-        COM_LOG_OK(COM1_PORT, "AHCI initialized successfully");
-    } else {
-        COM_LOG_WARN(COM1_PORT, "AHCI initialization failed or no drives found");
-    }
-
-    // SATA Initialization
-    COM_LOG_INFO(COM1_PORT, "Initializing SATA subsystem");
-    int sata_status = sata_init();
-    if (sata_status == SATA_SUCCESS) {
-        COM_LOG_OK(COM1_PORT, "SATA subsystem initialized");
-    } else {
-        COM_LOG_WARN(COM1_PORT, "SATA initialization failed");
-    }
-
-    // ATA Initialization (fallback for older systems)
-    COM_LOG_INFO(COM1_PORT, "Initializing ATA Controller / Drives");
-    int ata_status = ata_init();
-    if (ata_status == 0) {
-        COM_LOG_OK(COM1_PORT, "ATA initialized successfully, drives detected");
-    } else if (ata_status == -1) {
-        COM_LOG_WARN(COM1_PORT, "ATA controller present, but no drives found");
-    } else if (ata_status == -2) {
-        COM_LOG_ERROR(COM1_PORT, "ATA controller not responding!");
-    }
-
-    // vDrive Initialization - UNIFIES ALL STORAGE
+    // SQRM DRIVE modules attach discovered block devices to vDrive.
     COM_LOG_INFO(COM1_PORT, "Initializing vDrive unified drive interface");
     int vdrive_status = vdrive_init();
 
     if (vdrive_status == VDRIVE_SUCCESS || vdrive_status == VDRIVE_ERR_NO_DRIVES) {
         COM_LOG_OK(COM1_PORT, "vDrive subsystem initialized");
-
-        // Print nice table of all drives
         vdrive_print_table();
 
         if (vdrive_get_count() == 0) {
-            COM_LOG_WARN(COM1_PORT, "No storage drives available!");
-            if (sata_status != SATA_SUCCESS && ata_status != 0) {
-                // No drives at all -- continue booting instead of panicking.
-                // SQRM can still bring up modules bundled in initmod.tpk, and
-                // detect_boot_drive() below handles a missing boot drive gracefully.
-                COM_LOG_WARN(COM1_PORT, "No ATA/SATA controller responded; continuing without storage.");
-            }
+            COM_LOG_INFO(COM1_PORT, "Storage drives will attach as SQRM modules load");
         }
     } else {
         COM_LOG_ERROR(COM1_PORT, "vDrive initialization failed");
@@ -239,34 +192,22 @@ static void devices_late_init(void) {
     // DEVFS / $/dev devices
     //  - input:    $/dev/input/kbd0, $/dev/input/event0
     //  - serial:   $/dev/serial/com1 .. com4
-    //  - graphics: ~~$/dev/graphics/video0~~ !!!!DEPRECATED!!!! - USE $/dev/mvc3/mvi0 FOR GRAPHICS. MAKE SURE MVC3.SQRM LOADED
-    devfs_input_init();
-    power_devfs_init();   // $/dev/power
+    //  - power:    $/dev/power
+    //  - graphics: $/dev/mvc3/mvi0 - Not initialsed here, MVC3 is a seperate Kernel Module.
+    COM_LOG_INFO(COM1_PORT, "Initializing Userland Power Device");
+    power_devfs_init();
+
+    COM_LOG_INFO(COM1_PORT, "Initializing Userland COM Device");
     com_devfs_init();     // $/dev/serial/com1..com4
+
+    COM_LOG_INFO(COM1_PORT, "Initializing legacy DevFS GUI thing");
     devfs_gui_init(); // DEPRECATED BUT KEPT FOR BACKWARDS COMPATIBILITY -- USE USERFS
 
     COM_LOG_INFO(COM1_PORT, "Initializing input subsystem");
     input_init();
-    irq_install_handler(1, keyboard_irq_handler);
-
-    // USB Initialization
-    // ANCIENT USB SUBSYSTEM HAS BEEN DEPRECATED FOR THE PAST 6 MONTHS, USE UUHCI + USBMASTER SQRMs
-    COM_LOG_INFO(COM1_PORT, "~~Initializing USB subsystem~~ (In-Kernel USB has been disabled forever.)");
-    //usb_init();
-
-    //if (usb_has_controllers()) {
-        /* Register HID class driver only if USB controllers exist.
-         * On some emulators, running HID init with no controllers has triggered early faults.
-         */
-        // hid_init();
-    //} else {
-        //COM_LOG_INFO(COM1_PORT, "[HID] Skipping HID init (no USB controllers)");
-    //}
-
-    //COM_LOG_OK(COM1_PORT, "USB subsystem initialized");
 }
 
-// ------------------ VGA TEXT MODE BOOT SCREEN ------------------
+// Old VGA Text mode Boot screen splash
 static void loading(void) {
     VGA_Write("\n");
     VGA_Write("\n");
@@ -278,7 +219,7 @@ static void loading(void) {
     VGA_Write("\\cp      $$ |\\$  /$$ |$$ |  $$ |$$ |  $$ |$$ |  $$ |$$ |  $$ |$$\\   $$ |\\rr\n");
     VGA_Write("\\cp      $$ | \\_/ $$ |\\$$$$$$  |\\$$$$$$$ |\\$$$$$$  | $$$$$$  |\\$$$$$$  |\\rr\n");
     VGA_Write("\\cp      \\__|     \\__| \\______/  \\_______| \\______/  \\______/  \\______/ \\rr");
-    VGA_Write("\\ccv0.6.2\\rr\n");
+    VGA_Write("\\ccv0.7.0\\rr\n");
     VGA_Write("\\cp                                                                          \\rr\n");
     VGA_Write("\\cc                                   Booting...                         \\rr\n\n");
     VGA_Write("\n");
@@ -291,13 +232,13 @@ static void loading(void) {
     VGA_Write("\n");
     VGA_Write("\n");
     VGA_Write("\n");
-    VGA_Write("\n\\cw\\bb                      New Technologies Software 2026                            \\rr");
+    VGA_Write("\n\\cw\\bb                      New Technologies Software 2027                            \\rr");
 }
 
 // ------------------ BOOT DRIVE DETECTION ------------------
 static int detect_boot_drive(void) {
     com_write_string(COM1_PORT, "[INFO] Scanning drives for boot marker: /ModuOS/System64/mdsys.sqr\n");
-
+    
     int drive_count = vdrive_get_count();
 
     if (drive_count == 0) {
@@ -335,7 +276,7 @@ static int detect_boot_drive(void) {
         int slot = -1;
 
         /* Optical drives are handled as whole-disk ISO9660 (no partition scan). */
-        if (drive->type == VDRIVE_TYPE_ATA_ATAPI || drive->type == VDRIVE_TYPE_SATA_OPTICAL) {
+        if (drive->type == VDRIVE_TYPE_SATA_OPTICAL) {
             com_write_string(COM1_PORT, "[INFO] Optical drive detected, trying ISO9660...\n");
             slot = fs_mount_drive(vdrive_id, 0, FS_TYPE_ISO9660);
 
@@ -478,16 +419,117 @@ static int detect_boot_drive(void) {
         fs_unmount_slot(slot);
     }
 
-    // No boot drive found -- continue booting instead of panicking.
-    // kernel_get_boot_mount() returns NULL with boot_drive_slot < 0, and every
-    // caller (SQRM's disk-backed loader, fs lookups, etc.) already handles
-    // that gracefully. SQRM can still bring up modules bundled in initmod.tpk.
-    COM_LOG_WARN(COM1_PORT, "No boot drive detected; continuing without a mounted boot drive.");
+    // No boot drive found
+    // that's an issue.
+    COM_LOG_CRIT(COM1_PORT, "No boot drive detected!!!");
+
+    panic(
+        "BOOT DISK NOT PRESENT",
+        "The boot disk or drive was not detected during boot.",
+        "Is the correct driver installed?\n"
+        "Does initmod.tpk include the disk driver?",
+        "DISK",
+        "BOOT_DISK_NOT_PRESENT",
+        6
+    );
 
     return -1;
 }
 
-// ------------------ INIT ------------------
+// Memory smoke test helper
+void memory_smoke_test(void) {
+    COM_LOG_INFO(COM1_PORT, "Running memory smoke tests...");
+    
+    // Test 1: Simple allocation
+    com_write_string(COM1_PORT, "[TEST] Allocating 8 KiB...\n");
+    void *p1 = kmalloc(8192);
+    if (p1) {
+        COM_LOG_OK(COM1_PORT, "8 KiB allocation successful");
+        
+        // Write to memory to verify it's usable
+        char *test = (char *)p1;
+        for (int i = 0; i < 8192; i++) {
+            test[i] = (char)(i & 0xFF);
+        }
+        
+        // Verify writes
+        int verify_ok = 1;
+        for (int i = 0; i < 8192; i++) {
+            if (test[i] != (char)(i & 0xFF)) {
+                verify_ok = 0;
+                break;
+            }
+        }
+        
+        if (verify_ok) {
+            COM_LOG_OK(COM1_PORT, "Memory write/read test passed");
+        } else {
+            COM_LOG_ERROR(COM1_PORT, "Memory write/read test FAILED");
+        }
+        
+        com_write_string(COM1_PORT, "[TEST] Freeing memory...\n");
+        kfree(p1);
+        COM_LOG_OK(COM1_PORT, "Memory freed");
+    } else {
+        COM_LOG_ERROR(COM1_PORT, "kmalloc failed!");
+        return;
+    }
+    
+    // Test 2: Multiple allocations
+    com_write_string(COM1_PORT, "[TEST] Multiple allocations...\n");
+    void *ptrs[5];
+    int alloc_ok = 1;
+    
+    for (int i = 0; i < 5; i++) {
+        ptrs[i] = kmalloc(1024);
+        if (!ptrs[i]) {
+            alloc_ok = 0;
+            break;
+        }
+    }
+    
+    if (alloc_ok) {
+        COM_LOG_OK(COM1_PORT, "Multiple allocations successful");
+        for (int i = 0; i < 5; i++) {
+            kfree(ptrs[i]);
+        }
+    } else {
+        COM_LOG_ERROR(COM1_PORT, "Multiple allocations FAILED");
+    }
+    
+    // Test 3: kzalloc (zeroed allocation)
+    com_write_string(COM1_PORT, "[TEST] Testing kzalloc...\n");
+    void *zero_mem = kzalloc(2048);
+    if (zero_mem) {
+        uint8_t *bytes = (uint8_t *)zero_mem;
+        int all_zero = 1;
+        for (int i = 0; i < 2048; i++) {
+            if (bytes[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        
+        if (all_zero) {
+            COM_LOG_OK(COM1_PORT, "kzalloc zeroes memory correctly");
+        } else {
+            COM_LOG_ERROR(COM1_PORT, "kzalloc FAILED to zero memory");
+        }
+        kfree(zero_mem);
+    } else {
+        COM_LOG_ERROR(COM1_PORT, "kzalloc allocation failed");
+    }
+    
+    // Print memory statistics
+    com_write_string(COM1_PORT, "[INFO] Total physical frames: ");
+    com_print_dec64(phys_total_frames());
+    com_write_string(COM1_PORT, "\n");
+    
+    COM_LOG_OK(COM1_PORT, "Memory smoke tests complete!");
+    com_write_string(COM1_PORT, "[INFO] Note: kfree() tests skipped (will be tested later)\n");
+}
+
+// Init
 static void init(uint64_t mb2_ptr_init) {
     g_mdinit_mb2_ptr = mb2_ptr_init;
     // Initialize COM ports FIRST for early debug output
@@ -570,6 +612,7 @@ static void init(uint64_t mb2_ptr_init) {
         bootscreen_show_early();
         VGA_SetSplashLock(true);
     }
+    bootscreen_progress_update(8, "Checking memory");
 
     com_write_string(COM1_PORT, "[KERNEL] memory_system_init() returned!\n");
     com_write_string(COM1_PORT, "[KERNEL] Starting memory smoke tests...\n");
@@ -578,20 +621,20 @@ static void init(uint64_t mb2_ptr_init) {
     // Memory smoke tests (declared in memory.c)
     memory_smoke_test();
     com_write_string(COM1_PORT, "=== MEMORY INITIALIZATION COMPLETE ===\n\n");
+    bootscreen_progress_update(20, "Starting interrupt controller");
 
     Interrupts_Apic_Init();
 
-    // Early storage stack so boot drive can be found ASAP.
-    //
-    // Temporarily lift the splash lock so AHCI/SATA probe diagnostics are
+    // Temporarily lift the splash lock so storage discovery diagnostics are
     // visible on the physical screen (VGA_Write*), not just on COM1. This
     // matters on real hardware where a serial cable/adapter often isn't
     // available - the screen becomes the only debug output.
     bool storage_splash_was_locked = (VGA_GetFrameBufferMode() == FB_MODE_GRAPHICS);
     if (storage_splash_was_locked) {
         VGA_SetSplashLock(false);
-        VGA_Writef("\n[BOOT] Probing storage (AHCI/SATA)...\n");
+        VGA_Writef("\n[BOOT] Preparing storage for SQRM modules...\n");
     }
+    bootscreen_progress_update(28, "Probing storage devices");
 
     storage_early_init();
 
@@ -599,21 +642,31 @@ static void init(uint64_t mb2_ptr_init) {
     blockdev_register_vdrives();
 
     // Initialize filesystem layer (VFS)
+    bootscreen_progress_update(42, "Starting filesystem");
     COM_LOG_INFO(COM1_PORT, "Initializing filesystem layer");
     fs_init();
     fd_init();
     shm_init();
     COM_LOG_OK(COM1_PORT, "Filesystem layer initialized");
 
+    /* Publish the event queues before enabling the keyboard IRQ. */
+    devfs_input_init();
+
+    /* Panic input and early module diagnostics must work before bootstrap
+     * modules are loaded. The regular input pass below reuses this keyboard. */
+    input_keyboard_init();
+
     // Bootstrap SQRM modules bundled in the multiboot2 initmod.tpk. FS modules
     // there must register before boot-drive detection, which has no on-disk
     // module directory to scan yet. sqrm_load_early_drivers() below skips
     // this pass once it has run.
+    bootscreen_progress_update(54, "Loading core modules");
     sqrm_load_initmod();
 
     // Detect boot drive as soon as VFS and bootstrap modules are ready.
     // Built-in filesystems are tried first; bootstrap FS modules act as the
     // fallback when the in-kernel drivers are not compiled in.
+    bootscreen_progress_update(64, "Detecting boot drive");
     com_write_string(COM1_PORT, "\n=== BOOT DRIVE DETECTION ===\n");
     boot_drive_index = detect_boot_drive();
 
@@ -632,6 +685,7 @@ static void init(uint64_t mb2_ptr_init) {
 
     // Redraw splash now that the boot ISO is mounted (vendor/CPU-specific BMP).
     if (VGA_GetFrameBufferMode() == FB_MODE_GRAPHICS) {
+        bootscreen_progress_update(72, "Loading boot artwork");
         /* Allow bootscreen_show() to draw over the early burn-in splash. */
         VGA_SetSplashLock(false);
 
@@ -646,21 +700,26 @@ static void init(uint64_t mb2_ptr_init) {
 
     // Load SQRM early drivers: Graphics, then DRIVE (storage controllers),
     // then FS drivers, scanned from the now-mounted boot filesystem.
+    bootscreen_progress_update(80, "Loading graphics and storage drivers");
     sqrm_load_early_drivers();
 
     // External filesystem/drive drivers may have registered during SQRM
     // early loading. Rescan so additional drives/partitions (e.g., ext2 HDD,
     // or a drive brought up by a third-party DRIVE .sqrm module) become
     // available automatically.
+    bootscreen_progress_update(88, "Scanning devices");
     fs_rescan_all();
 
     // Load the rest of SQRM modules (USB/NET/AUDIO/etc).
+    bootscreen_progress_update(92, "Loading USB and network drivers");
     sqrm_load_late_drivers();
 
     // Late device init (PS/2/input/etc.)
+    bootscreen_progress_update(95, "Starting input devices");
     devices_late_init();
 
     // Initialize process management system
+    bootscreen_progress_update(97, "Starting processes");
     COM_LOG_INFO(COM1_PORT, "Initializing process management");
 
     /* GDT must be loaded first: writing a segment register in long mode zeros
@@ -681,6 +740,7 @@ static void init(uint64_t mb2_ptr_init) {
     smp_init_aps();
 
     COM_LOG_OK(COM1_PORT, "Process management initialized");
+    bootscreen_progress_update(100, "Ready");
 
 }
 

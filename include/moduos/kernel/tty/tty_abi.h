@@ -136,6 +136,8 @@ typedef struct {
 #define VT_IOC_SETMODE       0x4B3A   /* in : int32 KD_TEXT / KD_GRAPHICS        */
 #define VT_IOC_GETMODE       0x4B3B   /* result = KD_TEXT / KD_GRAPHICS          */
 #define VT_IOC_CLEAR         0x5610   /* clear screen + home cursor              */
+#define VT_IOC_ACQUIRE_GRAPHICS 0x5611 /* in : int32 vt (0 = this tty's VT), acquire graphics */
+#define VT_IOC_RELEASE_GRAPHICS 0x5612 /* in : int32 vt (0 = this tty's VT), release graphics */
 
 #define KD_TEXT      0
 #define KD_GRAPHICS  1

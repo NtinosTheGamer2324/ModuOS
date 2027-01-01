@@ -10,6 +10,7 @@
 #include "moduos/fs/devfs.h"
 #include "moduos/kernel/events/events.h"
 #include "moduos/drivers/input/ps2/ps2.h"
+#include "moduos/drivers/input/ps2/mouse.h"
 
 
 #define TIMEOUT_LIMIT 1000000
@@ -158,7 +159,6 @@ int ps2_init() {
 
 static bool extended = false;
 static bool break_code = false;
-static bool shifted = false;
 
 /* Legacy line-discipline code removed.
  * Use input() from src/drivers/input/input.c (reads from $/dev/input/event0).
@@ -204,17 +204,46 @@ void replace_input_line(const char* new_text) {
 #endif
 
 char scancode_to_char_extended(uint8_t scancode) {
-    return shifted ? shifted_extended_scancode_map[scancode] : extended_scancode_map[scancode];
+    return (event_get_modifiers() & MOD_SHIFT) ?
+           shifted_extended_scancode_map[scancode] :
+           extended_scancode_map[scancode];
 }
 
 char scancode_to_char(uint8_t scancode) {
     if (scancode >= 128) return 0;
-    return shifted ? shifted_scancode_map[scancode] : scancode_map[scancode];
+    uint8_t modifiers = event_get_modifiers();
+    char value = (modifiers & MOD_SHIFT) ?
+                 shifted_scancode_map[scancode] :
+                 scancode_map[scancode];
+    if (modifiers & MOD_CAPS) {
+        if (value >= 'a' && value <= 'z') value -= 'a' - 'A';
+        else if (value >= 'A' && value <= 'Z') value += 'a' - 'A';
+    }
+    return value;
 }
 
+/*
+ * The i8042 has a single output buffer shared by keyboard and mouse. Status
+ * bit 5 (AUX) tells whose byte it is. Only consume bytes that belong to us and
+ * hand mouse bytes to the mouse driver; blindly reading port 0x60 here used to
+ * steal mouse bytes and desynchronise the mouse packets on real hardware.
+ */
 void keyboard_irq_handler() {
-    uint8_t scancode = inb(PS2_DATA_PORT);
+    for (int safety = 0; safety < 32; safety++) {
+        uint8_t status = inb(PS2_COMMAND_PORT);
+        if (!(status & PS2_STATUS_OUTPUT_BUFFER)) {
+            break;
+        }
+        uint8_t data = inb(PS2_DATA_PORT);
+        if (status & (1 << 5)) {
+            ps2_mouse_process_byte(data);
+        } else {
+            ps2_kbd_process_byte(data);
+        }
+    }
+}
 
+void ps2_kbd_process_byte(uint8_t scancode) {
     // Handle extended scancode prefix (0xE0)
     if (scancode == 0xE0) {
         extended = true;
@@ -239,34 +268,18 @@ void keyboard_irq_handler() {
         char c = extended ? scancode_to_char_extended(scancode) : scancode_to_char(scancode);
         event = event_create_key_pressed(keycode, scancode, c, modifiers, extended);
         
-        // Update modifier state
-        event_update_modifiers(keycode, true);
     } else {
         // Key released
         event = event_create_key_released(keycode, scancode, modifiers, extended);
         
-        // Update modifier state
-        event_update_modifiers(keycode, false);
     }
     
-    // Push event to queue
-    event_push(&event);
-
-    // Mirror to DEVFS input devices ($/dev/input/event0 and kbd0)
-    devfs_input_push_event(&event);
+    input_submit_event(&event);
 
     // --- Special Key Handling (only on make codes) ---
 
     // Navigation keys are delivered as normal KEY events to $/dev/input/event0.
     // Shell history browsing is handled by the input() line discipline.
-
-    // SHIFT (left = 0x12, right = 0x59)
-    if (!extended && (scancode == 0x12 || scancode == 0x59)) {
-        shifted = !break_code;
-        break_code = false;
-        extended = false;
-        return;
-    }
 
     // Ignore break codes after being flagged
     if (break_code) {

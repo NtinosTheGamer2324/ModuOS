@@ -627,24 +627,49 @@ void vt_redraw_active_locked(void) {
 
 /* gfx clients ------------------------------------------------------- */
 
-void vt_graphics_client_open(void) {
-    uint64_t f; tty_lock(&f);
-    vt_t *v = &g_vt[g_active];
-    extern struct process *tty_current_process(void);
-    tty_t *t = tty_for_process(tty_current_process(), 0);
-    if (t && t->kind == TTY_KIND_VT && t->vt) v = t->vt;
+/* Acquire graphics ownership of VT `v` (caller holds the tty lock). Puts the
+ * VT into KD_GRAPHICS mode and increments its graphics client refcount. */
+void vt_graphics_acquire_locked(vt_t *v) {
+    if (!v) return;
     v->gfx_clients++;
     vt_set_mode_locked(v, KD_GRAPHICS);
+}
+
+/* Release one graphics reference on VT `v` (caller holds the tty lock). When
+ * the refcount drops to zero the VT returns to KD_TEXT. */
+void vt_graphics_release_locked(vt_t *v) {
+    if (!v) return;
+    if (v->gfx_clients > 0 && --v->gfx_clients == 0) {
+        vt_set_mode_locked(v, KD_TEXT);
+    }
+}
+
+void vt_graphics_acquire(vt_t *v) {
+    uint64_t f; tty_lock(&f);
+    vt_graphics_acquire_locked(v);
     tty_unlock(f);
 }
 
-void vt_graphics_client_close(void) {
+void vt_graphics_release(vt_t *v) {
     uint64_t f; tty_lock(&f);
-    extern struct process *tty_current_process(void);
-    tty_t *t = tty_for_process(tty_current_process(), 0);
-    vt_t *v = (t && t->kind == TTY_KIND_VT && t->vt) ? t->vt : &g_vt[g_active];
-    if (v->gfx_clients > 0 && --v->gfx_clients == 0) vt_set_mode_locked(v, KD_TEXT);
+    vt_graphics_release_locked(v);
     tty_unlock(f);
+}
+
+vt_t *vt_by_number(int vt) {
+    if (vt < 1 || vt > TTY_NUM_VT) return NULL;
+    return &g_vt[vt - 1];
+}
+
+/* 1-based VT number variants (used by SQRM modules, which cannot see vt_t). */
+void vt_graphics_acquire_num(int vt) {
+    if (vt < 1 || vt > TTY_NUM_VT) return;
+    vt_graphics_acquire(&g_vt[vt - 1]);
+}
+
+void vt_graphics_release_num(int vt) {
+    if (vt < 1 || vt > TTY_NUM_VT) return;
+    vt_graphics_release(&g_vt[vt - 1]);
 }
 
 /* geometry / allocation --------------------------------------------- */
@@ -696,7 +721,7 @@ void vt_geometry_changed_locked(void) {
         vt_t *v = &g_vt[i];
         if (vt_alloc_buffers(v, rows, cols) != 0) continue;
     }
-    if (g_ready) repaint(&g_vt[g_active]);
+    if (g_ready && g_vt[g_active].mode != KD_GRAPHICS) repaint(&g_vt[g_active]);
 }
 
 void vt_set_ready(int ready) {
@@ -704,7 +729,7 @@ void vt_set_ready(int ready) {
     VGA_SetConsoleOwned(ready ? 1 : 0);
     if (ready) {
         vt_geometry_changed_locked();
-        repaint(&g_vt[g_active]);
+        if (g_vt[g_active].mode != KD_GRAPHICS) repaint(&g_vt[g_active]);
     }
 }
 

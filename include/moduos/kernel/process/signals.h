@@ -77,5 +77,6 @@ typedef struct {
 int send_signal(uint32_t pid, int sig);
 uint64_t do_signal(int sig, uint64_t handler);
 void check_signals(void);
+void check_sigkill_on_user_return(void);
 
 #endif /*SIGNALS_H*/

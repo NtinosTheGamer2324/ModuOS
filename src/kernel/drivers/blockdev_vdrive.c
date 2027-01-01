@@ -21,9 +21,8 @@ static int vdb_get_info(void *ctx, blockdev_info_t *out) {
     out->sector_count = d->total_sectors;
     out->flags = 0;
 
-    // Treat optical/ATAPI as read-only + removable
-    if (d->type == VDRIVE_TYPE_ATA_ATAPI || d->type == VDRIVE_TYPE_SATA_OPTICAL) {
-        out->flags |= BLOCKDEV_F_READONLY;
+    if (d->read_only) out->flags |= BLOCKDEV_F_READONLY;
+    if (d->removable || d->type == VDRIVE_TYPE_SATA_OPTICAL) {
         out->flags |= BLOCKDEV_F_REMOVABLE;
     }
 
@@ -55,6 +54,20 @@ static const blockdev_ops_t g_vdrive_block_ops = {
 blockdev_handle_t blockdev_get_vdrive_handle(int vdrive_id) {
     if (vdrive_id < 0 || vdrive_id > 255) return BLOCKDEV_INVALID_HANDLE;
     return g_vdrive_to_handle[(uint8_t)vdrive_id];
+}
+
+int blockdev_bind_vdrive_handle(int vdrive_id, blockdev_handle_t handle) {
+    if (vdrive_id < 0 || vdrive_id > 255 ||
+        handle == BLOCKDEV_INVALID_HANDLE) {
+        return -1;
+    }
+    g_vdrive_to_handle[(uint8_t)vdrive_id] = handle;
+    return 0;
+}
+
+void blockdev_unbind_vdrive_handle(int vdrive_id) {
+    if (vdrive_id < 0 || vdrive_id > 255) return;
+    g_vdrive_to_handle[(uint8_t)vdrive_id] = BLOCKDEV_INVALID_HANDLE;
 }
 
 void blockdev_register_vdrives(void) {

@@ -137,8 +137,13 @@ int tty_sys_getsid(int pid);
 
 int  vt_switch(int vt_number_1based);
 int  vt_active(void);                       /* 1-based */
-void vt_graphics_client_open(void);         /* mvc device opened  */
-void vt_graphics_client_close(void);        /* mvc device closed  */
+void vt_graphics_acquire(vt_t *v);          /* acquire graphics on VT  */
+void vt_graphics_release(vt_t *v);          /* release graphics on VT  */
+void vt_graphics_acquire_locked(vt_t *v);   /* same, tty lock held     */
+void vt_graphics_release_locked(vt_t *v);   /* same, tty lock held     */
+vt_t *vt_by_number(int vt);                 /* 1-based, NULL if bad    */
+void vt_graphics_acquire_num(int vt);       /* 1-based VT number       */
+void vt_graphics_release_num(int vt);       /* 1-based VT number       */
 
 /* ---- internal (tty.c <-> vt.c <-> pty.c <-> tty_dev.c) ------------ */
 

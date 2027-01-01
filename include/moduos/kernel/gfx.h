@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "moduos/drivers/graphics/framebuffer.h"
 #include "moduos/drivers/graphics/gfx_mode.h"
+#include "moduos/kernel/gpu3d.h"
 
 /* Forward declaration to avoid include cycles (sqrm.h includes gfx.h). */
 typedef struct sqrm_gpu_device sqrm_gpu_device_t;
@@ -32,6 +33,10 @@ const sqrm_gpu_device_t *gfx_get_sqrm_gpu_device(void);
 
 // Query GPU capabilities (2D/3D acceleration support)
 uint32_t gfx_get_gpu_caps(void);
+
+// Returns the active GPU's gpu3d backend ops, or NULL when the active GPU
+// does not advertise SQRM_GPU_CAP_3D_PIPELINE (or the table failed validation).
+const sqrm_gpu3d_ops_t *gfx_get_gpu3d_ops(void);
 
 /* ------------------------------------------------------------
  * GPU acceleration types (32bpp destination)

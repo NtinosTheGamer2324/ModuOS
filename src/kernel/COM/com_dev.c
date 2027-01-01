@@ -255,6 +255,44 @@ static ssize_t com_dev_invoke(void *ctx, const void *in_buf, size_t in_size,
     return rc;
 }
 
+/* ---- $/dev/serial1: kernel log (temporary debugging aid) ------------- */
+
+/* Each open takes its own snapshot of the in-memory COM1 transcript, so a
+ * reader reaches EOF even if the log keeps growing while it is printed. */
+typedef struct {
+    uint32_t size;
+    uint32_t pos;
+    char     data[];
+} klog_file_t;
+
+static void *klog_open(void *ctx, int flags) {
+    (void)ctx; (void)flags;
+    uint32_t size = com1_log_count();
+    klog_file_t *f = (klog_file_t *)kmalloc(sizeof(*f) + size);
+    if (!f) return NULL;
+    for (uint32_t i = 0; i < size; i++) f->data[i] = com1_log_get(i);
+    f->size = size;
+    f->pos  = 0;
+    return f;
+}
+
+static ssize_t klog_read(void *ctx, void *buf, size_t count) {
+    klog_file_t *f = (klog_file_t *)ctx;
+    if (!f || !buf) return -EINVAL;
+    size_t left = f->size - f->pos;
+    if (count > left) count = left;
+    memcpy(buf, f->data + f->pos, count);
+    f->pos += (uint32_t)count;
+    return (ssize_t)count; /* 0 = end of file */
+}
+
+static const devfs_device_ops_t g_klog_ops = {
+    .name  = "serial1",
+    .open  = klog_open,
+    .read  = klog_read,
+    .close = com_dev_close,
+};
+
 /* ---- registration ---------------------------------------------------- */
 
 int com_devfs_init(void) {
@@ -262,6 +300,7 @@ int com_devfs_init(void) {
     int rc = 0;
 
     devfs_mkdir_p("serial", owner);
+    if (devfs_register_path("serial1", &g_klog_ops, NULL, owner) != 0) rc = -1;
 
     for (int i = 0; i < COM_DEV_COUNT; i++) {
         com_dev_port_t *p = &g_com_ports[i];

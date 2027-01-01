@@ -211,6 +211,17 @@ static ssize_t tty_dev_invoke(void *ctx, const void *in_buf, size_t in_size,
     case VT_IOC_CLEAR:
         if (!t->vt) rc = -ENOTTY; else vt_clear_locked(t->vt);
         break;
+    case VT_IOC_ACQUIRE_GRAPHICS:
+    case VT_IOC_RELEASE_GRAPHICS: {
+        /* payload: int32 vt (1-based); 0 = the VT behind this tty */
+        int32_t n; memcpy(&n, io.data, sizeof(n));
+        vt_t *target = t->vt;
+        if (n != 0) target = vt_by_number(n);
+        if (!target) { rc = (n != 0) ? -EINVAL : -ENOTTY; break; }
+        if (io.cmd == VT_IOC_ACQUIRE_GRAPHICS) vt_graphics_acquire_locked(target);
+        else                                vt_graphics_release_locked(target);
+        break;
+    }
     default:
         rc = -ENOTTY;
     }

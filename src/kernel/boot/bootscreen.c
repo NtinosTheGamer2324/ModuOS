@@ -10,6 +10,7 @@
 #include "moduos/fs/fs.h"
 #include "moduos/kernel/kernel.h" // kernel_get_boot_mount
 #include "moduos/drivers/graphics/VGA.h"
+#include "moduos/drivers/graphics/bitmap_font.h"
 #include "moduos/kernel/panic.h"
 #include "moduos/lib/ilib/kilib.h"
 
@@ -61,12 +62,15 @@
 #define BIMG_ID_VBOX            42  /* VBox_bootimg         */
 #define BIMG_ID_HYPERV          17  /* HyperV_bootimg       */
 #define BIMG_ID_PARALLELS       31  /* Parallels_bootimg    */
-#define BIMG_ID_UEFI            41  /* UEFI_bootimg         */
 #define BIMG_ID_INTEL           20  /* intel_bootimg        */
 #define BIMG_ID_AMD             2  /* AMD_bootimg          */
 #define BIMG_ID_DEVMANPC        10  /* devmanpc_bootimg     */
 #define BIMG_ID_MICHAEL         25  /* Michael_bootimg      */
 #define BIMG_ID_NTLLC           28  /* ntllc_bootimg        */
+#define BIMG_ID_NOOEMSMBIOSNEW  44
+
+#define BOOTSCREEN_PROGRESS_TEXT_MAX  72u
+#define BOOTSCREEN_PROGRESS_BAR_WIDTH 388u
 
 /* ── Multiboot2 SMBIOS tag (type 13) ───────────────────────────────── */
 
@@ -172,6 +176,7 @@ static uint16_t bootscreen_pick_id(void *mb2)
         { "Mac",                BIMG_ID_APPLE      },
         { "DevmanPC",           BIMG_ID_DEVMANPC   },
         { "Michaelsoft-Binbows",BIMG_ID_MICHAEL    },
+        { "To Be Filled by O.E.M.", BIMG_ID_NOOEMSMBIOSNEW},
     };
     for (size_t i = 0; i < sizeof(branding)/sizeof(branding[0]); i++)
         if (str_any_icontains(manu, prod, branding[i].needle))
@@ -209,6 +214,7 @@ static uint16_t bootscreen_pick_id(void *mb2)
         { "Microsoft",        BIMG_ID_MICROSOFT  },
         { "NTLLC",            BIMG_ID_NTLLC      },
         { "Michaelsoft Studios", BIMG_ID_MICHAEL },
+        { "To Be Filled by O.E.M.", BIMG_ID_NOOEMSMBIOSNEW},
     };
     for (size_t i = 0; i < sizeof(vendors)/sizeof(vendors[0]); i++)
         if (str_any_icontains(manu, prod, vendors[i].needle))
@@ -232,9 +238,9 @@ static uint16_t bootscreen_pick_id(void *mb2)
         if (str_any_icontains(manu, prod, platforms[i].needle))
             return platforms[i].id;
 
-    /* 4) UEFI unknown-OEM fallback */
+    /* 4) UEFI with placeholder SMBIOS data uses the no-OEM image. */
     if (booted_via_uefi(mb2) && is_oem_placeholder(manu) && is_oem_placeholder(prod))
-        return BIMG_ID_UEFI;
+        return BIMG_ID_NOOEMSMBIOSNEW;
 
     /* 5) CPU vendor fallback */
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -292,6 +298,159 @@ static void fb_put_pixel(const framebuffer_t *fb, uint32_t x, uint32_t y, uint32
         uint16_t bb = (uint16_t)((b * 31u) / 255u);
         ((uint16_t *)(base + off))[x] = (uint16_t)((rr << 11) | (gg << 5) | bb);
     }
+}
+
+static uint8_t bootscreen_progress_percent;
+static char bootscreen_progress_activity[BOOTSCREEN_PROGRESS_TEXT_MAX];
+static int bootscreen_progress_active;
+static uint32_t bootscreen_progress_saved[BOOTSCREEN_PROGRESS_BAR_WIDTH *
+                                         BITMAP_FONT_H];
+static void *bootscreen_progress_saved_addr;
+static uint32_t bootscreen_progress_saved_x;
+static uint32_t bootscreen_progress_saved_y;
+static uint32_t bootscreen_progress_saved_width;
+static uint8_t bootscreen_progress_saved_bpp;
+static int bootscreen_progress_saved_valid;
+
+static void bootscreen_progress_background_invalidate(void) {
+    bootscreen_progress_saved_valid = 0;
+}
+
+static void bootscreen_progress_background_restore(const framebuffer_t *fb,
+                                                   uint32_t x, uint32_t y,
+                                                   uint32_t width) {
+    if (!bootscreen_progress_saved_valid ||
+        bootscreen_progress_saved_addr != fb->addr ||
+        bootscreen_progress_saved_x != x ||
+        bootscreen_progress_saved_y != y ||
+        bootscreen_progress_saved_width != width ||
+        bootscreen_progress_saved_bpp != fb->bpp) {
+        bootscreen_progress_saved_valid = 0;
+        return;
+    }
+
+    uint32_t bytes_per_pixel = fb->bpp / 8;
+    uint8_t *base = fb->addr;
+    for (uint32_t row = 0; row < BITMAP_FONT_H; row++) {
+        for (uint32_t col = 0; col < width; col++) {
+            uint32_t pixel = bootscreen_progress_saved[
+                row * BOOTSCREEN_PROGRESS_BAR_WIDTH + col];
+            uint8_t *dst = base + (uint64_t)(y + row) * fb->pitch +
+                           (uint64_t)(x + col) * bytes_per_pixel;
+            for (uint32_t byte = 0; byte < bytes_per_pixel; byte++) {
+                dst[byte] = (uint8_t)(pixel >> (byte * 8));
+            }
+        }
+    }
+}
+
+static void bootscreen_progress_background_save(const framebuffer_t *fb,
+                                                uint32_t x, uint32_t y,
+                                                uint32_t width) {
+    uint32_t bytes_per_pixel = fb->bpp / 8;
+    const uint8_t *base = fb->addr;
+    for (uint32_t row = 0; row < BITMAP_FONT_H; row++) {
+        for (uint32_t col = 0; col < width; col++) {
+            const uint8_t *src = base + (uint64_t)(y + row) * fb->pitch +
+                                 (uint64_t)(x + col) * bytes_per_pixel;
+            uint32_t pixel = 0;
+            for (uint32_t byte = 0; byte < bytes_per_pixel; byte++) {
+                pixel |= (uint32_t)src[byte] << (byte * 8);
+            }
+            bootscreen_progress_saved[
+                row * BOOTSCREEN_PROGRESS_BAR_WIDTH + col] = pixel;
+        }
+    }
+
+    bootscreen_progress_saved_addr = fb->addr;
+    bootscreen_progress_saved_x = x;
+    bootscreen_progress_saved_y = y;
+    bootscreen_progress_saved_width = width;
+    bootscreen_progress_saved_bpp = fb->bpp;
+    bootscreen_progress_saved_valid = 1;
+}
+
+static void bootscreen_progress_fill(const framebuffer_t *fb, uint32_t x,
+                                     uint32_t y, uint32_t width,
+                                     uint32_t height, uint8_t r, uint8_t g,
+                                     uint8_t b) {
+    uint32_t pixel = fb_pack_rgb888(fb, r, g, b);
+    for (uint32_t row = 0; row < height; row++) {
+        for (uint32_t col = 0; col < width; col++) {
+            fb_put_pixel(fb, x + col, y + row, pixel);
+        }
+    }
+}
+
+static void bootscreen_progress_text(const framebuffer_t *fb, uint32_t x,
+                                     uint32_t y, uint32_t max_width,
+                                     const char *text) {
+    uint32_t length = 0;
+    while (text[length] && (length + 1) * BITMAP_FONT_W <= max_width) {
+        length++;
+    }
+    uint32_t text_width = length * BITMAP_FONT_W;
+    x += (max_width - text_width) / 2;
+
+    for (uint32_t i = 0; i < length; i++) {
+        const uint8_t *glyph = bitmap_font_glyph8x16((uint8_t)text[i]);
+        if (!glyph) continue;
+        for (uint32_t row = 0; row < BITMAP_FONT_H; row++) {
+            for (uint32_t col = 0; col < BITMAP_FONT_W; col++) {
+                if (glyph[row] & (0x80u >> col)) {
+                    fb_put_pixel(fb, x + i * BITMAP_FONT_W + col, y + row,
+                                 fb_pack_rgb888(fb, 255, 255, 255));
+                }
+            }
+        }
+    }
+}
+
+static void bootscreen_progress_draw(void) {
+    if (!bootscreen_progress_active ||
+        VGA_GetFrameBufferMode() != FB_MODE_GRAPHICS) {
+        return;
+    }
+
+    framebuffer_t fb;
+    if (VGA_GetFrameBuffer(&fb) != 0 || !fb.addr || fb.width < 40 ||
+        fb.height < 40 || (fb.bpp != 16 && fb.bpp != 24 && fb.bpp != 32)) {
+        return;
+    }
+
+    uint32_t bar_width = fb.width < 420 ? fb.width - 32 :
+                         BOOTSCREEN_PROGRESS_BAR_WIDTH;
+    uint32_t bar_x = (fb.width - bar_width) / 2;
+    uint32_t bar_y = fb.height - 38;
+    uint32_t text_y = bar_y + 10;
+    uint32_t fill_width = (uint32_t)((uint64_t)bar_width *
+                                     bootscreen_progress_percent / 100);
+
+    bootscreen_progress_background_restore(&fb, bar_x, text_y, bar_width);
+    bootscreen_progress_background_save(&fb, bar_x, text_y, bar_width);
+    if (fill_width) {
+        bootscreen_progress_fill(&fb, bar_x, bar_y, fill_width, 4,
+                                 255, 255, 255);
+    }
+    bootscreen_progress_text(&fb, bar_x, text_y, bar_width,
+                             bootscreen_progress_activity);
+    VGA_FlushRect(bar_x, bar_y, bar_width, 30);
+}
+
+void bootscreen_progress_update(uint8_t percent, const char *activity) {
+    if (percent > 100) percent = 100;
+    bootscreen_progress_percent = percent;
+    bootscreen_progress_active = 1;
+
+    uint32_t i = 0;
+    if (activity) {
+        while (activity[i] && i + 1 < BOOTSCREEN_PROGRESS_TEXT_MAX) {
+            bootscreen_progress_activity[i] = activity[i];
+            i++;
+        }
+    }
+    bootscreen_progress_activity[i] = '\0';
+    bootscreen_progress_draw();
 }
 
 /* ── QEMU detection ─────────────────────────────────────────────────── */
@@ -420,6 +579,7 @@ int bootscreen_show_early(void) {
     framebuffer_t fb;
     if (VGA_GetFrameBuffer(&fb) != 0 || !fb.addr) return -2;
 
+    bootscreen_progress_background_invalidate();
     bootscreen_blit_burnin(&fb);
     return 0;
 }
@@ -431,11 +591,14 @@ int bootscreen_show(void *mb2) {
     framebuffer_t fb;
     if (VGA_GetFrameBuffer(&fb) != 0 || !fb.addr) return -2;
 
+    bootscreen_progress_background_invalidate();
+
     /* ── Open the ilib ── */
     fs_mount_t *mnt = kernel_get_boot_mount();
     if (!mnt || !mnt->valid) {
         com_write_string(COM1_PORT, "[BOOTSCREEN] Boot mount not ready; using burn-in image\n");
         bootscreen_blit_burnin(&fb);
+        bootscreen_progress_draw();
         return 0;
     }
 
@@ -446,6 +609,7 @@ int bootscreen_show(void *mb2) {
         com_write_string(COM1_PORT, kilib_strerror(kerr));
         com_write_string(COM1_PORT, "); using burn-in image\n");
         bootscreen_blit_burnin(&fb);
+        bootscreen_progress_draw();
         return 0;
     }
 
@@ -478,6 +642,7 @@ int bootscreen_show(void *mb2) {
             com_write_string(COM1_PORT, "); using burn-in image\n");
             kilib_close(lib);
             bootscreen_blit_burnin(&fb);
+            bootscreen_progress_draw();
             return 0;
         }
     }
@@ -490,6 +655,7 @@ int bootscreen_show(void *mb2) {
     com_write_string(COM1_PORT, "\n");
 
     /* ── QEMU delay (same rationale as before) ── */
+    // this is stupid.
     if (bootscreen_is_qemu()) {
         com_write_string(COM1_PORT,
             "[BOOTSCREEN] QEMU/KVM detected; delaying then blitting\n");
@@ -500,6 +666,7 @@ int bootscreen_show(void *mb2) {
     com_write_string(COM1_PORT, "[BOOTSCREEN] About to blit RGBA\n");
 
     bootscreen_blit_rgba(&fb, pixels, w, h);
+    bootscreen_progress_draw();
 
     /* Flush paravirtual GPU */
     VGA_FlushRect(0, 0, fb.width, fb.height);

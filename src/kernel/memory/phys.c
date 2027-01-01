@@ -77,9 +77,53 @@ static uint64_t early_protect_skip(uint64_t cand, uint64_t bytes) {
 }
 
 /* Bitmap helpers */
-static inline void bm_set(uint64_t i)   { bitmap[i >> 3] |=  (uint8_t)(1u << (i & 7)); }
-static inline void bm_clear(uint64_t i) { bitmap[i >> 3] &= ~(uint8_t)(1u << (i & 7)); }
+/*
+ * Free-frame bookkeeping.
+ *
+ * phys_free_cnt   - number of clear bits; kept exact by bm_set/bm_clear once
+ *                   phys_cnt_valid is set at the end of phys_init(), so
+ *                   phys_count_free_frames() is O(1) instead of a full scan.
+ * phys_first_free - lower bound on the lowest free frame index (every frame
+ *                   below it is known to be allocated).  Allocation scans
+ *                   start here instead of at frame 0.
+ */
+static uint64_t phys_free_cnt;
+static int      phys_cnt_valid;
+static uint64_t phys_first_free;
+
+static inline void bm_set(uint64_t i) {
+    uint8_t m = (uint8_t)(1u << (i & 7));
+    if (phys_cnt_valid && !(bitmap[i >> 3] & m)) phys_free_cnt--;
+    bitmap[i >> 3] |= m;
+}
+static inline void bm_clear(uint64_t i) {
+    uint8_t m = (uint8_t)(1u << (i & 7));
+    if (phys_cnt_valid && (bitmap[i >> 3] & m)) phys_free_cnt++;
+    bitmap[i >> 3] &= (uint8_t)~m;
+    if (i < phys_first_free) phys_first_free = i;
+}
 static inline int  bm_test(uint64_t i)  { return (bitmap[i >> 3] >> (i & 7)) & 1u; }
+
+/* First clear bit at index >= from, or frame_count if none.  Skips fully
+ * allocated 64-frame words in one compare. */
+static uint64_t bm_find_free(uint64_t from) {
+    uint64_t i = from;
+    while (i < frame_count && (i & 63)) {
+        if (!bm_test(i)) return i;
+        i++;
+    }
+    while (i + 64 <= frame_count) {
+        uint64_t w;
+        __builtin_memcpy(&w, &bitmap[i >> 3], sizeof w);
+        if (w != ~0ULL) return i + (uint64_t)__builtin_ctzll(~w);
+        i += 64;
+    }
+    while (i < frame_count) {
+        if (!bm_test(i)) return i;
+        i++;
+    }
+    return frame_count;
+}
 
 /* --- Tiny logging helpers (no heap dependency) --- */
 static char *_append(char *d, const char *s) { while (*s) *d++ = *s++; return d; }
@@ -164,6 +208,8 @@ static void reserve_phys_range_init(uint64_t start, uint64_t len) {
 /* --- Initialization --- */
 
 void phys_init(uint64_t total_mem, const void *usable, size_t count) {
+    phys_cnt_valid  = 0;
+    phys_first_free = 0;
     if (total_mem > MAX_TOTAL_SUPPORTED_BYTES)
         total_mem = MAX_TOTAL_SUPPORTED_BYTES;
 
@@ -310,6 +356,9 @@ void phys_init(uint64_t total_mem, const void *usable, size_t count) {
         uint64_t free_frames = 0;
         for (uint64_t i = 0; i < frame_count; i++)
             if (!bm_test(i)) free_frames++;
+        phys_free_cnt   = free_frames;
+        phys_first_free = 0;
+        phys_cnt_valid  = 1;
         char buf[80]; char *p = buf;
         p = _append(p, "[PHYS] Free frames: "); p = _u_dec(p, free_frames);
         p = _append(p, " (");
@@ -324,15 +373,16 @@ void phys_init(uint64_t total_mem, const void *usable, size_t count) {
 uint64_t phys_alloc_frame(void) {
     if (!bitmap || !frame_count) return 0;
     spinlock_lock(&phys_lock);
-    for (uint64_t i = 0; i < frame_count; i++) {
-        if (!bm_test(i)) {
-            bm_set(i);
-            refcnt[i] = 1;
-            uint64_t phys = phys_from_idx(i);
-            spinlock_unlock(&phys_lock);
-            return phys;
-        }
+    uint64_t i = bm_find_free(phys_first_free);
+    if (i < frame_count) {
+        bm_set(i);
+        refcnt[i] = 1;
+        phys_first_free = i + 1;
+        uint64_t phys = phys_from_idx(i);
+        spinlock_unlock(&phys_lock);
+        return phys;
     }
+    phys_first_free = frame_count;
     spinlock_unlock(&phys_lock);
     return 0;
 }
@@ -340,8 +390,8 @@ uint64_t phys_alloc_frame(void) {
 uint64_t phys_alloc_frame_below(uint64_t max_phys) {
     if (!bitmap || !frame_count || !max_phys) return 0;
     spinlock_lock(&phys_lock);
-    for (uint64_t i = 0; i < frame_count; i++) {
-        if (bm_test(i)) continue;
+    for (uint64_t i = bm_find_free(phys_first_free); i < frame_count;
+         i = bm_find_free(i + 1)) {
         uint64_t phys = phys_from_idx(i);
         if (!phys || phys >= max_phys) continue;
         bm_set(i);
@@ -394,11 +444,21 @@ uint64_t phys_alloc_contiguous_aligned(size_t nframes, uint64_t align) {
 
         if (frames < (uint64_t)nframes) { skip += frames; continue; }
 
-        for (uint64_t s = 0; s <= frames - (uint64_t)nframes; s++) {
+        uint64_t s0 = (phys_first_free > skip) ? phys_first_free - skip : 0;
+        for (uint64_t s = s0; s <= frames - (uint64_t)nframes; s++) {
+            uint64_t start_idx = skip + s;
+            if (bm_test(start_idx)) {
+                /* Jump straight to the next free frame instead of walking
+                 * every allocated one. */
+                uint64_t f = bm_find_free(start_idx + 1);
+                if (f >= frame_count) break;
+                s = (f - skip) - 1;
+                continue;
+            }
+
             uint64_t phys_cand = base + s * PAGE_SIZE;
             if ((phys_cand & (align - 1)) != 0) continue;
 
-            uint64_t start_idx = skip + s;
             int ok = 1;
             for (size_t j = 0; j < nframes; j++) {
                 if (bm_test(start_idx + j)) { s += j; ok = 0; break; }
@@ -446,8 +506,9 @@ uint64_t phys_total_frames(void) { return frame_count; }
 
 uint64_t phys_count_free_frames(void) {
     if (!bitmap || !frame_count) return 0;
+    if (phys_cnt_valid) return phys_free_cnt;
     uint64_t free = 0;
-    /* Read-only scan: no lock needed (result is approximate by nature). */
+    /* Pre-init fallback: read-only scan (result is approximate by nature). */
     for (uint64_t i = 0; i < frame_count; i++)
         if (!bm_test(i)) free++;
     return free;

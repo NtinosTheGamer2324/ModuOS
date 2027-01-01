@@ -4,6 +4,7 @@
 #include "moduos/drivers/power/ACPI.h"
 #include "moduos/drivers/Time/RTC.h"
 #include "moduos/kernel/COM/com.h"
+#include "moduos/kernel/debug.h"
 #include "moduos/kernel/io/io.h"
 #include "moduos/drivers/input/ps2/ports.h"
 #include <stdint.h>
@@ -128,6 +129,11 @@ static void panic_draw_com1_log(uint32_t scroll_rows) {
         fb_draw_text(&fb, 24, 68 + (visual_row - first_row) * 16,
                      line, fg, 1, fb.width - 48);
     }
+}
+
+/* Paravirtual GPUs (virtio-gpu) only show what has been flushed. */
+static void panic_present(void) {
+    VGA_FlushRect(0, 0, UINT32_MAX, UINT32_MAX);
 }
 
 static int panic_wait_second(void) {
@@ -824,10 +830,12 @@ void panic(const char* title, const char* message, const char* tips, const char*
     /* Encoded once up front: the redraw loop below only blits the result. */
     panic_qr_build(title, err_cat, err_code);
 
-    int timer_cancelled = 0;
-    for (int i = reboot_delay; i >= 0; i--) {
+    int panicserial = kernel_debug_panicserial_enabled();
+    int timer_cancelled = panicserial;
+    for (int i = reboot_delay; i >= 0 && !panicserial; i--) {
         panic_header(title);
         panic_draw_gui(title, message, tips, err_cat, err_code, i);
+        panic_present();
         int key = panic_wait_second();
         if (key == 1) {
             timer_cancelled = 1;
@@ -847,9 +855,11 @@ void panic(const char* title, const char* message, const char* tips, const char*
         if (redraw) {
             if (log_view) {
                 panic_draw_com1_log(log_scroll);
+                panic_present();
             } else {
                 panic_header(title);
                 panic_draw_gui(title, message, tips, err_cat, err_code, -1);
+                panic_present();
             }
             redraw = 0;
         }
@@ -897,20 +907,6 @@ void trigger_panic_dodev() {
         " - Try a different hardware configuration if available.",
         "HW_DEVICE",
         "NO_MEDIUM_FOUND",
-        6
-    );
-}
-
-void trigger_panic_doata() {
-    panic(
-        "The ATA Controller did not respond during boot.",
-        "The system cannot continue without a functional ATA controller.\n"
-        "This may be due to missing drivers, hardware failure, or misconfiguration.",
-        " - Ensure your storage controller is enabled in BIOS/UEFI.\n"
-        " - Verify that drives are properly connected.\n"
-        " - Try a different hardware or emulator configuration if available.",
-        "HW_DEVICE",
-        "ATA_CONTROLLER_UNRESPONSIVE",
         6
     );
 }

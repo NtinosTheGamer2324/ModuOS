@@ -953,18 +953,24 @@ static void *ioremap_flags(uint64_t phys_addr, uint64_t size, uint64_t flags) {
     if ((phys_base % huge_sz) == 0 && (virt_base % huge_sz) == 0) {
         uint64_t huge_pages = (aligned_size + huge_sz - 1) / huge_sz;
         if (huge_pages) {
-            com_write_string(COM1_PORT, "[IOREMAP] mapping huge pages count=");
-            com_printf(COM1_PORT, "%u\n", (uint32_t)huge_pages);
+            if (kernel_debug_get() == KDBG_ON) {
+                com_write_string(COM1_PORT, "[IOREMAP] mapping huge pages count=");
+                com_printf(COM1_PORT, "%u\n", (uint32_t)huge_pages);
+            }
             for (uint64_t i = 0; i < huge_pages; i++) {
                 uint64_t vaddr = virt_base + (i * huge_sz);
                 uint64_t paddr = phys_base + (i * huge_sz);
-                com_write_string(COM1_PORT, "[IOREMAP] map2m v=");
-                com_printf(COM1_PORT, "0x%08x%08x p=0x%08x%08x\n",
-                           (uint32_t)(vaddr >> 32), (uint32_t)(vaddr & 0xFFFFFFFFu),
-                           (uint32_t)(paddr >> 32), (uint32_t)(paddr & 0xFFFFFFFFu));
+                if (kernel_debug_get() == KDBG_ON) {
+                    com_write_string(COM1_PORT, "[IOREMAP] map2m v=");
+                    com_printf(COM1_PORT, "0x%08x%08x p=0x%08x%08x\n",
+                               (uint32_t)(vaddr >> 32), (uint32_t)(vaddr & 0xFFFFFFFFu),
+                               (uint32_t)(paddr >> 32), (uint32_t)(paddr & 0xFFFFFFFFu));
+                }
                 int rc = paging_map_2m_page(vaddr, paddr, flags);
-                com_write_string(COM1_PORT, "[IOREMAP] map2m rc=");
-                com_printf(COM1_PORT, "%d\n", rc);
+                if (kernel_debug_get() == KDBG_ON) {
+                    com_write_string(COM1_PORT, "[IOREMAP] map2m rc=");
+                    com_printf(COM1_PORT, "%d\n", rc);
+                }
                 if (rc != 0) {
                     com_write_string(COM1_PORT, "[IOREMAP] ERROR: paging_map_2m_page failed\n");
                     return NULL;

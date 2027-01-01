@@ -7,6 +7,7 @@
 // Initialize the input subsystem
 // This will initialize all available input devices (PS/2, USB, etc.)
 int input_init(void);
+int input_keyboard_init(void);
 
 // Get a line of input from the keyboard (blocks until Enter is pressed)
 // libc/userland-compatible behavior: reads from $/dev/input/kbd0 (echo + backspace).

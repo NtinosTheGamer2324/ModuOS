@@ -208,6 +208,21 @@ typedef struct {
 /* FADT flag: PM timer is 32 bits wide instead of 24 */
 #define FADT_FLAG_TMR_VAL_EXT           (1u << 8)
 
+/* MCFG (PCI Express memory-mapped configuration space, "ECAM") */
+typedef struct {
+    uint64_t base_address;      /* physical base of the ECAM window for start_bus */
+    uint16_t segment_group;     /* PCI segment group number */
+    uint8_t  start_bus;         /* first bus decoded by this window */
+    uint8_t  end_bus;           /* last bus decoded by this window (inclusive) */
+    uint32_t reserved;
+} __attribute__((packed)) acpi_mcfg_entry_t;
+
+typedef struct {
+    acpi_sdt_header_t header;
+    uint64_t reserved;
+    acpi_mcfg_entry_t entries[];
+} __attribute__((packed)) acpi_mcfg_t;
+
 /* ACPI function declarations */
 
 /* Initialize ACPI subsystem */
@@ -219,6 +234,11 @@ int acpi_is_available(void);
 /* Get ACPI tables */
 fadt_t* acpi_get_fadt(void);
 madt_t* acpi_get_madt(void);
+acpi_mcfg_t* acpi_get_mcfg(void);
+
+/* Look up any ACPI table by its 4-character signature (e.g. "MCFG").
+ * Returns a mapped, checksum-validated table or NULL. Requires acpi_init(). */
+void* acpi_find_table(const char* signature);
 
 /* Power management */
 void acpi_shutdown(void);

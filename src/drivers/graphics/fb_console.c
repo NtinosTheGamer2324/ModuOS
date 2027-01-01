@@ -4,6 +4,8 @@
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/memory/paging.h"
 #include "moduos/drivers/graphics/VGA.h"
+#include "moduos/kernel/gfx.h"
+#include "moduos/kernel/sqrm.h"
 
 static inline void fbcon_dirty_add(fb_console_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (!c || !c->ready) return;
@@ -136,6 +138,17 @@ void fbcon_set_region(fb_console_t *c, uint32_t x, uint32_t y, uint32_t w, uint3
     c->scroll_w  = w; c->scroll_h  = h;
 }
 
+/* Move the rect whose top is y + dy up to y using the GPU. Reading VRAM with
+ * the CPU is very slow. Returns 0 if the driver could not do it. */
+static int fbcon_gpu_move_up(const fb_console_t *c, uint32_t x, uint32_t y,
+                             uint32_t w, uint32_t h, uint32_t dy) {
+    const sqrm_gpu_device_t *gpu = gfx_get_sqrm_gpu_device();
+    if (!gpu || !gpu->blit_rect32 || c->fb.bpp != 32 ||
+        gpu->fb.addr != c->fb.addr)
+        return 0;
+    return gpu->blit_rect32(&c->fb, x, y + dy, x, y, w, h) == 0;
+}
+
 static void fb_scroll_up(fb_console_t *c) {
     uint32_t dy = c->cell_h;
     if (!c || !c->fb.addr || c->fb.pitch == 0) return;
@@ -162,7 +175,9 @@ static void fb_scroll_up(fb_console_t *c) {
     uint64_t row_span = (uint64_t)rw * bypp;
 
     /* Row-by-row, confined to [rx, rx+rw) — never touches pixels outside it */
-    for (uint32_t row = 0; row < rh - dy; row++) {
+    uint32_t cpu_rows = fbcon_gpu_move_up(c, rx, ry, rw, rh - dy, dy)
+                        ? 0 : rh - dy;
+    for (uint32_t row = 0; row < cpu_rows; row++) {
         uint8_t *dst = (uint8_t*)c->fb.addr + (uint64_t)(ry + row)      * c->fb.pitch + (uint64_t)rx * bypp;
         uint8_t *src = (uint8_t*)c->fb.addr + (uint64_t)(ry + row + dy) * c->fb.pitch + (uint64_t)rx * bypp;
         memmove(dst, src, row_span);
@@ -941,6 +956,7 @@ void fbcon_scroll_cells(fb_console_t *c, uint32_t top, uint32_t bot, int lines, 
     uint8_t *base = (uint8_t *)c->fb.addr;
     if (n < h_rows) {
         if (lines > 0) {
+            if (!fbcon_gpu_move_up(c, 0, y0, c->fb.width, hpx - dy, dy))
             for (uint32_t y = 0; y < hpx - dy; y++)
                 memmove(base + (uint64_t)(y0 + y) * c->fb.pitch,
                         base + (uint64_t)(y0 + y + dy) * c->fb.pitch, span);

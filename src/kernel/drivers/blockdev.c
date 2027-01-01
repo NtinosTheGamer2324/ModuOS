@@ -27,6 +27,13 @@ blockdev_handle_t blockdev_register(const blockdev_ops_t *ops, void *ctx) {
     return BLOCKDEV_INVALID_HANDLE;
 }
 
+void blockdev_unregister(blockdev_handle_t h) {
+    if (h == 0 || h >= MAX_BLOCKDEVS) return;
+    g_blockdevs[h].in_use = 0;
+    g_blockdevs[h].ops = NULL;
+    g_blockdevs[h].ctx = NULL;
+}
+
 static blockdev_entry_t* blockdev_get(blockdev_handle_t h) {
     if (h == 0 || h >= MAX_BLOCKDEVS) return NULL;
     if (!g_blockdevs[h].in_use) return NULL;

@@ -7,8 +7,10 @@
 typedef void (*irq_handler_t)(void);
 typedef int (*irq_shared_handler_t)(void);
 
-/* IRQ nesting depth; schedule() must not run while this is non-zero. */
-extern volatile int irq_depth;
+/* IRQ nesting depth of the calling CPU. schedule() must not run inside one. */
+void irq_enter(void);
+void irq_exit(void);
+int irq_in_handler(void);
 
 /*
  * Handlers are indexed by IRQ line. Lines 0-15 are the legacy ISA numbers
@@ -19,6 +21,10 @@ extern volatile int irq_depth;
 #define IRQ_MAX_LINES       48
 #define IRQ_VECTOR_BASE     0x20
 #define IRQ_MAX_SHARED_HANDLERS 8
+
+/* MSI/MSI-X vectors (see drivers/PCI/msi.h); keep in step with isr.asm. */
+#define MSI_VECTOR_BASE     0x90
+#define MSI_VECTOR_COUNT    64
 
 /*
  * Trigger/polarity of the line. 0 means "ISA default": edge/active-high

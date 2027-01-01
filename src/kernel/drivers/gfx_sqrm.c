@@ -11,6 +11,7 @@
 #include "moduos/kernel/memory/string.h"
 #include "moduos/kernel/gfx.h"
 #include "moduos/kernel/memory/paging.h"
+#include <stddef.h>
 
 // Owned storage for the active GPU device descriptor.
 // sqrm.c externs this as a pointer-to-pointer or value depending on how it
@@ -21,6 +22,37 @@ static sqrm_gpu_device_t  g_active_gpu_storage;
 
 static int  g_have_gpu = 0;
 static char g_active_gpu_driver[64];
+
+/* Copies a module's device descriptor into kernel-owned storage.
+ *
+ * Modules built before the gpu3d member existed pass a shorter struct, so
+ * only the legacy prefix is read unless the module sets
+ * SQRM_GPU_CAP_3D_PIPELINE. caps lives inside the legacy prefix, which is
+ * why it is safe to consult before deciding how much to copy. A table that
+ * fails validation is dropped (and the cap cleared) rather than rejecting
+ * the whole GPU: 2D keeps working. */
+static void gfx_copy_gpu_device(sqrm_gpu_device_t *dst,
+                                const sqrm_gpu_device_t *src) {
+    const size_t legacy = offsetof(sqrm_gpu_device_t, gpu3d);
+
+    memcpy(dst, src, legacy);
+    memset((uint8_t *)dst + legacy, 0, sizeof(*dst) - legacy);
+
+    if (!(src->caps & SQRM_GPU_CAP_3D_PIPELINE))
+        return;
+
+    const sqrm_gpu3d_ops_t *ops = &src->gpu3d;
+    if (ops->abi_version != GPU3D_ABI_VERSION ||
+        ops->size < sizeof(sqrm_gpu3d_ops_t) ||
+        !ops->caps_query || !ops->bo_create || !ops->bo_destroy ||
+        !ops->execute) {
+        com_write_string(COM1_PORT,
+            "[GFX] gpu3d ops rejected (ABI mismatch or missing hooks)\n");
+        dst->caps &= ~SQRM_GPU_CAP_3D_PIPELINE;
+        return;
+    }
+    memcpy(&dst->gpu3d, ops, sizeof(sqrm_gpu3d_ops_t));
+}
 
 static void com_print_dec64(uint64_t v) {
     char tmp[32];
@@ -115,7 +147,7 @@ int gfx_register_framebuffer_from_sqrm(const sqrm_gpu_device_t *dev) {
 
     /* Copy the module's descriptor into our owned storage so we are not
      * dependent on the module's memory remaining valid. */
-    g_active_gpu_storage = *dev;
+    gfx_copy_gpu_device(&g_active_gpu_storage, dev);
     g_active_gpu = &g_active_gpu_storage;
 
     /* Ensure SQRM_GPU_CAP_BLIT_BUF is set — we already verified blit_buffer
@@ -197,6 +229,12 @@ const char *gfx_get_sqrm_gpu_driver_name(void) {
 
 const sqrm_gpu_device_t *gfx_get_sqrm_gpu_device(void) {
     return g_have_gpu ? g_active_gpu : NULL;
+}
+
+const sqrm_gpu3d_ops_t *gfx_get_gpu3d_ops(void) {
+    if (!g_have_gpu || !(g_active_gpu->caps & SQRM_GPU_CAP_3D_PIPELINE))
+        return NULL;
+    return &g_active_gpu->gpu3d;
 }
 
 uint32_t gfx_get_gpu_caps(void) {

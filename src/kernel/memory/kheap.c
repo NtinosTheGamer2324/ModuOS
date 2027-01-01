@@ -30,6 +30,23 @@
 #define ALIGNED_MAGIC 0x414C49474E45444DULL
 #define MAX_FREE_NODES 256
 
+/*
+ * Define KHEAP_PARANOID to re-enable the per-operation free-list cycle check
+ * and the post-map page-table verification in kmalloc().  Both are O(n) /
+ * page-walk heavy and were running on every single allocation.
+ */
+#ifdef KHEAP_PARANOID
+#  define KHEAP_CYCLE_CHECK() kheap_check_cycle()
+#else
+#  define KHEAP_CYCLE_CHECK() ((void)0)
+#endif
+
+/* Small objects (header + payload <= SLAB_MAX_TOTAL) come from per-size-class
+ * free lists carved out of multi-page blocks instead of taking a whole 4 KiB
+ * page, a page-table update and a TLB flush each. */
+#define SLAB_NCLASSES   6
+#define SLAB_MAX_TOTAL  2048u
+
 /* --- STRUCTURES --- */
 struct alloc_header {
     uint64_t magic;
@@ -110,7 +127,7 @@ static struct free_node *alloc_free_node(void) {
  * Halts with a diagnostic if a cycle is found — this should never happen
  * in correct operation; it indicates a double-free or memory corruption.
  */
-static void kheap_check_cycle(void) {
+static __attribute__((unused)) void kheap_check_cycle(void) {
     struct free_node *slow = free_list;
     struct free_node *fast = free_list;
     while (fast && fast->next) {
@@ -127,7 +144,7 @@ static void kheap_check_cycle(void) {
 }
 
 static void insert_and_coalesce(uint64_t virt, uint64_t pages) {
-    kheap_check_cycle();
+    KHEAP_CYCLE_CHECK();
     if (pages == 0) return;
 
     /* Find insertion point (sorted by address). */
@@ -164,7 +181,7 @@ static void insert_and_coalesce(uint64_t virt, uint64_t pages) {
 }
 
 static uint64_t find_and_remove_free_block(uint64_t pages) {
-    kheap_check_cycle();
+    KHEAP_CYCLE_CHECK();
     struct free_node *prev = NULL;
     struct free_node *cur  = free_list;
     while (cur) {
@@ -216,87 +233,114 @@ void kheap_init(void) {
     com_write_string(COM1_PORT, "\n");
 }
 
-void *kmalloc(size_t size) {
-    if (size == 0) return NULL;
+/* ---- page-level mapping helpers ------------------------------------------ */
 
-    spinlock_lock(&kheap_spinlock);
+/*
+ * The heap lives in one high-half PML4 slot.  When the running CR3 already
+ * points at the same PDPT as the master CR3 for that slot, every table below
+ * it is shared, so mapping/unmapping through the live CR3 is equivalent to
+ * doing it through the master - no CR3 switch (and thus no TLB flush) needed.
+ * paging_map_page()/paging_unmap_page() already invlpg each page.
+ */
+static int kheap_slot_shared(uint64_t virt, uint64_t *cur_cr3_out, uint64_t *master_cr3_out) {
+    uint64_t cur_cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
+    cur_cr3 &= 0xFFFFFFFFFFFFF000ULL;
+    uint64_t master_cr3 = paging_get_master_cr3() & 0xFFFFFFFFFFFFF000ULL;
+    *cur_cr3_out = cur_cr3;
+    *master_cr3_out = master_cr3;
 
-    size_t   total_size = size + sizeof(struct alloc_header);
-    uint64_t pages      = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (!master_cr3 || cur_cr3 == master_cr3) return 1;
 
-    /* Try freelist first, then bump allocator. */
-    uint64_t virt         = find_and_remove_free_block(pages);
-    int      used_bump    = 0;
+    uint64_t *master_pml4 = (uint64_t *)phys_to_virt_kernel(master_cr3);
+    uint64_t *cur_pml4    = (uint64_t *)phys_to_virt_kernel(cur_cr3);
+    if (!master_pml4 || !cur_pml4) return 0;
+
+    unsigned i4 = (unsigned)((virt >> 39) & 0x1FF);
+    return (master_pml4[i4] & PFLAG_PRESENT) && cur_pml4[i4] == master_pml4[i4];
+}
+
+static void kheap_resync_current(uint64_t cur_cr3, uint64_t master_cr3) {
+    __asm__ volatile("mov %0, %%cr3" :: "r"(cur_cr3) : "memory");
+    uint64_t *master_pml4 = (uint64_t *)phys_to_virt_kernel(master_cr3);
+    uint64_t *cur_pml4    = (uint64_t *)phys_to_virt_kernel(cur_cr3);
+    if (master_pml4 && cur_pml4) {
+        for (int i = 256; i < 512; i++) cur_pml4[i] = master_pml4[i];
+        __asm__ volatile("mov %0, %%cr3" :: "r"(cur_cr3) : "memory");
+    }
+}
+
+static int kheap_map_range(uint64_t virt, uint64_t phys, uint64_t pages) {
+    uint64_t cur_cr3, master_cr3;
+    if (kheap_slot_shared(virt, &cur_cr3, &master_cr3))
+        return paging_map_range(virt, phys, pages * PAGE_SIZE, KHEAP_PAGE_FLAGS);
+
+    /* Slow path: heap slot not yet shared with this CR3 - map through the
+     * master tables and mirror the high half back. */
+    __asm__ volatile("mov %0, %%cr3" :: "r"(master_cr3) : "memory");
+    int rc = paging_map_range(virt, phys, pages * PAGE_SIZE, KHEAP_PAGE_FLAGS);
+    kheap_resync_current(cur_cr3, master_cr3);
+    return rc;
+}
+
+static void kheap_unmap_range(uint64_t virt, uint64_t pages) {
+    uint64_t cur_cr3, master_cr3;
+    if (kheap_slot_shared(virt, &cur_cr3, &master_cr3)) {
+        for (uint64_t i = 0; i < pages; i++)
+            paging_unmap_page(virt + i * PAGE_SIZE);
+        return;
+    }
+
+    __asm__ volatile("mov %0, %%cr3" :: "r"(master_cr3) : "memory");
+    for (uint64_t i = 0; i < pages; i++)
+        paging_unmap_page(virt + i * PAGE_SIZE);
+    kheap_resync_current(cur_cr3, master_cr3);
+}
+
+/*
+ * Get `pages` physically contiguous, freshly mapped heap pages.
+ * Caller holds kheap_spinlock.  Returns the virtual base (0 on failure) and
+ * the physical base via *phys_out.
+ */
+static uint64_t kheap_map_new_pages(uint64_t pages, uint64_t *phys_out,
+                                    size_t reqsize, int quiet) {
+    uint64_t virt      = find_and_remove_free_block(pages);
+    int      used_bump = 0;
 
     if (!virt) {
         if (heap_alloc_next + pages * PAGE_SIZE > kheap_max) {
-            log_oom(size, "virtual address space exhausted");
-            spinlock_unlock(&kheap_spinlock);
-            return NULL;
+            if (!quiet) log_oom(reqsize, "virtual address space exhausted");
+            return 0;
         }
-        virt            = heap_alloc_next;
+        virt             = heap_alloc_next;
         heap_alloc_next += pages * PAGE_SIZE;
         used_bump        = 1;
     }
 
-    /* Check physical memory availability before allocating. */
     if (phys_count_free_frames() < pages) {
         if (used_bump) heap_alloc_next -= pages * PAGE_SIZE;
         else           insert_and_coalesce(virt, pages);
-        log_oom(size, "insufficient physical frames");
-        spinlock_unlock(&kheap_spinlock);
-        return NULL;
+        if (!quiet) log_oom(reqsize, "insufficient physical frames");
+        return 0;
     }
 
     uint64_t phys = phys_alloc_contiguous(pages);
     if (!phys) {
         if (used_bump) heap_alloc_next -= pages * PAGE_SIZE;
         else           insert_and_coalesce(virt, pages);
-        log_oom(size, "physical allocator fragmentation");
-        spinlock_unlock(&kheap_spinlock);
-        return NULL;
+        if (!quiet) log_oom(reqsize, "physical allocator fragmentation");
+        return 0;
     }
 
-    /*
-     * Map into the master kernel CR3, not whichever CR3 happens to be
-     * loaded (may be a process CR3 during fork/exec).  After mapping,
-     * mirror the updated high-half PML4 slots back into the current CR3
-     * so the new pages are immediately accessible.
-     */
-    {
-        uint64_t cur_cr3;
-        __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
-        cur_cr3 &= 0xFFFFFFFFFFFFF000ULL;
-
-        uint64_t master_cr3 = paging_get_master_cr3() & 0xFFFFFFFFFFFFF000ULL;
-        int switched = (master_cr3 && cur_cr3 != master_cr3);
-
-        if (switched)
-            __asm__ volatile("mov %0, %%cr3" :: "r"(master_cr3) : "memory");
-
-        int map_rc = paging_map_range(virt, phys, pages * PAGE_SIZE, KHEAP_PAGE_FLAGS);
-
-        if (switched) {
-            __asm__ volatile("mov %0, %%cr3" :: "r"(cur_cr3) : "memory");
-            uint64_t *master_pml4 = (uint64_t *)phys_to_virt_kernel(master_cr3);
-            uint64_t *cur_pml4    = (uint64_t *)phys_to_virt_kernel(cur_cr3);
-            if (master_pml4 && cur_pml4) {
-                for (int i = 256; i < 512; i++) cur_pml4[i] = master_pml4[i];
-                __asm__ volatile("mov %0, %%cr3" :: "r"(cur_cr3) : "memory");
-            }
-        }
-
-        if (map_rc != 0) {
-            for (uint64_t i = 0; i < pages; i++) phys_ref_dec(phys + i * PAGE_SIZE);
-            if (used_bump) heap_alloc_next -= pages * PAGE_SIZE;
-            else           insert_and_coalesce(virt, pages);
-            log_oom(size, "paging_map_range failed");
-            spinlock_unlock(&kheap_spinlock);
-            return NULL;
-        }
+    if (kheap_map_range(virt, phys, pages) != 0) {
+        for (uint64_t i = 0; i < pages; i++) phys_ref_dec(phys + i * PAGE_SIZE);
+        if (used_bump) heap_alloc_next -= pages * PAGE_SIZE;
+        else           insert_and_coalesce(virt, pages);
+        if (!quiet) log_oom(reqsize, "paging_map_range failed");
+        return 0;
     }
 
-    /* Verify every page is present and maps to the expected physical address. */
+#ifdef KHEAP_PARANOID
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t vaddr    = virt + i * PAGE_SIZE;
         uint64_t expected = phys + i * PAGE_SIZE;
@@ -312,8 +356,95 @@ void *kmalloc(size_t size) {
             for (;;) __asm__ volatile("cli; hlt");
         }
     }
+#endif
 
-    __asm__ volatile("mov %%cr3, %%rax\n\tmov %%rax, %%cr3" ::: "rax", "memory");
+    *phys_out = phys;
+    return virt;
+}
+
+/* ---- small-object classes -------------------------------------------------- */
+
+struct slab_free { struct slab_free *next; };      /* lives in the payload */
+
+/* Class sizes are total bytes including the 32-byte alloc_header.  All are
+ * powers of two <= PAGE_SIZE and blocks are page aligned, so an object never
+ * straddles a page (same guarantee small kmalloc()s had before). */
+static const uint32_t slab_class_size[SLAB_NCLASSES] = { 64, 128, 256, 512, 1024, 2048 };
+static struct slab_free *slab_free_list[SLAB_NCLASSES];
+
+static int slab_class_for(size_t total) {
+    for (int c = 0; c < SLAB_NCLASSES; c++)
+        if (total <= slab_class_size[c]) return c;
+    return -1;
+}
+
+/* Caller holds kheap_spinlock.  Returns 1 if the class free list is non-empty. */
+static int slab_refill(int c) {
+    static const uint32_t try_pages[] = { 16, 4, 1 };
+    uint32_t osz = slab_class_size[c];
+
+    for (unsigned t = 0; t < sizeof(try_pages) / sizeof(try_pages[0]); t++) {
+        uint64_t pages = try_pages[t];
+        uint64_t phys  = 0;
+        uint64_t virt  = kheap_map_new_pages(pages, &phys, osz, t + 1 < 3);
+        if (!virt) continue;
+
+        uint64_t n = pages * PAGE_SIZE / osz;
+        for (uint64_t k = n; k-- > 0; ) {           /* lowest address ends up first */
+            uint8_t *obj = (uint8_t *)(uintptr_t)(virt + k * osz);
+            struct alloc_header *h = (struct alloc_header *)obj;
+            h->magic     = FREED_MAGIC;
+            h->size      = 0;
+            h->pages     = 0;                       /* 0 pages == slab object */
+            h->phys_base = (uint64_t)c;
+            struct slab_free *node = (struct slab_free *)(obj + sizeof(struct alloc_header));
+            node->next = slab_free_list[c];
+            slab_free_list[c] = node;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void *kmalloc(size_t size) {
+    if (size == 0) return NULL;
+
+    size_t total_size = size + sizeof(struct alloc_header);
+
+    spinlock_lock(&kheap_spinlock);
+
+    /* Fast path: small object from its size class. */
+    if (total_size <= SLAB_MAX_TOTAL) {
+        int c = slab_class_for(total_size);
+        struct slab_free *n = slab_free_list[c];
+        if (!n && slab_refill(c)) n = slab_free_list[c];
+        if (!n) {
+            log_oom(size, "small-object refill failed");
+            spinlock_unlock(&kheap_spinlock);
+            return NULL;
+        }
+        slab_free_list[c] = n->next;
+
+        struct alloc_header *hdr =
+            (struct alloc_header *)((uintptr_t)n - sizeof(struct alloc_header));
+        hdr->magic     = ALLOC_MAGIC;
+        hdr->size      = size;
+        hdr->pages     = 0;
+        hdr->phys_base = (uint64_t)c;
+
+        total_allocations++;
+        spinlock_unlock(&kheap_spinlock);
+        return (void *)n;
+    }
+
+    /* Large allocation: whole pages. */
+    uint64_t pages = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t phys  = 0;
+    uint64_t virt  = kheap_map_new_pages(pages, &phys, size, 0);
+    if (!virt) {
+        spinlock_unlock(&kheap_spinlock);
+        return NULL;
+    }
 
     struct alloc_header *hdr = (struct alloc_header *)(uintptr_t)virt;
     hdr->magic     = ALLOC_MAGIC;
@@ -324,6 +455,44 @@ void *kmalloc(size_t size) {
     total_allocations++;
     spinlock_unlock(&kheap_spinlock);
     return (void *)((uintptr_t)virt + sizeof(struct alloc_header));
+}
+
+/* ---- VA-only API (used by dma.c) ------------------------------------------- */
+
+uint64_t kheap_va_reserve(uint64_t pages) {
+    if (!pages) return 0;
+    spinlock_lock(&kheap_spinlock);
+    uint64_t virt = find_and_remove_free_block(pages);
+    if (!virt) {
+        if (heap_alloc_next + pages * PAGE_SIZE > kheap_max) {
+            spinlock_unlock(&kheap_spinlock);
+            return 0;
+        }
+        virt = heap_alloc_next;
+        heap_alloc_next += pages * PAGE_SIZE;
+    }
+    spinlock_unlock(&kheap_spinlock);
+    return virt;
+}
+
+void kheap_va_release(uint64_t virt, uint64_t pages) {
+    if (!virt || !pages) return;
+    spinlock_lock(&kheap_spinlock);
+    insert_and_coalesce(virt, pages);
+    spinlock_unlock(&kheap_spinlock);
+}
+
+int kheap_va_map(uint64_t virt, uint64_t phys, uint64_t pages) {
+    spinlock_lock(&kheap_spinlock);
+    int rc = kheap_map_range(virt, phys, pages);
+    spinlock_unlock(&kheap_spinlock);
+    return rc;
+}
+
+void kheap_va_unmap(uint64_t virt, uint64_t pages) {
+    spinlock_lock(&kheap_spinlock);
+    kheap_unmap_range(virt, pages);
+    spinlock_unlock(&kheap_spinlock);
 }
 
 void kfree(void *ptr) {
@@ -394,6 +563,22 @@ void kfree(void *ptr) {
 
     spinlock_lock(&kheap_spinlock);
 
+    /* Small object: push back on its size-class list; memory stays mapped. */
+    if (hdr->pages == 0) {
+        uint64_t c = hdr->phys_base;
+        if (c >= SLAB_NCLASSES || hdr->magic != ALLOC_MAGIC) {
+            spinlock_unlock(&kheap_spinlock);
+            com_write_string(COM1_PORT, "[KHEAP] WARNING: bad small-object free\n");
+            return;
+        }
+        hdr->magic = FREED_MAGIC;
+        struct slab_free *node = (struct slab_free *)(uintptr_t)p;
+        node->next = slab_free_list[c];
+        slab_free_list[c] = node;
+        spinlock_unlock(&kheap_spinlock);
+        return;
+    }
+
     uint64_t phys_base = hdr->phys_base;
     uint64_t pages     = hdr->pages;
     uint64_t virt      = (uint64_t)(uintptr_t)hdr;
@@ -403,31 +588,7 @@ void kfree(void *ptr) {
 
     for (uint64_t i = 0; i < pages; i++) phys_ref_dec(phys_base + i * PAGE_SIZE);
 
-    /* Unmap from master CR3, then mirror back into the current CR3. */
-    {
-        uint64_t cur_cr3;
-        __asm__ volatile("mov %%cr3, %0" : "=r"(cur_cr3));
-        cur_cr3 &= 0xFFFFFFFFFFFFF000ULL;
-
-        uint64_t master_cr3 = paging_get_master_cr3() & 0xFFFFFFFFFFFFF000ULL;
-        int switched = (master_cr3 && cur_cr3 != master_cr3);
-
-        if (switched)
-            __asm__ volatile("mov %0, %%cr3" :: "r"(master_cr3) : "memory");
-
-        for (uint64_t i = 0; i < pages; i++)
-            paging_unmap_page(virt + i * PAGE_SIZE);
-
-        if (switched) {
-            __asm__ volatile("mov %0, %%cr3" :: "r"(cur_cr3) : "memory");
-            uint64_t *master_pml4 = (uint64_t *)phys_to_virt_kernel(master_cr3);
-            uint64_t *cur_pml4    = (uint64_t *)phys_to_virt_kernel(cur_cr3);
-            if (master_pml4 && cur_pml4) {
-                for (int i = 256; i < 512; i++) cur_pml4[i] = master_pml4[i];
-                __asm__ volatile("mov %0, %%cr3" :: "r"(cur_cr3) : "memory");
-            }
-        }
-    }
+    kheap_unmap_range(virt, pages);
 
     insert_and_coalesce(virt, pages);
     spinlock_unlock(&kheap_spinlock);

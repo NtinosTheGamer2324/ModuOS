@@ -27,6 +27,7 @@
 //     is always correct regardless of how many times the tree rebalances.
 
 #include "moduos/kernel/process/process_new.h"
+#include "moduos/kernel/sqrm_internal.h"
 #include "moduos/kernel/spinlock.h"
 #include "moduos/kernel/percpu.h"
 #include "moduos/kernel/smp.h"
@@ -53,7 +54,7 @@ static void scheduler_timeout_wakeup(process_t *target);
 #define NICE_0_WEIGHT         1024
 #define MIN_GRANULARITY_NS    750000ULL
 #define SCHED_WAKEUP_BONUS_NS 1000000ULL
-#define TICK_NS               pit_hz
+#define TICK_NS               (1000000000ULL / (pit_hz ? pit_hz : 100u))
 
 // Linux prio_to_weight[], indexed by (nice + 20).
 static const uint32_t sched_weight_table[40] = {
@@ -92,6 +93,21 @@ typedef struct {
 static spinlock_t    sched_lock __attribute__((aligned(64)));
 static sched_state_t sched_state;
 static int           sched_enabled = 0;
+
+/* Tick at which each PID was last queued or picked (0 = never queued).
+ * Used to catch READY tasks that are not getting any CPU time. */
+static uint64_t      sched_last_run[MAX_PROCESSES];
+#define SCHED_STARVE_TICKS 1000ULL
+#define SCHED_REMOTE_SLICE_MS 10u
+
+static inline void sched_mark_run(const process_t *p) {
+    if (p->pid > 0 && p->pid < MAX_PROCESSES)
+        sched_last_run[p->pid] = sched_state.clock_ticks + 1;
+}
+
+int scheduler_is_enabled(void) {
+    return sched_enabled;
+}
 
 /* Per-AP idle context; index 0 is unused (the BSP has PID 0 in the table). */
 static process_t    *g_ap_idle[SMP_MAX_CPUS];
@@ -536,10 +552,11 @@ static void enqueue_process(process_t *p, bool is_wakeup) {
     /* Two CPUs can wake the same sleeper at once (futex wake + timeout tick,
      * two wakers, ...). The loser must not touch the node: rewriting p->cpu
      * or vruntime of a process that is already queued makes the later
-     * rbtree_remove() operate on the wrong CPU's tree and corrupts it.
-     * A wakeup only applies to a process that is still asleep. */
+     * rbtree_remove() operate on the wrong CPU's tree and corrupts it. A
+     * READY process is accepted here only for recovery when it has no node. */
     if (sched_node_in_tree(p) ||
-        (is_wakeup && p->state != PROCESS_STATE_SLEEPING)) {
+        (is_wakeup && p->state != PROCESS_STATE_SLEEPING &&
+         p->state != PROCESS_STATE_READY)) {
         spinlock_unlock_irqrestore(&sched_lock, flags);
         return;
     }
@@ -559,6 +576,7 @@ static void enqueue_process(process_t *p, bool is_wakeup) {
 
     rbtree_insert(p);
     p->state = PROCESS_STATE_READY;
+    sched_mark_run(p);
 
     spinlock_unlock_irqrestore(&sched_lock, flags);
 
@@ -608,7 +626,11 @@ void scheduler_add_process(process_t *p) {
 }
 
 void scheduler_remove_process(process_t *p) {
-    if (p) dequeue_process(p);
+    if (!p)
+        return;
+    dequeue_process(p);
+    if (p->pid > 0 && p->pid < MAX_PROCESSES)
+        sched_last_run[p->pid] = 0;
 }
 
 /*
@@ -653,6 +675,17 @@ void scheduler_mark_resched(void) {
     process_t *p = get_current();
     if (p)
         p->need_resched = 1;
+}
+
+static void sched_kick_cpu(int cpu) {
+    cpu_local_t *pcpu = cpu_local_get();
+    int self_cpu = pcpu ? (int)pcpu->cpu_num : 0;
+    if (cpu < 0 || cpu >= SMP_MAX_CPUS)
+        return;
+    if (cpu == self_cpu)
+        scheduler_mark_resched();
+    else
+        smp_reschedule_ipi((uint32_t)cpu);
 }
 
 // Legacy names referenced by exit_new.c and signals_new.c.
@@ -807,7 +840,8 @@ static rbtree_node_t *sched_rb_next(rbtree_node_t *n) {
  * "keep running", which needs no switch.  *busy is set when something was
  * skipped so the caller can retry soon.  Caller holds sched_lock.
  */
-static process_t *sched_pick_runnable(int cpu, process_t *self, int *busy) {
+static process_t *sched_pick_runnable(int cpu, process_t *self, int *busy,
+                                      int stealing) {
     rbtree_node_t *n = sched_state.root[cpu];
     if (!n)
         return NULL;
@@ -815,9 +849,33 @@ static process_t *sched_pick_runnable(int cpu, process_t *self, int *busy) {
         n = n->left;
     for (; n; n = sched_rb_next(n)) {
         process_t *c = sched_proc_of(n);
+        /* Pinned tasks (live per-CPU FPU state) never leave their CPU. */
+        if (stealing && c->cpu_pinned)
+            continue;
         if (c == self || !__atomic_load_n(&c->on_cpu, __ATOMIC_ACQUIRE))
             return c;
         *busy = 1;
+    }
+    return NULL;
+}
+
+/* Safety net: a queued task that has not run for SCHED_STARVE_TICKS goes
+ * next, whatever its vruntime says.  Caller holds sched_lock. */
+static process_t *sched_pick_starved(int cpu, process_t *self) {
+    rbtree_node_t *n = sched_state.root[cpu];
+    if (!n)
+        return NULL;
+    while (n->left)
+        n = n->left;
+    for (; n; n = sched_rb_next(n)) {
+        process_t *c = sched_proc_of(n);
+        if (c != self && __atomic_load_n(&c->on_cpu, __ATOMIC_ACQUIRE))
+            continue;
+        if (c->pid == 0 || c->pid >= MAX_PROCESSES || !sched_last_run[c->pid])
+            continue;
+        if (sched_state.clock_ticks + 1 - sched_last_run[c->pid] >
+            SCHED_STARVE_TICKS)
+            return c;
     }
     return NULL;
 }
@@ -881,6 +939,7 @@ void schedule(void) {
 
         rbtree_insert(prev);
         prev->state = PROCESS_STATE_READY;
+        sched_mark_run(prev);
     }
 
     /* ── QUEUE DUMP every 2 seconds (2000 ticks at 1kHz) ─────────────── */
@@ -903,9 +962,20 @@ void schedule(void) {
     /* ───────────────────────────────────────────────────────────────────── */
 
     int busy_skipped = 0;
-    next = sched_pick_runnable(cpu, prev, &busy_skipped);
-    if (next)
+    int starved = 0;
+    uint64_t starved_vrt = 0;
+    uint64_t local_min = sched_state.min_vruntime[cpu];
+    next = sched_pick_starved(cpu, prev);
+    if (next) {
+        starved = 1;
+        starved_vrt = next->vruntime;
         rbtree_remove(next);
+        next->vruntime = local_min;   /* bring it back in line with its peers */
+    } else {
+        next = sched_pick_runnable(cpu, prev, &busy_skipped, 0);
+        if (next)
+            rbtree_remove(next);
+    }
 
     /* A CPU with no local work steals the least-run task from the busiest
      * online queue. The global scheduler lock makes the migration atomic. */
@@ -922,17 +992,40 @@ void schedule(void) {
                 donor = (int)i;
         }
         if (donor >= 0 && sched_state.nr_running[donor] > 0) {
-            next = sched_pick_runnable(donor, NULL, &busy_skipped);
+            next = sched_pick_runnable(donor, NULL, &busy_skipped, 1);
             if (next) {
                 rbtree_remove(next);
                 next->cpu = cpu;
-                if (next->vruntime < sched_state.min_vruntime[cpu])
-                    next->vruntime = sched_state.min_vruntime[cpu];
+                /* vruntime only means something relative to its own queue.
+                 * Carry over the task's lead on the donor queue, not the
+                 * absolute value: a CPU full of yielding tasks runs far
+                 * ahead, and a task keeping that number here would sit
+                 * READY behind every local task more or less forever. */
+                uint64_t lead = 0;
+                if (next->vruntime > sched_state.min_vruntime[donor])
+                    lead = next->vruntime - sched_state.min_vruntime[donor];
+                if (lead > 4 * MIN_GRANULARITY_NS)
+                    lead = 4 * MIN_GRANULARITY_NS;
+                next->vruntime = sched_state.min_vruntime[cpu] + lead;
             }
         }
     }
 
+    /* Claim the pick before dropping the lock, so it is never visible as
+     * "READY, off CPU and in no queue". */
+    if (next) {
+        next->state = PROCESS_STATE_RUNNING;
+        __atomic_store_n(&next->on_cpu, 1, __ATOMIC_RELEASE);
+        sched_mark_run(next);
+    }
+
     spinlock_unlock_irqrestore(&sched_lock, sched_flags);
+
+    if (starved)
+        com_printf(COM1_PORT,
+                   "[SCHED] STARVED pid=%u cpu=%d vrt=%llu min=%llu\n",
+                   next->pid, cpu, (unsigned long long)starved_vrt,
+                   (unsigned long long)local_min);
 
     if (!next) {
         if (cpu == 0)
@@ -982,6 +1075,9 @@ void scheduler_tick(void) {
     if (cpu < 0 || cpu >= SMP_MAX_CPUS)
         cpu = 0;
 
+    if (cpu == 0)
+        sqrm_irq_completion_drain();
+
     process_t *p = get_current();
     __atomic_fetch_add(&sched_state.clock_ticks, 1, __ATOMIC_RELAXED);
     sched_tick_seen[cpu]++;
@@ -1020,12 +1116,59 @@ void scheduler_tick(void) {
     static process_t *expired_processes[MAX_PROCESSES];
     size_t expired_count = 0;
     uint64_t table_flags, sleep_flags;
+    static uint64_t last_remote_resched[SMP_MAX_CPUS];
+    uint32_t remote_resched_mask = 0;
+    /* Once a second, also look for READY tasks that fell out of every queue. */
+    static uint64_t next_lost_check;
+    static uint8_t  lost_seen[MAX_PROCESSES];
+    int check_lost = sched_state.clock_ticks >= next_lost_check;
+    if (check_lost)
+        next_lost_check = sched_state.clock_ticks + SCHED_STARVE_TICKS;
+    uint32_t rescued = 0;
+    uint64_t rescued_cpus = 0;
+    uint32_t ncpu = smp_cpu_count();
+    if (ncpu == 0)
+        ncpu = 1;
+    if (ncpu > SMP_MAX_CPUS)
+        ncpu = SMP_MAX_CPUS;
+    uint64_t remote_interval = ((uint64_t)pit_hz *
+                                SCHED_REMOTE_SLICE_MS + 999u) / 1000u;
+    if (remote_interval == 0)
+        remote_interval = 1;
+    uint64_t bsp_tick = sched_tick_seen[0];
+
     process_table_lock_irqsave(&table_flags);
     spinlock_lock_irqsave(&sched_lock, &sleep_flags);
+    /* APs without a calibrated LAPIC timer otherwise never preempt a CPU-
+     * bound task. Use the BSP tick to give every busy remote run queue a
+     * bounded scheduling interval. */
+    for (uint32_t i = 1; i < ncpu; i++) {
+        if (sched_state.nr_running[i] &&
+            bsp_tick - last_remote_resched[i] >= remote_interval) {
+            last_remote_resched[i] = bsp_tick;
+            remote_resched_mask |= 1u << i;
+        }
+    }
     for (int i = 1; i < MAX_PROCESSES; i++) {   /* skip PID 0 (idle) */
         process_t *sp = process_table[i];
         if (!sp)
             continue;
+        if (check_lost) {
+            if (sp->state == PROCESS_STATE_READY && sched_last_run[i] &&
+                !__atomic_load_n(&sp->on_cpu, __ATOMIC_ACQUIRE) &&
+                !sched_node_in_tree(sp)) {
+                if (++lost_seen[i] >= 2) {   /* two checks in a row */
+                    lost_seen[i] = 0;
+                    if (sp->cpu < 0 || (uint32_t)sp->cpu >= ncpu)
+                        sp->cpu = 0;
+                    rbtree_insert(sp);
+                    rescued = (uint32_t)i;
+                    rescued_cpus |= 1ULL << sp->cpu;
+                }
+            } else {
+                lost_seen[i] = 0;
+            }
+        }
         if (sp->state != PROCESS_STATE_SLEEPING)
             continue;
         if (sp->sleep_ticks == 0)
@@ -1043,6 +1186,15 @@ void scheduler_tick(void) {
     }
     spinlock_unlock_irqrestore(&sched_lock, sleep_flags);
     process_table_unlock_irqrestore(table_flags);
+    if (rescued) {
+        com_printf(COM1_PORT, "[SCHED] LOST pid=%u requeued\n", rescued);
+        for (int i = 0; i < SMP_MAX_CPUS; i++)
+            if (rescued_cpus & (1ULL << i))
+                sched_kick_cpu(i);
+    }
+    for (uint32_t i = 1; i < ncpu; i++)
+        if (remote_resched_mask & (1u << i))
+            smp_reschedule_ipi(i);
     for (size_t i = 0; i < expired_count; i++)
         scheduler_timeout_wakeup(expired_processes[i]);
 }
@@ -1142,12 +1294,21 @@ void scheduler_wake_process_locked(process_t *target) {
     uint64_t sched_flags;
     spinlock_lock_irqsave(&sched_lock, &sched_flags);
     int should_wake = target->state == PROCESS_STATE_SLEEPING;
+    int repair_ready = target->state == PROCESS_STATE_READY &&
+                       !sched_node_in_tree(target);
+    int kick = target->state == PROCESS_STATE_READY ||
+               target->state == PROCESS_STATE_RUNNING;
+    int cpu = target->cpu;
     if (should_wake)
         target->wait_channel = NULL;
     spinlock_unlock_irqrestore(&sched_lock, sched_flags);
 
     if (should_wake)
         enqueue_process(target, true);
+    else if (repair_ready)
+        enqueue_process(target, true);
+    else if (kick)
+        sched_kick_cpu(cpu);
 }
 
 // ---------------------------------------------------------------------------

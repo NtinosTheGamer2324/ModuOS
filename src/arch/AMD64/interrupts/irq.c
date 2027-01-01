@@ -1,4 +1,6 @@
 #include "moduos/arch/AMD64/interrupts/irq.h"
+#include "moduos/kernel/sqrm_internal.h"
+#include "moduos/kernel/process/process_new.h"
 #include "moduos/arch/AMD64/apic/apic.h"
 #include "moduos/arch/AMD64/interrupts/idt.h"
 #include "moduos/arch/AMD64/interrupts/pic.h"
@@ -6,6 +8,7 @@
 #include "moduos/kernel/interrupts/irq_lock.h"
 
 extern void (*irq_stubs[IRQ_MAX_LINES])(void); // from isr.asm
+extern void (*msi_stubs[MSI_VECTOR_COUNT])(void);
 extern void apic_timer_stub(void);
 extern void apic_resched_stub(void);
 extern void apic_error_stub(void);
@@ -17,9 +20,29 @@ static irq_shared_handler_t
 static uint8_t irq_shared_handler_count[IRQ_MAX_LINES];
 static uint32_t irq_line_flags[IRQ_MAX_LINES];
 
-// Tracks IRQ nesting depth. Incremented on IRQ entry, decremented on exit.
-// schedule() checks this to avoid being called from IRQ context.
-volatile int irq_depth = 0;
+/*
+ * Indexed by LAPIC ID, not through GS: the PIT ticks before GS base is set up.
+ * The ID reads as 0 until the LAPIC is mapped, which is the BSP's slot.
+ */
+static volatile int irq_depth[256];
+
+void irq_enter(void)
+{
+    irq_depth[lapic_get_id() & 0xFF]++;
+}
+
+void irq_exit(void)
+{
+    irq_depth[lapic_get_id() & 0xFF]--;
+}
+
+int irq_in_handler(void)
+{
+    uint64_t flags = irq_save();
+    int depth = irq_depth[lapic_get_id() & 0xFF];
+    irq_restore(flags);
+    return depth != 0;
+}
 
 int irq_install_handler_flags(int irq, irq_handler_t handler, uint32_t flags)
 {
@@ -96,6 +119,9 @@ int irq_register_shared_handler(int irq, irq_shared_handler_t handler,
         return -1;
     }
 
+    if (pic_is_enabled())
+        pic_unmask_irq((uint8_t)irq);
+
     irq_restore(interrupt_flags);
     com_printf(COM1_PORT, "[IRQ] shared handler installed irq=%d\n", irq);
     return 0;
@@ -142,7 +168,7 @@ void irq_compat_eoi(uint8_t irq)
 
 void irq_dispatch(uint8_t irq)
 {
-    irq_depth++;
+    irq_enter();
 
     int claimed = 0;
     if (irq < IRQ_MAX_LINES) {
@@ -158,7 +184,11 @@ void irq_dispatch(uint8_t irq)
     if (!claimed && irq < IRQ_MAX_LINES && irq_handlers[irq])
         irq_handlers[irq]();
 
-    irq_depth--;
+    /* Wake module sleepers now: waiting for the tick costs up to 10 ms per I/O. */
+    if (scheduler_is_enabled())
+        sqrm_irq_completion_drain();
+
+    irq_exit();
 
     if (apic_is_enabled())
         apic_eoi();
@@ -193,6 +223,10 @@ void irq_init(void)
 {
     for (int i = 0; i < IRQ_MAX_LINES; i++) {
         idt_set_entry(IRQ_VECTOR_BASE + i, irq_stubs[i], 0x8E);
+    }
+
+    for (int i = 0; i < MSI_VECTOR_COUNT; i++) {
+        idt_set_entry(MSI_VECTOR_BASE + i, msi_stubs[i], 0x8E);
     }
 
     idt_set_entry(APIC_VECTOR_TIMER, apic_timer_stub, 0x8E);

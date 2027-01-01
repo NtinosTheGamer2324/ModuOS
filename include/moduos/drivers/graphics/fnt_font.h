@@ -7,35 +7,27 @@
 /*
  * Custom FNT Font Format Support
  * 
- * File Format:
- * - Magic: "FNT1" (4 bytes)
- * - Version: uint16_t (little-endian)
- * - Font name length: uint16_t
- * - Font name: UTF-8 string
- * - Glyph width: uint16_t (max width)
- * - Glyph height: uint16_t
- * - Baseline: uint16_t
- * - Glyph count: uint32_t
- * - Glyphs: array of glyph entries
- * 
- * Each glyph entry:
- * - Codepoint: uint32_t (Unicode)
- * - Width: uint16_t (actual width)
- * - Bitmap width: uint16_t
- * - Bitmap height: uint16_t
- * - Bitmap data: packed bits (1 bit per pixel)
+ * Version 1: bitmap only. Version 2: adds a font type byte after the
+ * version (0 = BITMAP, 1 = VECTOR). Full layout: FNT-Format.md.
+ *
+ * Vector glyphs are rasterized at load time, so every loaded glyph has a
+ * 1bpp bitmap with rows packed back to back (no per-row padding).
  */
 
 #define FNT_MAGIC_0 'F'
 #define FNT_MAGIC_1 'N'
 #define FNT_MAGIC_2 'T'
 #define FNT_MAGIC_3 '1'
-#define FNT_VERSION 1
+#define FNT_VERSION 2          /* highest version supported; v1 still loads */
+
+#define FNT_TYPE_BITMAP 0
+#define FNT_TYPE_VECTOR 1
 
 /* FNT font header (in-memory representation) */
 typedef struct {
     char magic[4];
     uint16_t version;
+    uint8_t  font_type;     /* FNT_TYPE_* */
     char *name;
     uint16_t glyph_width;   /* Maximum glyph width */
     uint16_t glyph_height;

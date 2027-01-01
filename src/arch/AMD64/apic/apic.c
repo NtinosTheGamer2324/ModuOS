@@ -329,9 +329,9 @@ uint32_t apic_timer_get_hz(void)
 
 void apic_timer_dispatch(void)
 {
-    irq_depth++;
+    irq_enter();
     timer_tick_from_apic();
-    irq_depth--;
+    irq_exit();
 
     lapic_eoi();
 }

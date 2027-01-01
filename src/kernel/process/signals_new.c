@@ -298,11 +298,19 @@ uint64_t sys_rt_sigreturn(void) {
 
 void check_signals(void) {
     process_t *p = process_get_current();
-    if (!p || p->signal_in_handler) return;
+    if (!p) return;
 
-    uint64_t pending = __atomic_load_n(&p->pending_signals, __ATOMIC_ACQUIRE) &
-                       ~p->blocked_signals;
+    uint64_t pending = __atomic_load_n(&p->pending_signals, __ATOMIC_ACQUIRE);
+
+    if (pending & (1ULL << SIGKILL)) {
+        __atomic_fetch_and(&p->pending_signals, ~(1ULL << SIGKILL),
+                           __ATOMIC_ACQ_REL);
+        do_exit(-SIGKILL);
+        return;
+    }
+    pending &= ~p->blocked_signals;
     if (!pending) return;
+    if (p->signal_in_handler) return;
 
     for (int sig = 1; sig < 64; sig++) {
         if (!(pending & (1ULL << sig))) continue;
@@ -368,4 +376,18 @@ void check_signals(void) {
                            __ATOMIC_ACQ_REL);
         return;
     }
+}
+
+void check_sigkill_on_user_return(void) {
+    process_t *p = process_get_current();
+    if (!p || !p->is_user ||
+        !(__atomic_load_n(&p->pending_signals, __ATOMIC_ACQUIRE) &
+          (1ULL << SIGKILL)))
+        return;
+
+    __atomic_fetch_and(&p->pending_signals, ~(1ULL << SIGKILL),
+                       __ATOMIC_ACQ_REL);
+    /* Exit teardown may wait on resources, so keep interrupts enabled. */
+    __asm__ volatile("sti" ::: "memory");
+    do_exit(-SIGKILL);
 }

@@ -32,11 +32,16 @@ typedef struct {
 // Register a block device and return an opaque handle.
 blockdev_handle_t blockdev_register(const blockdev_ops_t *ops, void *ctx);
 
+// Remove a block device; its handle may be reused afterwards.
+void blockdev_unregister(blockdev_handle_t h);
+void blockdev_unbind_vdrive_handle(int vdrive_id);
+
 // First-party helper: register all existing vDrive devices as blockdev handles.
 void blockdev_register_vdrives(void);
 
 // If vDrive blockdevs were registered, return the corresponding handle (or BLOCKDEV_INVALID_HANDLE).
 blockdev_handle_t blockdev_get_vdrive_handle(int vdrive_id);
+int blockdev_bind_vdrive_handle(int vdrive_id, blockdev_handle_t handle);
 
 int blockdev_get_info(blockdev_handle_t h, blockdev_info_t *out);
 int blockdev_read(blockdev_handle_t h, uint64_t lba, uint32_t count, void *buf, size_t buf_sz);

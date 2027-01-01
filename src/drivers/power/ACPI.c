@@ -11,6 +11,7 @@ static rsdt_t* rsdt = NULL;
 static xsdt_t* xsdt = NULL;
 static fadt_t* fadt = NULL;
 static madt_t* madt = NULL;
+static acpi_mcfg_t* mcfg = NULL;
 
 /* ACPI enabled flag */
 static int acpi_enabled = 0;
@@ -241,6 +242,16 @@ int acpi_init(void) {
         COM_LOG_WARN(COM1_PORT, "MADT not found");
     }
 
+    /* Find MCFG (PCI Express ECAM windows). Optional: absent on legacy PCI machines. */
+    mcfg = (acpi_mcfg_t*)find_acpi_table("MCFG");
+    if (mcfg && mcfg->header.length >= sizeof(acpi_mcfg_t)) {
+        COM_LOG_OK(COM1_PORT, "MCFG found");
+    } else {
+        if (mcfg) COM_LOG_WARN(COM1_PORT, "MCFG too short; ignoring");
+        mcfg = NULL;
+        COM_LOG_INFO(COM1_PORT, "MCFG not present (legacy PCI config access only)");
+    }
+
     acpi_enabled = 1;
     return 0;
 }
@@ -258,6 +269,17 @@ fadt_t* acpi_get_fadt(void) {
 /* Get MADT */
 madt_t* acpi_get_madt(void) {
     return madt;
+}
+
+/* Get MCFG */
+acpi_mcfg_t* acpi_get_mcfg(void) {
+    return mcfg;
+}
+
+/* Generic table lookup for other subsystems */
+void* acpi_find_table(const char* signature) {
+    if (!acpi_enabled || !signature) return NULL;
+    return find_acpi_table(signature);
 }
 
 /* ACPI power management - shutdown */

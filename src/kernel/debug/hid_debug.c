@@ -11,7 +11,7 @@
 
 #if HID_DEBUG_POLL
 
-// Must match the service struct exported by modules/hid_sqrm.c
+// Must match the service struct exported by modules/USB/hid_sqrm.c
 typedef struct {
     int (*get_keyboard_present)(void);
     int (*get_mouse_present)(void);

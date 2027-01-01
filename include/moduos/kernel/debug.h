@@ -16,6 +16,8 @@ typedef enum {
 
 void kernel_debug_set_level(kernel_debug_level_t lvl);
 kernel_debug_level_t kernel_debug_get_level(void);
+void kernel_debug_set_panicserial(int enabled);
+int kernel_debug_panicserial_enabled(void);
 
 /* Compatibility: treat "enabled" as on/off */
 static inline void kernel_debug_set(int enabled) {

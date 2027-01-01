@@ -8,6 +8,7 @@
 #include "moduos/kernel/process/process_new.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/memory/string.h"
+#include "moduos/kernel/events/events.h"
 #define PIT_CHANNEL0 0x40
 #define PIT_COMMAND  0x43
 #define PIT_CMD_CH0_ONESHOT 0x30
@@ -54,6 +55,7 @@ void timer_irq_handler(void) {
     in_timer_handler = 1;
     if (!apic_tick_enabled) {
         __atomic_fetch_add(&system_ticks, 1, __ATOMIC_RELAXED);
+        input_repeat_tick();
     }
 
     // EOI is handled by irq_dispatch(); do not send PIC EOI here (breaks IOAPIC mode).
@@ -77,8 +79,10 @@ void timer_tick_from_apic(void) {
      * may advance it. Counting on every CPU made time_ms() run N times too
      * fast on an N-CPU machine. Per-CPU scheduling ticks are unaffected. */
     cpu_local_t *tc = cpu_local_get();
-    if (!tc || tc->cpu_num == 0)
+    if (!tc || tc->cpu_num == 0) {
         __atomic_fetch_add(&system_ticks, 1, __ATOMIC_RELAXED);
+        input_repeat_tick();
+    }
     scheduler_tick();
 }
 

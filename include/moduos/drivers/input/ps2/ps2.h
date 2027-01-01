@@ -18,6 +18,9 @@ uint8_t ps2_get_scancode_set(void);
 // IRQ handler function called on keyboard interrupt
 void keyboard_irq_handler(void);
 
+// Process one byte that the i8042 flagged as keyboard data (AUX bit clear)
+void ps2_kbd_process_byte(uint8_t scancode);
+
 // Convert scancode to ASCII character
 char scancode_to_char(uint8_t scancode);
 

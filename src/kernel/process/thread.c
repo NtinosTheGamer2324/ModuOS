@@ -21,9 +21,8 @@
 //  * exit() from any thread, or a fatal fault in any thread, is a group exit:
 //    the caller records the status in the leader, sends SIGKILL to every other
 //    thread, and the last thread out performs the normal process teardown.
-//    Siblings notice SIGKILL at their next syscall (signals are only checked
-//    on syscall entry in this kernel), so a thread spinning in pure user code
-//    without ever entering the kernel delays the group exit until it does.
+//    Siblings notice SIGKILL on syscall entry or user-mode interrupt return,
+//    so a thread spinning in pure user code cannot indefinitely delay exit.
 //  * SYS_THREAD_EXIT ends only the calling thread.  When the leader thread
 //    does that while siblings live, it parks as a zombie with group_hold set;
 //    the last sibling out then runs the teardown and wakes the parent.
@@ -333,6 +332,7 @@ long sys_thread_create(uint64_t entry, uint64_t user_sp, uint64_t arg,
     child->uid  = leader->uid;   child->gid  = leader->gid;
     child->euid = leader->euid;  child->egid = leader->egid;
     child->suid = leader->suid;  child->sgid = leader->sgid;
+    child->caps = leader->caps;
     child->priority = parent->priority;
     child->nice     = parent->nice;
     child->weight   = parent->weight;

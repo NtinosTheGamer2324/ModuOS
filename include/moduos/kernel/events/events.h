@@ -12,6 +12,7 @@ typedef enum {
     EVENT_MOUSE_MOVE,      // For future expansion
     EVENT_MOUSE_BUTTON,    // For future expansion
     EVENT_VT_SWITCH,       // TTY: VT changed. keyboard.scancode = VT (1-based), keyboard.modifiers = 1 if it became active, 0 if it lost focus
+    EVENT_MOUSE_WHEEL,     // Mouse wheel notch; mouse.wheel > 0 = up/away
 } EventType;
 
 // Key codes for special keys
@@ -75,6 +76,7 @@ typedef struct {
     int16_t delta_x;
     int16_t delta_y;
     uint8_t buttons;        // Bit flags for buttons
+    int16_t wheel;          // Wheel delta (EVENT_MOUSE_WHEEL): >0 = up/away, one notch = 1
 } MouseEventData;
 
 // Generic event structure
@@ -89,6 +91,9 @@ typedef struct Event {
 
 // Event queue configuration
 #define EVENT_QUEUE_SIZE 64
+#define INPUT_SOURCE_HID_COUNT 16u
+#define INPUT_SOURCE_MODULE_DEFAULT 17u
+#define INPUT_SOURCE_COUNT 18u
 
 // Event queue structure
 typedef struct {
@@ -121,6 +126,19 @@ bool event_pending(void);
 
 // Clear all pending events
 void event_clear(void);
+
+/*
+ * Software typematic repeat for sources whose hardware does not repeat (USB).
+ * Feed every injected key event to input_repeat_track(); the BSP timer tick
+ * calls input_repeat_tick(). PS/2 repeats in hardware and must not be tracked.
+ */
+void input_repeat_track(const Event *e);
+void input_repeat_tick(void);
+void input_submit_event(const Event *event);
+void input_submit_event_from(const Event *event, uint8_t source_id);
+int32_t input_pointer_get_x(void);
+int32_t input_pointer_get_y(void);
+uint8_t input_pointer_get_buttons(void);
 
 // Helper functions to create specific events
 Event event_create_key_pressed(KeyCode keycode, uint8_t scancode, char ascii, uint8_t modifiers, bool extended);
