@@ -5,19 +5,30 @@ cls
 echo made in the hellenic republic :)
 
 set IsNoRebuild=0
+set NoLogView=0
 
 REM -----------------------------
-REM Check for arguments
+REM Parse arguments (any order)
 REM -----------------------------
-if "%~1"=="--run-only" (
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="--run-only" (
     echo [Run-Only Mode] Skipping Docker check and Kernel build.
-    goto start_qemu
-)
-
-if "%~1"=="--no-rebuild" (
+    set RunOnly=1
+) else if /i "%~1"=="--no-rebuild" (
     echo [NoRebuild Mode] Skipping Make Clean.
     set IsNoRebuild=1
+) else if /i "%~1"=="--no-logview" (
+    echo [NoLogView Mode] Skipping Log Viewer.
+    set NoLogView=1
+) else (
+    echo Unknown option: %~1
 )
+shift
+goto parse_args
+
+:args_done
+if defined RunOnly goto start_qemu
 
 REM -----------------------------
 REM Check if Docker is running
@@ -48,27 +59,9 @@ if "%IsNoRebuild%"=="0" (
     docker run --rm -it --privileged -v /dev:/dev -v "%cd%":/root/env modu-os /bin/bash -c "cd /root/env && make -j12 build-AMD64"
 )
 
-
-
 :start_qemu
-REM Use the RTL8168 module for the test image instead of e1000.
-set "NET_MODULE_DIR=targets\AMD64\iso\ModuOS\System64\md"
-if not exist "%NET_MODULE_DIR%\rtl8168.sqrm" (
-    echo RTL8168 module is missing from the ISO. Build the image first.
-    exit /b 1
-)
-if not exist "modules\NET\rtl8168h-2.fw" (
-    echo RTL8168H firmware file is missing from modules\NET.
-    exit /b 1
-)
-copy /y "modules\NET\rtl8168h-2.fw" "%NET_MODULE_DIR%\rtl8168h-2.fw" >nul
-if errorlevel 1 (
-    echo Failed to stage RTL8168H firmware in the ISO module directory.
-    exit /b 1
-)
-
 REM -----------------------------
-REM Boot the kernel ISO in QEMU (AHCI with forced PS/2 keyboard)
+REM Boot from AHCI CD-ROM with AHCI, legacy ATA, and NVMe test disks
 REM -----------------------------
 echo. > com1.log
 echo. > com2.log
@@ -77,40 +70,42 @@ timeout /t 1 /nobreak >nul
 
 REM Start QEMU
 start "cmdQEMU" qemu-system-x86_64 ^
-    -machine pc ^
+    -machine q35,sata=off ^
     -cpu max ^
     -smbios type=1,manufacturer="NTLLC",product="DevmanPC",version="1.0",serial="MDMDMDMDMDMD" ^
     -m 4096M ^
     -smp 2 ^
-    -display gtk ^
+    -display sdl,gl=on ^
+    -device virtio-vga-gl,id=virtiogpu0 ^
     -serial file:com1.log ^
     -serial file:com2.log ^
     -serial file:com3.log ^
     -audiodev dsound,id=snd0 ^
     -device intel-hda ^
     -device hda-duplex,audiodev=snd0 ^
-    -device pci-ohci,id=ohci0 ^
-    -device usb-kbd,id=usb-kbd0,bus=ohci0.0,port=1 ^
-    -device usb-mouse,id=usb-mouse0,bus=ohci0.0,port=2 ^
-    -device usb-ehci,id=ehci0 ^
-    -drive file=fat:rw:.\usb_folder,format=raw,media=disk,if=none,id=usbstick0 ^
-    -device usb-storage,drive=usbstick0,id=usb-disk0,bus=ehci0.0,port=1 ^
+    -device qemu-xhci,id=xhci,p2=4,p3=4 ^
+    -device usb-kbd,id=usb-kbd0,bus=xhci.0,port=1 ^
+    -device usb-mouse,id=usb-mouse0,bus=xhci.0,port=2 ^
     -netdev user,id=net0 ^
     -device e1000,netdev=net0,id=nic0 ^
-    -drive file=dist\AMD64\kernel.iso,format=raw,media=cdrom,if=none,id=cdrom0 ^
+    -device ahci,id=ahci0 ^
+    -drive file=dist\AMD64\kernel.iso,format=raw,media=cdrom,if=none,id=bootcd,readonly=on ^
+    -device ide-cd,drive=bootcd,bus=ahci0.0,bootindex=1 ^
     -drive file=.\disk.img,format=raw,media=disk,if=none,id=disk0 ^
     -drive file=.\ext2.img,format=raw,media=disk,if=none,id=disk1 ^
-    -drive file=.\mdfs_disk.img,format=raw,media=disk,if=none,id=disk2 ^
-    -device ahci,id=ahci0 ^
-    -device ahci,id=ahci1 ^
-    -device ide-cd,drive=cdrom0,bus=ahci1.0 ^
-    -device ide-hd,drive=disk0,bus=ahci0.1 ^
+    -device nvme,drive=disk0,serial=MODUOSNVME0001 ^
     -device ide-hd,drive=disk1,bus=ahci0.2 ^
-    -device ide-hd,drive=disk2,bus=ahci0.3 ^
-    -boot d
+    -device piix3-ide,id=ide0 ^
+    -drive file=.\disk2.img,format=raw,media=disk,if=none,id=disk2 ^
+    -device ide-hd,drive=disk2,bus=ide0.0 ^
+    -device pcie-root-port,id=rp0 ^
+    -device virtio-rng-pci,bus=rp0 ^
+    -device edu
 
 timeout /t 1 /nobreak >nul
 
-start "" /min ".\vendor\NTSoftware\Log Viewer.exe" com1.log com2.log com3.log
+if "%NoLogView%"=="0" (
+    start "" /min ".\vendor\NTSoftware\Log Viewer.exe" com1.log com2.log com3.log
+)
 
 endlocal

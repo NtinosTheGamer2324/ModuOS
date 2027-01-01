@@ -1,4 +1,4 @@
-  Copyright (c) 2026 NTSoftware (QXL Headers)
+  Copyright (c) 2027 NTSoftware (QXL Headers)
  
   These headers were reverse-engineered and implemented based on
   incomplete documentation and device behavior.
