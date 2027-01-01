@@ -29,10 +29,6 @@
 
 /* Globals */
 static const sqrm_kernel_api_t *g_api;
-static pci_device_t *g_uhci_dev;
-static uint16_t g_uhci_io_base;
-static uint32_t *g_frame_list;
-static int g_uhci_ports;
 
 /* kprint */
 static void kprint(const char *string) {
@@ -113,31 +109,41 @@ typedef struct {
 #define UHCI_MIN_CONTROL_PACKET 8
 #define UHCI_BW_LIMIT 1000u /* FS byte-times/frame for interrupt traffic */
 
-static uhci_interrupt_endpoint_t
-    g_interrupt_endpoints[UHCI_MAX_INTERRUPT_ENDPOINTS];
-static int g_order[UHCI_MAX_INTERRUPT_ENDPOINTS]; /* slots, period desc */
-static int g_order_n;
-static uint32_t g_bw_used;              /* sum of endpoint costs */
-static usb_rq_t g_rq;                   /* completed reports */
-static volatile int g_sched_busy;       /* serializes start/stop */
-static volatile int g_in_drain;         /* callbacks are running */
-static volatile int g_irq_active;       /* IRQ handler is inside its body */
-static int g_irq_ok;
-static volatile int g_ready;            /* IRQ handler/API may touch hardware */
-static volatile int g_unhealthy;        /* fail-stop: no new transfers */
-static volatile int g_ctl_busy;         /* serializes the control QH */
-static dma_buffer_t g_frame_buf, g_ctl_qh_buf;
-static uhci_qh_t *g_ctl_qh;
+/* Everything belonging to one controller. */
+typedef struct {
+    pci_device_t *dev;
+    uint16_t io_base;
+    uint32_t *frame_list;
+    int ports;
+    uhci_interrupt_endpoint_t int_eps[UHCI_MAX_INTERRUPT_ENDPOINTS];
+    int order[UHCI_MAX_INTERRUPT_ENDPOINTS]; /* slots, period desc */
+    int order_n;
+    uint32_t bw_used;              /* sum of endpoint costs */
+    usb_rq_t rq;                   /* completed reports */
+    volatile int sched_busy;       /* serializes start/stop */
+    volatile int in_drain;         /* callbacks are running */
+    volatile int irq_active;       /* IRQ handler is inside its body */
+    int irq_ok;
+    volatile int ready;            /* IRQ handler/API may touch hardware */
+    volatile int unhealthy;        /* fail-stop: no new transfers */
+    volatile int ctl_busy;         /* serializes the control QH */
+    dma_buffer_t frame_buf, ctl_qh_buf;
+    uhci_qh_t *ctl_qh;
+} uhci_hc_t;
+
+static uhci_hc_t *g_hcs;     /* one slot per matching PCI function */
+static int g_hc_slots;   /* slots allocated */
+static int g_hc_count;   /* controllers that initialized */
 
 /* UHCI Helpers */
 
     /* 16bit I/O */
-static void uhci_write16(uint16_t offset, uint16_t value) {
-    g_api->outw(g_uhci_io_base + offset, value);
+static void uhci_write16(uhci_hc_t *hc, uint16_t offset, uint16_t value) {
+    g_api->outw(hc->io_base + offset, value);
 }
 
-static uint16_t uhci_read16(uint16_t offset) {
-    return g_api->inw(g_uhci_io_base + offset);
+static uint16_t uhci_read16(uhci_hc_t *hc, uint16_t offset) {
+    return g_api->inw(hc->io_base + offset);
 }
 
 static void uhci_memzero(void *dest, size_t len) {
@@ -183,12 +189,12 @@ static void uhci_dma_free(dma_buffer_t *buffer) {
 }
 
     /* 32bit I/O */
-static void uhci_write32(uint16_t offset, uint32_t value) {
-    g_api->outl(g_uhci_io_base + offset, value);
+static void uhci_write32(uhci_hc_t *hc, uint16_t offset, uint32_t value) {
+    g_api->outl(hc->io_base + offset, value);
 }
 
-static uint32_t uhci_read32(uint16_t offset) {
-    return g_api->inl(g_uhci_io_base + offset);
+static uint32_t uhci_read32(uhci_hc_t *hc, uint16_t offset) {
+    return g_api->inl(hc->io_base + offset);
 }
 
     /* timing */
@@ -234,12 +240,12 @@ static int uhci_wait_ms(uint64_t ms) {
 }
 
 /* Poll a 16-bit register until (reg & mask) == value. */
-static int uhci_wait_reg16(uint16_t reg, uint16_t mask, uint16_t value,
+static int uhci_wait_reg16(uhci_hc_t *hc, uint16_t reg, uint16_t mask, uint16_t value,
                            uint64_t ms) {
     uhci_deadline_t d;
     uhci_deadline_start(&d, ms);
     for (;;) {
-        if ((uhci_read16(reg) & mask) == value) {
+        if ((uhci_read16(hc, reg) & mask) == value) {
             return esuccess;
         }
         if (uhci_deadline_check(&d)) {
@@ -249,13 +255,13 @@ static int uhci_wait_reg16(uint16_t reg, uint16_t mask, uint16_t value,
 }
 
 /* Waits until the frame counter has advanced by at least `frames`. */
-static int uhci_wait_frames(unsigned frames) {
+static int uhci_wait_frames(uhci_hc_t *hc, unsigned frames) {
     uhci_deadline_t d;
     uhci_deadline_start(&d, frames + 5u);
-    uint16_t last = uhci_read16(FRNUM) & 0x7FFu;
+    uint16_t last = uhci_read16(hc, FRNUM) & 0x7FFu;
     unsigned seen = 0;
     for (;;) {
-        uint16_t now = uhci_read16(FRNUM) & 0x7FFu;
+        uint16_t now = uhci_read16(hc, FRNUM) & 0x7FFu;
         if (now != last) {
             seen += (unsigned)((now - last) & 0x7FFu);
             last = now;
@@ -279,11 +285,11 @@ static void *memcpy(void *dest, const void *src, size_t len) {
 }
 
 /* Stops the controller; once HCHalted reads set it no longer touches DMA. */
-static int uhci_hw_halt(void) {
-    uhci_write16(USBINTR, 0);
-    uhci_write16(USBCMD, 0);
-    (void)uhci_read16(USBCMD);
-    return uhci_wait_reg16(USBSTS, UHCI_STS_HALTED, UHCI_STS_HALTED, 20);
+static int uhci_hw_halt(uhci_hc_t *hc) {
+    uhci_write16(hc, USBINTR, 0);
+    uhci_write16(hc, USBCMD, 0);
+    (void)uhci_read16(hc, USBCMD);
+    return uhci_wait_reg16(hc, USBSTS, UHCI_STS_HALTED, UHCI_STS_HALTED, 20);
 }
 
 /* TD status -> driver error code. */
@@ -305,12 +311,12 @@ static size_t uhci_td_actlen(uint32_t status) {
 
 /* ---- Schedule ---- */
 
-static uint32_t uhci_control_qh_link(void) {
-    return (uint32_t)g_ctl_qh_buf.phys | UHCI_LINK_QH;
+static uint32_t uhci_control_qh_link(uhci_hc_t *hc) {
+    return (uint32_t)hc->ctl_qh_buf.phys | UHCI_LINK_QH;
 }
 
-static uint32_t uhci_ep_link(int slot) {
-    return (uint32_t)g_interrupt_endpoints[slot].qh.phys | UHCI_LINK_QH;
+static uint32_t uhci_ep_link(uhci_hc_t *hc, int slot) {
+    return (uint32_t)hc->int_eps[slot].qh.phys | UHCI_LINK_QH;
 }
 
 /* Conservative cost of one poll in full-speed byte times; low speed is
@@ -323,9 +329,9 @@ static uint16_t uhci_ep_cost(uint8_t max_packet, int low_speed) {
     return (uint16_t)cost;
 }
 
-static int uhci_ep_precedes(int a, int b) {
-    const uhci_interrupt_endpoint_t *ea = &g_interrupt_endpoints[a];
-    const uhci_interrupt_endpoint_t *eb = &g_interrupt_endpoints[b];
+static int uhci_ep_precedes(uhci_hc_t *hc, int a, int b) {
+    const uhci_interrupt_endpoint_t *ea = &hc->int_eps[a];
+    const uhci_interrupt_endpoint_t *eb = &hc->int_eps[b];
     if (ea->period != eb->period) {
         return ea->period > eb->period;
     }
@@ -339,52 +345,52 @@ static int uhci_ep_precedes(int a, int b) {
  * Each store is a single aligned 32-bit write, so the controller sees
  * either the old or the new (equally valid) chain.
  */
-static void uhci_refresh_frames(void) {
+static void uhci_refresh_frames(uhci_hc_t *hc) {
     for (int frame = 0; frame < 1024; frame++) {
-        uint32_t link = uhci_control_qh_link();
-        for (int i = 0; i < g_order_n; i++) {
+        uint32_t link = uhci_control_qh_link(hc);
+        for (int i = 0; i < hc->order_n; i++) {
             const uhci_interrupt_endpoint_t *ep =
-                &g_interrupt_endpoints[g_order[i]];
+                &hc->int_eps[hc->order[i]];
             if ((frame % ep->period) == 0) {
-                link = uhci_ep_link(g_order[i]);
+                link = uhci_ep_link(hc, hc->order[i]);
                 break;
             }
         }
-        g_frame_list[frame] = link;
+        hc->frame_list[frame] = link;
     }
     __sync_synchronize();
 }
 
 /* The new QH is fully linked to its successor before it is reachable. */
-static void uhci_list_insert(int slot) {
+static void uhci_list_insert(uhci_hc_t *hc, int slot) {
     int pos = 0;
-    while (pos < g_order_n && uhci_ep_precedes(g_order[pos], slot)) {
+    while (pos < hc->order_n && uhci_ep_precedes(hc, hc->order[pos], slot)) {
         pos++;
     }
-    uhci_qh_t *qh = (uhci_qh_t *)g_interrupt_endpoints[slot].qh.virt;
-    qh->ptrHorizontal = pos < g_order_n ? uhci_ep_link(g_order[pos])
-                                        : uhci_control_qh_link();
+    uhci_qh_t *qh = (uhci_qh_t *)hc->int_eps[slot].qh.virt;
+    qh->ptrHorizontal = pos < hc->order_n ? uhci_ep_link(hc, hc->order[pos])
+                                        : uhci_control_qh_link(hc);
     __sync_synchronize();
-    for (int i = g_order_n; i > pos; i--) {
-        g_order[i] = g_order[i - 1];
+    for (int i = hc->order_n; i > pos; i--) {
+        hc->order[i] = hc->order[i - 1];
     }
-    g_order[pos] = slot;
-    g_order_n++;
+    hc->order[pos] = slot;
+    hc->order_n++;
     if (pos > 0) {
         uhci_qh_t *pred = (uhci_qh_t *)
-            g_interrupt_endpoints[g_order[pos - 1]].qh.virt;
-        pred->ptrHorizontal = uhci_ep_link(slot);
+            hc->int_eps[hc->order[pos - 1]].qh.virt;
+        pred->ptrHorizontal = uhci_ep_link(hc, slot);
     }
     __sync_synchronize();
-    uhci_refresh_frames();
+    uhci_refresh_frames(hc);
 }
 
 /* The removed QH keeps its own forward link so a controller that is
  * already inside it can still finish the walk. */
-static void uhci_list_remove(int slot) {
+static void uhci_list_remove(uhci_hc_t *hc, int slot) {
     int pos = -1;
-    for (int i = 0; i < g_order_n; i++) {
-        if (g_order[i] == slot) {
+    for (int i = 0; i < hc->order_n; i++) {
+        if (hc->order[i] == slot) {
             pos = i;
             break;
         }
@@ -392,18 +398,18 @@ static void uhci_list_remove(int slot) {
     if (pos < 0) {
         return;
     }
-    uhci_qh_t *qh = (uhci_qh_t *)g_interrupt_endpoints[slot].qh.virt;
+    uhci_qh_t *qh = (uhci_qh_t *)hc->int_eps[slot].qh.virt;
     if (pos > 0) {
         uhci_qh_t *pred = (uhci_qh_t *)
-            g_interrupt_endpoints[g_order[pos - 1]].qh.virt;
+            hc->int_eps[hc->order[pos - 1]].qh.virt;
         pred->ptrHorizontal = qh->ptrHorizontal;
     }
-    for (int i = pos; i < g_order_n - 1; i++) {
-        g_order[i] = g_order[i + 1];
+    for (int i = pos; i < hc->order_n - 1; i++) {
+        hc->order[i] = hc->order[i + 1];
     }
-    g_order_n--;
+    hc->order_n--;
     __sync_synchronize();
-    uhci_refresh_frames();
+    uhci_refresh_frames(hc);
 }
 
 /* UHCI Functions */
@@ -414,10 +420,10 @@ static void uhci_list_remove(int slot) {
  * re-armed (the device may overwrite the buffer afterwards); delivery to
  * the client happens in uhci_drain_reports().
  */
-static void uhci_interrupt_dispatch(void) {
+static void uhci_interrupt_dispatch(uhci_hc_t *hc) {
     for (int index = 0; index < UHCI_MAX_INTERRUPT_ENDPOINTS; index++) {
         uhci_interrupt_endpoint_t *endpoint =
-            &g_interrupt_endpoints[index];
+            &hc->int_eps[index];
         if (endpoint->state != USB_EP_ACTIVE) {
             continue;
         }
@@ -445,7 +451,7 @@ static void uhci_interrupt_dispatch(void) {
             continue;
         }
         if (report_valid && report_length) {
-            (void)usb_rq_push(&g_rq,
+            (void)usb_rq_push(&hc->rq,
                               usb_handle_make(endpoint->gen, (unsigned)index),
                               (const uint8_t *)endpoint->buffer.virt,
                               (uint32_t)report_length);
@@ -469,18 +475,18 @@ static void uhci_interrupt_dispatch(void) {
  * is revalidated against the endpoint generation so a report for a
  * stopped (and possibly reused) slot is discarded, not delivered.
  */
-static void uhci_drain_reports(void) {
-    if (__sync_lock_test_and_set(&g_in_drain, 1)) {
+static void uhci_drain_reports(uhci_hc_t *hc) {
+    if (__sync_lock_test_and_set(&hc->in_drain, 1)) {
         return;
     }
     usb_rq_entry_t entry;
-    while (usb_rq_pop(&g_rq, &entry)) {
+    while (usb_rq_pop(&hc->rq, &entry)) {
         int slot = usb_handle_slot(entry.handle,
                                    UHCI_MAX_INTERRUPT_ENDPOINTS);
         if (slot < 0) {
             continue;
         }
-        uhci_interrupt_endpoint_t *endpoint = &g_interrupt_endpoints[slot];
+        uhci_interrupt_endpoint_t *endpoint = &hc->int_eps[slot];
         if (endpoint->gen != usb_handle_generation(entry.handle) ||
             (endpoint->state != USB_EP_ACTIVE &&
              endpoint->state != USB_EP_FAILED) ||
@@ -491,7 +497,7 @@ static void uhci_drain_reports(void) {
                            (size_t)entry.length);
     }
     for (int slot = 0; slot < UHCI_MAX_INTERRUPT_ENDPOINTS; slot++) {
-        uhci_interrupt_endpoint_t *endpoint = &g_interrupt_endpoints[slot];
+        uhci_interrupt_endpoint_t *endpoint = &hc->int_eps[slot];
         if (endpoint->state == USB_EP_FAILED && endpoint->fail_pending) {
             endpoint->fail_pending = 0;
             if (endpoint->callback) {
@@ -499,32 +505,43 @@ static void uhci_drain_reports(void) {
             }
         }
     }
-    __sync_lock_release(&g_in_drain);
+    __sync_lock_release(&hc->in_drain);
 }
 
-static int uhci_irq(void) {
-    if (!g_ready) {
+static int uhci_irq_one(uhci_hc_t *hc) {
+    if (!hc->ready) {
         return -1;
     }
-    __sync_fetch_and_add(&g_irq_active, 1);
-    uint16_t status = uhci_read16(USBSTS);
+    __sync_fetch_and_add(&hc->irq_active, 1);
+    uint16_t status = uhci_read16(hc, USBSTS);
 
     /* Shared IRQs may have come from another device. */
     if (status == 0xFFFF || (status & 0x001F) == 0) {
-        __sync_fetch_and_sub(&g_irq_active, 1);
+        __sync_fetch_and_sub(&hc->irq_active, 1);
         return -1;
     }
-    uhci_write16(USBSTS, status & 0x001F);
+    uhci_write16(hc, USBSTS, status & 0x001F);
     if (status & (UHCI_STS_HSE | UHCI_STS_HCPE)) {
-        g_unhealthy = 1;
+        hc->unhealthy = 1;
         kprint("[UHCI]:  Host controller error; marked unhealthy.\n");
     }
     if (status & ((1u << 0) | (1u << 1))) {
-        uhci_interrupt_dispatch();
-        uhci_drain_reports();
+        uhci_interrupt_dispatch(hc);
+        uhci_drain_reports(hc);
     }
-    __sync_fetch_and_sub(&g_irq_active, 1);
+    __sync_fetch_and_sub(&hc->irq_active, 1);
     return 0;
+}
+
+/* The kernel passes no context and dedups identical handlers, so one handler
+ * per driver serves every controller, on whichever lines they use. Slots that
+ * are not ready are skipped inside uhci_irq_one(). */
+static int uhci_irq(void) {
+    int result = -1;
+    for (int i = 0; i < g_hc_slots; i++) {
+        if (uhci_irq_one(&g_hcs[i]) == 0) result = 0;
+    }
+    return result;
 }
 
 /* UHCI has no port-change interrupt, so a removed device is only noticed
@@ -536,10 +553,10 @@ static int uhci_interrupt_in_bind_port(uint32_t handle, uint8_t port) {
 }
 
 /* Waits until no CPU is inside the IRQ handler or a client callback. */
-static int uhci_wait_irq_idle(void) {
+static int uhci_wait_irq_idle(uhci_hc_t *hc) {
     uhci_deadline_t d;
     uhci_deadline_start(&d, 10);
-    while (g_irq_active || g_in_drain) {
+    while (hc->irq_active || hc->in_drain) {
         if (uhci_deadline_check(&d)) {
             return -etimeout;
         }
@@ -547,20 +564,19 @@ static int uhci_wait_irq_idle(void) {
     return esuccess;
 }
 
-static int uhci_interrupt_in_start(
-    uint8_t device_address, int low_speed, uint8_t endpoint_number,
+static int uhci_interrupt_in_start(uhci_hc_t *hc, uint8_t device_address, int low_speed, uint8_t endpoint_number,
     uint8_t max_packet, uint8_t interval,
     uuhci_interrupt_callback_t callback, void *context, uint32_t *handle) {
-    if (!g_ready || g_unhealthy) {
+    if (!hc->ready || hc->unhealthy) {
         return -ehalted;
     }
-    if (!g_frame_list || !g_irq_ok || !callback || !handle ||
+    if (!hc->frame_list || !hc->irq_ok || !callback || !handle ||
         device_address > 127 || !endpoint_number || endpoint_number > 15 ||
         !max_packet || max_packet > 64 || max_packet > USB_RQ_REPORT_MAX ||
         !interval || (low_speed && max_packet > 8)) {
         return -egeneral;
     }
-    if (__sync_lock_test_and_set(&g_sched_busy, 1)) {
+    if (__sync_lock_test_and_set(&hc->sched_busy, 1)) {
         return -ebusy;
     }
 
@@ -569,7 +585,7 @@ static int uhci_interrupt_in_start(
     uint16_t cost = uhci_ep_cost(max_packet, low_speed);
     int slot = -1;
     for (int i = 0; i < UHCI_MAX_INTERRUPT_ENDPOINTS; i++) {
-        if (g_interrupt_endpoints[i].state == USB_EP_FREE) {
+        if (hc->int_eps[i].state == USB_EP_FREE) {
             slot = i;
             break;
         }
@@ -579,13 +595,13 @@ static int uhci_interrupt_in_start(
         goto out;
     }
     /* Frame 0 is polled by every endpoint, so it is the worst case. */
-    if (g_bw_used + cost > UHCI_BW_LIMIT) {
+    if (hc->bw_used + cost > UHCI_BW_LIMIT) {
         kprint("[UHCI]:  Periodic bandwidth limit reached.\n");
         rc = -eallocfail;
         goto out;
     }
 
-    uhci_interrupt_endpoint_t *endpoint = &g_interrupt_endpoints[slot];
+    uhci_interrupt_endpoint_t *endpoint = &hc->int_eps[slot];
     if (uhci_dma_alloc(&endpoint->qh, sizeof(uhci_qh_t), 16) != esuccess ||
         uhci_dma_alloc(&endpoint->td, sizeof(uhci_td_t), 16) != esuccess ||
         uhci_dma_alloc(&endpoint->buffer, max_packet, 16) != esuccess) {
@@ -627,13 +643,13 @@ static int uhci_interrupt_in_start(
 
     /* Publish the slot to the IRQ path only once it is fully built, then
      * make it reachable from the schedule. */
-    g_bw_used += cost;
+    hc->bw_used += cost;
     endpoint->state = USB_EP_ACTIVE;
-    uhci_list_insert(slot);
+    uhci_list_insert(hc, slot);
     *handle = usb_handle_make(endpoint->gen, (unsigned)slot);
 
 out:
-    __sync_lock_release(&g_sched_busy);
+    __sync_lock_release(&hc->sched_busy);
     return rc;
 }
 
@@ -643,20 +659,20 @@ out:
  * if even that fails the DMA is retained and the slot is never reused.
  * Must not be called from a report callback.
  */
-static int uhci_interrupt_in_stop(uint32_t handle) {
-    if (g_in_drain) {
+static int uhci_interrupt_in_stop(uhci_hc_t *hc, uint32_t handle) {
+    if (hc->in_drain) {
         return -ebusy;
     }
     int slot = usb_handle_slot(handle, UHCI_MAX_INTERRUPT_ENDPOINTS);
     if (slot < 0) {
         return -enotfound;
     }
-    if (__sync_lock_test_and_set(&g_sched_busy, 1)) {
+    if (__sync_lock_test_and_set(&hc->sched_busy, 1)) {
         return -ebusy;
     }
 
     int rc = esuccess;
-    uhci_interrupt_endpoint_t *endpoint = &g_interrupt_endpoints[slot];
+    uhci_interrupt_endpoint_t *endpoint = &hc->int_eps[slot];
     if (endpoint->gen != usb_handle_generation(handle) ||
         (endpoint->state != USB_EP_ACTIVE &&
          endpoint->state != USB_EP_FAILED)) {
@@ -667,25 +683,25 @@ static int uhci_interrupt_in_stop(uint32_t handle) {
     endpoint->state = USB_EP_STOPPING; /* IRQ path now ignores it */
     __sync_synchronize();
 
-    if (g_ready && !g_unhealthy) {
-        uhci_list_remove(slot);
-        if (uhci_wait_frames(3) != esuccess) {
+    if (hc->ready && !hc->unhealthy) {
+        uhci_list_remove(hc, slot);
+        if (uhci_wait_frames(hc, 3) != esuccess) {
             kprint("[UHCI]:  Frame counter stalled while stopping endpoint.\n");
-            g_unhealthy = 1;
-            g_ready = 0;
-            if (uhci_hw_halt() != esuccess) {
+            hc->unhealthy = 1;
+            hc->ready = 0;
+            if (uhci_hw_halt(hc) != esuccess) {
                 kprint("[UHCI]:  Controller did not halt; retaining endpoint DMA.\n");
                 rc = -ehalted;
                 goto out;
             }
         }
-    } else if (uhci_hw_halt() != esuccess) {
+    } else if (uhci_hw_halt(hc) != esuccess) {
         /* Controller is in an unknown state: cannot free anything. */
         kprint("[UHCI]:  Controller did not halt; retaining endpoint DMA.\n");
         rc = -ehalted;
         goto out;
     }
-    if (uhci_wait_irq_idle() != esuccess) {
+    if (uhci_wait_irq_idle(hc) != esuccess) {
         kprint("[UHCI]:  IRQ handler still busy; retaining endpoint DMA.\n");
         rc = -ebusy;
         goto out;
@@ -694,8 +710,8 @@ static int uhci_interrupt_in_stop(uint32_t handle) {
     uhci_dma_free(&endpoint->qh);
     uhci_dma_free(&endpoint->td);
     uhci_dma_free(&endpoint->buffer);
-    if (g_bw_used >= endpoint->cost) {
-        g_bw_used -= endpoint->cost;
+    if (hc->bw_used >= endpoint->cost) {
+        hc->bw_used -= endpoint->cost;
     }
     endpoint->callback = NULL;
     endpoint->context = NULL;
@@ -705,41 +721,41 @@ static int uhci_interrupt_in_stop(uint32_t handle) {
     endpoint->state = USB_EP_FREE;
 
 out:
-    __sync_lock_release(&g_sched_busy);
+    __sync_lock_release(&hc->sched_busy);
     return rc;
 }
 
-static int uhci_enable_port(int port) {
-    if (port < 0 || port >= g_uhci_ports) {
+static int uhci_enable_port(uhci_hc_t *hc, int port) {
+    if (port < 0 || port >= hc->ports) {
         return -enotfound;
     }
 
     uint16_t reg = PORTSC1 + (uint16_t)(port * 2);
-    uint16_t portsc = uhci_read16(reg);
+    uint16_t portsc = uhci_read16(hc, reg);
     if (portsc == 0xFFFF || !(portsc & 0x0001)) {
         return -enotfound;
     }
 
     /* UHCI port change bits are write-one-to-clear. */
-    uhci_write16(reg, (uint16_t)(0x0200 | (portsc & 0x0002) |
+    uhci_write16(hc, reg, (uint16_t)(0x0200 | (portsc & 0x0002) |
                                  (portsc & 0x0008)));
     if (uhci_wait_ms(50) != esuccess) {
         return -etimeout;
     }
-    uhci_write16(reg, (uint16_t)(0x0002 | 0x0008));
+    uhci_write16(hc, reg, (uint16_t)(0x0002 | 0x0008));
     if (uhci_wait_ms(10) != esuccess) {
         return -etimeout;
     }
 
-    portsc = uhci_read16(reg);
+    portsc = uhci_read16(hc, reg);
     if (portsc == 0xFFFF || !(portsc & 0x0001)) {
         return -enotfound;
     }
-    uhci_write16(reg, 0x0004 | 0x0002 | 0x0008);
-    (void)uhci_read16(reg);
+    uhci_write16(hc, reg, 0x0004 | 0x0002 | 0x0008);
+    (void)uhci_read16(hc, reg);
 
     /* Poll until Device Enable bit reads back as set */
-    if (uhci_wait_reg16(reg, 1u << 2, 1u << 2, 100) != esuccess) {
+    if (uhci_wait_reg16(hc, reg, 1u << 2, 1u << 2, 100) != esuccess) {
         kprint("[UHCI]: Device Timeout.\n");
         kprint("[UHCI]:  Is the UHCI Device faulty?\n");
         return -etimeout;
@@ -747,11 +763,11 @@ static int uhci_enable_port(int port) {
     return esuccess;
 }
 
-static int uhci_get_port_low_speed(int port) {
-    if (port < 0 || port >= g_uhci_ports) {
+static int uhci_get_port_low_speed(uhci_hc_t *hc, int port) {
+    if (port < 0 || port >= hc->ports) {
         return 0;
     }
-    return (uhci_read16(PORTSC1 + (uint16_t)(port * 2)) & (1u << 8)) != 0;
+    return (uhci_read16(hc, PORTSC1 + (uint16_t)(port * 2)) & (1u << 8)) != 0;
 }
 
 #define UHCI_TD_PHYS(base, i) \
@@ -763,7 +779,7 @@ static int uhci_get_port_low_speed(int port) {
  * inspected individually; IN data TDs set SPD so a short packet stops the
  * queue, and software then moves the QH on to the status TD.
  */
-static int uhci_control_locked(uint8_t device_address, int low_speed,
+static int uhci_control_locked(uhci_hc_t *hc, uint8_t device_address, int low_speed,
                                uint8_t mps, usb_setup_packet_t packet,
                                void *buffer, size_t buffer_len) {
     int result = esuccess;
@@ -829,7 +845,7 @@ static int uhci_control_locked(uint8_t device_address, int low_speed,
     status_td->nextDescriptor = UHCI_LINK_T;
 
     __sync_synchronize();
-    g_ctl_qh->ptrVertical = UHCI_TD_PHYS(pool_phys, 0);
+    hc->ctl_qh->ptrVertical = UHCI_TD_PHYS(pool_phys, 0);
     linked = 1;
 
     int timed_out = 0;
@@ -860,14 +876,14 @@ static int uhci_control_locked(uint8_t device_address, int low_speed,
                 if (uhci_td_actlen(v) < expected) {
                     /* Short packet: the HC parked the queue on this TD.
                      * Skip the remaining data TDs and run the status stage. */
-                    g_ctl_qh->ptrVertical =
+                    hc->ctl_qh->ptrVertical =
                         UHCI_TD_PHYS(pool_phys, data_count + 1);
                     short_fixed = 1;
                     break;
                 }
             }
         }
-        if (stop || g_unhealthy) {
+        if (stop || hc->unhealthy) {
             break;
         }
         if (uhci_deadline_check(&dl)) {
@@ -882,13 +898,13 @@ static int uhci_control_locked(uint8_t device_address, int low_speed,
      * so it cannot still be executing it. The controller keeps running,
      * so interrupt polling is not disturbed.
      */
-    g_ctl_qh->ptrVertical = UHCI_LINK_T;
+    hc->ctl_qh->ptrVertical = UHCI_LINK_T;
     __sync_synchronize();
-    if (uhci_wait_frames(2) != esuccess) {
+    if (uhci_wait_frames(hc, 2) != esuccess) {
         kprint("[UHCI]:  Frame counter stalled; stopping controller.\n");
-        g_unhealthy = 1;
-        g_ready = 0;
-        if (uhci_hw_halt() != esuccess) {
+        hc->unhealthy = 1;
+        hc->ready = 0;
+        if (uhci_hw_halt(hc) != esuccess) {
             kprint("[UHCI]:  Controller did not halt; retaining DMA.\n");
             release = 0;
         }
@@ -899,7 +915,7 @@ static int uhci_control_locked(uint8_t device_address, int low_speed,
 
     /* Inspect every stage independently, in transfer order. */
     size_t total = 0;
-    if (g_unhealthy) {
+    if (hc->unhealthy) {
         result = -ehalted;
     } else {
         uint32_t v = setup_td->Status;
@@ -953,7 +969,7 @@ out:
     return result;
 }
 
-static int uhci_send_setup_packet(uint8_t device_address,
+static int uhci_send_setup_packet(uhci_hc_t *hc, uint8_t device_address,
                                   int low_speed,
                                   uint8_t endpoint_max_packet,
                                   usb_setup_packet_t packet, void *buffer,
@@ -966,28 +982,28 @@ static int uhci_send_setup_packet(uint8_t device_address,
         packet.Length != buffer_len) {
         return -egeneral;
     }
-    if (!g_ready || g_unhealthy) {
+    if (!hc->ready || hc->unhealthy) {
         return -ehalted;
     }
-    if (__sync_lock_test_and_set(&g_ctl_busy, 1)) {
+    if (__sync_lock_test_and_set(&hc->ctl_busy, 1)) {
         return -ebusy;
     }
-    int result = uhci_control_locked(device_address, low_speed,
+    int result = uhci_control_locked(hc, device_address, low_speed,
                                      endpoint_max_packet, packet, buffer,
                                      buffer_len);
-    __sync_lock_release(&g_ctl_busy);
+    __sync_lock_release(&hc->ctl_busy);
     return result;
 }
 
-static int uhci_get_port_count(void) {
-    return g_uhci_ports;
+static int uhci_get_port_count(uhci_hc_t *hc) {
+    return hc->ports;
 }
 
-static int uhci_get_port_connected(int port) {
-    if (port < 0 || port >= g_uhci_ports) {
+static int uhci_get_port_connected(uhci_hc_t *hc, int port) {
+    if (port < 0 || port >= hc->ports) {
         return pdisconnected;
     }
-    uint16_t portsc1 = uhci_read16(PORTSC1 + (port * 2));
+    uint16_t portsc1 = uhci_read16(hc, PORTSC1 + (port * 2));
 
     if (portsc1 != 0xFFFF && (portsc1 & 0x01)) {
         return pconnected;
@@ -996,221 +1012,299 @@ static int uhci_get_port_connected(int port) {
     return pdisconnected;
 }
 
-/* Entry */
-int sqrm_module_init(const sqrm_kernel_api_t *api) {
+/* ---- Service front ends (controller index -> context) ---- */
 
-    if (!api || !api->pci_get_device_count || !api->pci_get_device ||
-        !api->pci_enable_io_space || !api->pci_enable_bus_mastering ||
-        !api->pci_cfg_read32 || !api->pci_cfg_write32 ||
-        !api->inw || !api->inl || !api->outw || !api->outl ||
-        !api->dma_alloc || !api->dma_free || !api->sqrm_service_register ||
-        !api->get_system_ticks || !api->ticks_to_ms ||
-        !api->register_shared_irq) {
-        return -egeneral;
-    }
+static uhci_hc_t *uhci_get(int index) {
+    return (index >= 0 && index < g_hc_count) ? &g_hcs[index] : NULL;
+}
 
-    g_api = api;
+static int api_controller_count(void) { return g_hc_count; }
 
-    kprint("[UHCI]:  Start.\n");
+static int api_send_control(int index, uint8_t address, int low_speed,
+                            uint8_t max_packet, usb_setup_packet_t packet,
+                            void *buffer, size_t buffer_len) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_send_setup_packet(hc, address, low_speed, max_packet, packet,
+                       buffer, buffer_len)
+              : -enotfound;
+}
 
-    /* find the UHCI PCI device */
+static int api_get_port_count(int index) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_get_port_count(hc) : 0;
+}
 
-    int index = 0;
-    int max = 0;
+static int api_get_port_connected(int index, int port) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_get_port_connected(hc, port) : pdisconnected;
+}
 
-    max = api->pci_get_device_count();
+static int api_get_port_low_speed(int index, int port) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_get_port_low_speed(hc, port) : 0;
+}
 
-    while (index < max) {
-        pci_device_t *randdev = api->pci_get_device(index);
+static int api_enable_port(int index, int port) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_enable_port(hc, port) : -enotfound;
+}
 
-        if (!randdev) {
-            kprint("[UHCI]:  pci_get_device returned NULL.in this index\n");
-            break;
-        }
-        
-        if (randdev->class_code == 0x0C && randdev->subclass == 0x03 && randdev->prog_if == 0x00) {
-            kprint("[UHCI]:  Found UHCI controller.\n");
-            g_uhci_dev = randdev;
-            break;
-        }
-        index++;
-    }
+static int api_interrupt_in_start(int index, uint8_t address, int low_speed,
+                                  uint8_t endpoint, uint8_t max_packet,
+                                  uint8_t interval, uuhci_interrupt_callback_t callback,
+                                  void *context, uint32_t *handle) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_interrupt_in_start(hc, address, low_speed, endpoint, max_packet,
+                        interval, callback, context, handle)
+              : -enotfound;
+}
 
-    if (!g_uhci_dev) {
-        kprint("[UHCI]:  No UHCI controller found.\n");
-        return -enotfound;
-    }
+static int api_interrupt_in_stop(int index, uint32_t handle) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_interrupt_in_stop(hc, handle) : -enotfound;
+}
 
+static int api_interrupt_in_bind_port(int index, uint32_t handle,
+                                      uint8_t port) {
+    uhci_hc_t *hc = uhci_get(index);
+    return hc ? uhci_interrupt_in_bind_port(handle, port) : -enotfound;
+}
+
+/* ---- Entry ---- */
+
+/* Brings up the controller in hc->dev. */
+static int uhci_init_controller(uhci_hc_t *hc, const sqrm_kernel_api_t *api) {
     /* allow I/O access and bus mastering, then confirm both took effect */
-    api->pci_enable_io_space(g_uhci_dev);
-    api->pci_enable_bus_mastering(g_uhci_dev);
+    api->pci_enable_io_space(hc->dev);
+    api->pci_enable_bus_mastering(hc->dev);
     uint32_t pci_cmd = api->pci_cfg_read32(
-        g_uhci_dev->bus, g_uhci_dev->device, g_uhci_dev->function, 0x04) &
+        hc->dev->bus, hc->dev->device, hc->dev->function, 0x04) &
         0xFFFFu;
     if ((pci_cmd & 0x5u) != 0x5u) {
         kprint("[UHCI]:  PCI I/O space/bus mastering not enabled.\n");
-        g_uhci_dev = NULL;
         return -egeneral;
     }
 
-    if (g_uhci_dev->bar_type[4] != 1) {
+    if (hc->dev->bar_type[4] != 1) {
         kprint("[UHCI]:  BAR4 is not I/O space?!\n");
-        g_uhci_dev = NULL;
         return -ebarnotio;
     }
-    g_uhci_io_base = (uint16_t)(g_uhci_dev->bar[4] & 0xFFFCu);
-    if (!g_uhci_io_base) {
+    hc->io_base = (uint16_t)(hc->dev->bar[4] & 0xFFFCu);
+    if (!hc->io_base) {
         kprint("[UHCI]:  BAR4 is empty.\n");
-        g_uhci_dev = NULL;
         return -ebarnotio;
     }
 
     int rc = esuccess;
 
-    uhci_write16(USBINTR, 0);
-    (void)uhci_read16(USBINTR);
-    uhci_write16(USBSTS, 0x001F);
+    uhci_write16(hc, USBINTR, 0);
+    (void)uhci_read16(hc, USBINTR);
+    uhci_write16(hc, USBSTS, 0x001F);
 
     uint32_t legacy = api->pci_cfg_read32(
-        g_uhci_dev->bus, g_uhci_dev->device,
-        g_uhci_dev->function, 0xC0);
-    api->pci_cfg_write32(g_uhci_dev->bus, g_uhci_dev->device,
-                         g_uhci_dev->function, 0xC0,
+        hc->dev->bus, hc->dev->device,
+        hc->dev->function, 0xC0);
+    api->pci_cfg_write32(hc->dev->bus, hc->dev->device,
+                         hc->dev->function, 0xC0,
                          (legacy & 0xFFFF0000u) | 0x2000u);
-    (void)api->pci_cfg_read32(g_uhci_dev->bus, g_uhci_dev->device,
-                              g_uhci_dev->function, 0xC0);
+    (void)api->pci_cfg_read32(hc->dev->bus, hc->dev->device,
+                              hc->dev->function, 0xC0);
 
-    uhci_write16(USBCMD, 0x02); 
-    if (uhci_wait_reg16(USBCMD, 1u << 1, 0, 100) != esuccess) {
+    uhci_write16(hc, USBCMD, 0x02); 
+    if (uhci_wait_reg16(hc, USBCMD, 1u << 1, 0, 100) != esuccess) {
         kprint("[UHCI]:  HCRESET timed out.\n");
-        g_uhci_dev = NULL;
         return -etimeout;
     }
     kprint("[UHCI]:  HCRESET done! \n");
 
-    uhci_write16(USBCMD, 0x04);
+    uhci_write16(hc, USBCMD, 0x04);
     /* Global reset must be asserted for at least 10 ms. sleep_ms is not
      * used here: it has been unreliable at this point of boot. */
     if (uhci_wait_ms(10) != esuccess) {
         kprint("[UHCI]:  Timer stalled during GRESET.\n");
-        uhci_write16(USBCMD, 0x00);
-        g_uhci_dev = NULL;
+        uhci_write16(hc, USBCMD, 0x00);
         return -etimeout;
     }
-    uhci_write16(USBCMD, 0x00);
+    uhci_write16(hc, USBCMD, 0x00);
     kprint("[UHCI]:  GRESET done! \n");
 
     /* Frame list and the permanent control QH */
-    if (uhci_dma_alloc(&g_frame_buf, 1024 * sizeof(uint32_t), 4096) !=
+    if (uhci_dma_alloc(&hc->frame_buf, 1024 * sizeof(uint32_t), 4096) !=
             esuccess ||
-        uhci_dma_alloc(&g_ctl_qh_buf, sizeof(uhci_qh_t), 16) != esuccess) {
+        uhci_dma_alloc(&hc->ctl_qh_buf, sizeof(uhci_qh_t), 16) != esuccess) {
         kprint("[UHCI]:  Failed to allocate schedule memory.\n");
         rc = -eallocfail;
         goto fail_dma;
     }
-    if (g_frame_buf.phys & 0xFFFu) {
+    if (hc->frame_buf.phys & 0xFFFu) {
         kprint("[UHCI]:  Frame list is not 4 KiB aligned.\n");
         rc = -eallocfail;
         goto fail_dma;
     }
 
-    g_frame_list = (uint32_t *)g_frame_buf.virt;
-    g_ctl_qh = (uhci_qh_t *)g_ctl_qh_buf.virt;
-    g_ctl_qh->ptrHorizontal = UHCI_LINK_T;
-    g_ctl_qh->ptrVertical = UHCI_LINK_T;
-    g_order_n = 0;
-    uhci_refresh_frames();
+    hc->frame_list = (uint32_t *)hc->frame_buf.virt;
+    hc->ctl_qh = (uhci_qh_t *)hc->ctl_qh_buf.virt;
+    hc->ctl_qh->ptrHorizontal = UHCI_LINK_T;
+    hc->ctl_qh->ptrVertical = UHCI_LINK_T;
+    hc->order_n = 0;
+    uhci_refresh_frames(hc);
 
-    uhci_write32(FRBASEADD, (uint32_t)g_frame_buf.phys);
-    (void)uhci_read32(FRBASEADD);
+    uhci_write32(hc, FRBASEADD, (uint32_t)hc->frame_buf.phys);
+    (void)uhci_read32(hc, FRBASEADD);
 
     /* Quiesce and acknowledge the controller before routing its shared IRQ. */
-    uhci_write16(USBINTR, 0);
-    (void)uhci_read16(USBINTR);
-    uhci_write16(USBSTS, 0x001F);
-    if (g_uhci_dev->interrupt_line < 16) {
+    uhci_write16(hc, USBINTR, 0);
+    (void)uhci_read16(hc, USBINTR);
+    uhci_write16(hc, USBSTS, 0x001F);
+    if (hc->dev->interrupt_line < 16) {
         int irq_rc = api->register_shared_irq(
-            g_uhci_dev->interrupt_line, uhci_irq, 0x3u);
+            hc->dev->interrupt_line, uhci_irq, 0x3u);
         if (irq_rc != 0) {
             kprint("[UHCI]:  IRQ registration failed; interrupt endpoints disabled.\n");
         } else {
-            g_irq_ok = 1;
+            hc->irq_ok = 1;
         }
     }
-    g_ready = 1;
-    if (g_irq_ok) {
-        uhci_write16(USBSTS, 0x001F);
-        (void)uhci_read16(USBSTS);
-        uhci_write16(USBINTR, (1u << 0) | (1u << 1) |
+    hc->ready = 1;
+    if (hc->irq_ok) {
+        uhci_write16(hc, USBSTS, 0x001F);
+        (void)uhci_read16(hc, USBSTS);
+        uhci_write16(hc, USBINTR, (1u << 0) | (1u << 1) |
                                (1u << 2) | (1u << 3));
-        (void)uhci_read16(USBINTR);
+        (void)uhci_read16(hc, USBINTR);
     }
 
     /* Set Frame Number to 0 */
-    uhci_write16(FRNUM, (uint16_t)0);
+    uhci_write16(hc, FRNUM, (uint16_t)0);
 
     /* Start UHCI Controller */
-    uhci_write16(USBCMD, (1 << 0) | (1 << 7));
-    (void)uhci_read16(USBCMD);
-    if (uhci_wait_reg16(USBSTS, UHCI_STS_HALTED, 0, 20) != esuccess) {
+    uhci_write16(hc, USBCMD, (1 << 0) | (1 << 7));
+    (void)uhci_read16(hc, USBCMD);
+    if (uhci_wait_reg16(hc, USBSTS, UHCI_STS_HALTED, 0, 20) != esuccess) {
         kprint("[UHCI]:  Controller did not start.\n");
         rc = -etimeout;
         goto fail_hw;
     }
 
     /* Find ports */
-    g_uhci_ports = 0;
+    hc->ports = 0;
     for (int n = 0; n < UHCI_MAX_PORTS; n++) {
-        if (uhci_read16(PORTSC1 + (n * 2)) == 0xFFFF) {
+        if (uhci_read16(hc, PORTSC1 + (n * 2)) == 0xFFFF) {
             break;
         }
-        g_uhci_ports++;
+        hc->ports++;
     }
-
-    static uuhci_hc_api_t uhci_api;
-
-    /* Providing UHCI functions to the API struct */
-    uhci_api.enable_port = uhci_enable_port;
-    uhci_api.send_control = uhci_send_setup_packet;
-    uhci_api.get_port_count = uhci_get_port_count;
-    uhci_api.get_port_connected = uhci_get_port_connected;
-    uhci_api.get_port_low_speed = uhci_get_port_low_speed;
-    uhci_api.interrupt_in_start = uhci_interrupt_in_start;
-
-    /* Register the UHCI Hardware Controller API */
-    if (api->sqrm_service_register("uuhci_hc", &uhci_api,
-                                   sizeof(uhci_api)) != 0) {
-        kprint("[UHCI]:  Could not publish host controller service.\n");
-        rc = -egeneral;
-        goto fail_hw;
-    }
-
-    /* Optional endpoint-lifecycle service; USBMaster works without it. */
-    static usb_hc_endpoint_api_t uhci_ep_api;
-    uhci_ep_api.interrupt_in_stop = uhci_interrupt_in_stop;
-    uhci_ep_api.interrupt_in_bind_port = uhci_interrupt_in_bind_port;
-    if (api->sqrm_service_register("uuhci_hc_ep", &uhci_ep_api,
-                                   sizeof(uhci_ep_api)) != 0) {
-        kprint("[UHCI]:  Endpoint lifecycle service not published.\n");
-    }
-
-    /* From now on, UHCI driver is done, the USBMASTER will handle all USB specific stuff */
 
     return esuccess;
 
 fail_hw:
-    /* The shared IRQ line cannot be unregistered; g_ready gates the
+    /* The shared IRQ line cannot be unregistered; hc->ready gates the
      * handler so it stays inert once the HC and DMA are torn down. */
-    g_ready = 0;
-    if (uhci_hw_halt() != esuccess) {
+    hc->ready = 0;
+    if (uhci_hw_halt(hc) != esuccess) {
         kprint("[UHCI]:  Controller did not halt; retaining DMA.\n");
         return rc;
     }
 fail_dma:
-    uhci_dma_free(&g_frame_buf);
-    uhci_dma_free(&g_ctl_qh_buf);
-    g_frame_list = NULL;
-    g_ctl_qh = NULL;
-    g_uhci_dev = NULL;
-    return rc;
+    uhci_dma_free(&hc->frame_buf);
+    uhci_dma_free(&hc->ctl_qh_buf);
+    hc->frame_list = NULL;
+    hc->ctl_qh = NULL;
+        return rc;
+}
+
+int sqrm_module_init(const sqrm_kernel_api_t *api) {
+    if (!api || !api->pci_get_device_count || !api->pci_get_device ||
+        !api->pci_enable_io_space || !api->pci_enable_bus_mastering ||
+        !api->pci_cfg_read32 || !api->pci_cfg_write32 ||
+        !api->inw || !api->inl || !api->outw || !api->outl ||
+        !api->dma_alloc || !api->dma_free || !api->sqrm_service_register ||
+        !api->get_system_ticks || !api->ticks_to_ms || !api->kmalloc ||
+        !api->register_shared_irq) {
+        return -egeneral;
+    }
+
+    g_api = api;
+    kprint("[UHCI]:  Start.\n");
+
+    /* Every matching PCI function gets a slot. */
+    int max = api->pci_get_device_count();
+    int found = 0;
+    for (int i = 0; i < max; i++) {
+        pci_device_t *d = api->pci_get_device(i);
+        if (d && d->class_code == 0x0C && d->subclass == 0x03 &&
+            d->prog_if == 0x00) {
+            found++;
+        }
+    }
+    if (!found) {
+        kprint("[UHCI]:  No UHCI controller found.\n");
+        return -enotfound;
+    }
+    g_hcs = (uhci_hc_t *)api->kmalloc((size_t)found * sizeof(*g_hcs));
+    if (!g_hcs) {
+        kprint("[UHCI]:  Out of memory.\n");
+        return -eallocfail;
+    }
+    {
+        volatile uint8_t *bytes = (volatile uint8_t *)g_hcs;
+        for (size_t i = 0; i < (size_t)found * sizeof(*g_hcs); i++) bytes[i] = 0;
+    }
+    g_hc_slots = found;
+    __sync_synchronize();
+
+    /* A controller that fails is skipped; its slot goes to the next one. */
+    int last_error = -enotfound;
+    for (int i = 0; i < max && g_hc_count < g_hc_slots; i++) {
+        pci_device_t *d = api->pci_get_device(i);
+        if (!d || d->class_code != 0x0C || d->subclass != 0x03 ||
+            d->prog_if != 0x00) {
+            continue;
+        }
+        uhci_hc_t *hc = &g_hcs[g_hc_count];
+        {
+            volatile uint8_t *bytes = (volatile uint8_t *)hc;
+            for (size_t b = 0; b < sizeof(*hc); b++) bytes[b] = 0;
+        }
+        hc->dev = d;
+        kprint("[UHCI]:  Found UHCI controller.\n");
+        int rc = uhci_init_controller(hc, api);
+        if (rc == esuccess) {
+            g_hc_count++;
+        } else {
+            last_error = rc;
+            kprint("[UHCI]:  Controller failed to initialize; skipped.\n");
+        }
+    }
+    if (!g_hc_count) return last_error;
+
+    static uuhci_hc_api_t service_api;
+    service_api.controller_count = api_controller_count;
+    service_api.send_control = api_send_control;
+    service_api.get_port_count = api_get_port_count;
+    service_api.get_port_connected = api_get_port_connected;
+    service_api.get_port_low_speed = api_get_port_low_speed;
+    service_api.enable_port = api_enable_port;
+    service_api.interrupt_in_start = api_interrupt_in_start;
+
+    if (api->sqrm_service_register("uuhci_hc", &service_api,
+                                   sizeof(service_api)) != 0) {
+        kprint("[UHCI]:  Could not publish host controller service.\n");
+        for (int i = 0; i < g_hc_count; i++) {
+            g_hcs[i].ready = 0;
+            (void)uhci_hw_halt(&g_hcs[i]);
+        }
+        return -egeneral;
+    }
+
+    /* Optional endpoint-lifecycle service; USBMaster works without it. */
+    static usb_hc_endpoint_api_t ep_api;
+    ep_api.interrupt_in_stop = api_interrupt_in_stop;
+    ep_api.interrupt_in_bind_port = api_interrupt_in_bind_port;
+    if (api->sqrm_service_register("uuhci_hc_ep", &ep_api,
+                                   sizeof(ep_api)) != 0) {
+        kprint("[UHCI]:  Endpoint lifecycle service not published.\n");
+    }
+    kprint("[UHCI]:  Ready.\n");
+    return esuccess;
 }

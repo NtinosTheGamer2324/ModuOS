@@ -29,9 +29,6 @@
  */
 
 static const sqrm_kernel_api_t *g_api;
-static pci_device_t *g_dev;
-static volatile uint32_t *g_regs;
-static int g_ports;
 
 SQRM_DEFINE_MODULE_V2(SQRM_TYPE_USB, "ohci", 1, 0, 0, NULL);
 
@@ -138,23 +135,33 @@ typedef struct {
     ohci_td_t *volatile td;
 } ohci_known_td_t;
 
-static dma_buffer_t g_hcca_buf, g_ctl_ed_buf, g_ctl_tail_buf;
-static ohci_int_ep_t g_int_eps[OHCI_MAX_INT_EPS];
-static int g_order[OHCI_MAX_INT_EPS]; /* slots, period descending */
-static int g_order_n;
-static uint32_t g_bw_used;
-static usb_rq_t g_rq;                 /* completed reports */
-static volatile int g_sched_busy;     /* serializes start/stop */
-static volatile int g_in_drain;       /* callbacks are running */
-static volatile int g_irq_active;     /* IRQ handler is inside its body */
-static int g_irq_ok;
-static ohci_known_td_t g_ctl_known[3];
-static volatile int g_ready;      /* IRQ handler/API may touch hardware */
-static volatile int g_unhealthy;  /* fail-stop: no new transfers */
-static volatile int g_ctl_busy;   /* serializes the single control ED */
+/* Everything belonging to one controller. */
+typedef struct {
+    pci_device_t *dev;
+    volatile uint32_t *regs;
+    int ports;
+    dma_buffer_t hcca_buf, ctl_ed_buf, ctl_tail_buf;
+    ohci_int_ep_t int_eps[OHCI_MAX_INT_EPS];
+    int order[OHCI_MAX_INT_EPS];  /* slots, period descending */
+    int order_n;
+    uint32_t bw_used;
+    usb_rq_t rq;                  /* completed reports */
+    volatile int sched_busy;      /* serializes start/stop */
+    volatile int in_drain;        /* callbacks are running */
+    volatile int irq_active;      /* IRQ handler is inside its body */
+    int irq_ok;
+    ohci_known_td_t ctl_known[3];
+    volatile int ready;           /* IRQ handler/API may touch hardware */
+    volatile int unhealthy;       /* fail-stop: no new transfers */
+    volatile int ctl_busy;        /* serializes the single control ED */
+} ohci_ctrl_t;
 
-static uint32_t rd(int r) { return g_regs[r]; }
-static void wr(int r, uint32_t v) { g_regs[r] = v; }
+static ohci_ctrl_t *g_hcs;     /* one slot per matching PCI function */
+static int g_hc_slots;   /* slots allocated */
+static int g_hc_count;   /* controllers that initialized */
+
+static uint32_t rd(ohci_ctrl_t *hc, int r) { return hc->regs[r]; }
+static void wr(ohci_ctrl_t *hc, int r, uint32_t v) { hc->regs[r] = v; }
 
 static void *memcpy(void *d, const void *s, size_t n) {
     unsigned char *dd = d; const unsigned char *ss = s;
@@ -204,11 +211,11 @@ static int wait_ms(uint64_t ms) {
     return r == 1 ? esuccess : -etimeout;
 }
 
-static int wait_reg(int reg, uint32_t mask, uint32_t value, uint64_t ms) {
+static int wait_reg(ohci_ctrl_t *hc, int reg, uint32_t mask, uint32_t value, uint64_t ms) {
     ohci_deadline_t d;
     deadline_start(&d, ms);
     for (;;) {
-        if ((rd(reg) & mask) == value) return esuccess;
+        if ((rd(hc, reg) & mask) == value) return esuccess;
         if (deadline_check(&d)) return -etimeout;
     }
 }
@@ -295,13 +302,13 @@ static int ohci_cc_error(uint32_t cc) {
  * list or touches the HCCA. Returns esuccess once the state change is
  * observed and at least one frame has passed.
  */
-static int ohci_hw_stop(void) {
-    wr(HcInterruptDisable, 0xFFFFFFFFu);
-    uint32_t ctl = rd(HcControl);
+static int ohci_hw_stop(ohci_ctrl_t *hc) {
+    wr(hc, HcInterruptDisable, 0xFFFFFFFFu);
+    uint32_t ctl = rd(hc, HcControl);
     ctl &= ~(CTL_PLE | CTL_CLE | CTL_BLE | CTL_HCFS_MASK);
-    wr(HcControl, ctl | CTL_HCFS_RESET);
-    (void)rd(HcControl);
-    if ((rd(HcControl) & CTL_HCFS_MASK) != CTL_HCFS_RESET) {
+    wr(hc, HcControl, ctl | CTL_HCFS_RESET);
+    (void)rd(hc, HcControl);
+    if ((rd(hc, HcControl) & CTL_HCFS_MASK) != CTL_HCFS_RESET) {
         return -etimeout;
     }
     return wait_ms(2);
@@ -309,7 +316,7 @@ static int ohci_hw_stop(void) {
 
 /* ---- Interrupt dispatch ---- */
 
-static void ohci_complete_ep(ohci_int_ep_t *ep, unsigned slot) {
+static void ohci_complete_ep(ohci_ctrl_t *hc, ohci_int_ep_t *ep, unsigned slot) {
     ohci_ed_t *ed = (ohci_ed_t *)ep->ed.virt;
     ohci_td_t *td = (ohci_td_t *)ep->cur->virt;
     ohci_td_t *sp = (ohci_td_t *)ep->spare->virt;
@@ -330,7 +337,7 @@ static void ohci_complete_ep(ohci_int_ep_t *ep, unsigned slot) {
         /* Copy out before the TD is re-armed: the device may overwrite
          * the buffer as soon as the next poll is queued. */
         if (len) {
-            (void)usb_rq_push(&g_rq, usb_handle_make(ep->gen, slot),
+            (void)usb_rq_push(&hc->rq, usb_handle_make(ep->gen, slot),
                               (const uint8_t *)ep->buf.virt, (uint32_t)len);
         }
     } else if (++ep->errors >= OHCI_EP_MAX_ERRORS) {
@@ -369,13 +376,13 @@ static void ohci_complete_ep(ohci_int_ep_t *ep, unsigned slot) {
  * never dereferenced); ohci_dispatch() sweeps the remainder by completion
  * code, so no completion is lost.
  */
-static void ohci_process_done(uint32_t head) {
+static void ohci_process_done(ohci_ctrl_t *hc, uint32_t head) {
     for (int guard = 0; head && guard < OHCI_DONE_WALK_MAX; guard++) {
         ohci_td_t *td = NULL;
         ohci_int_ep_t *hit = NULL;
         unsigned hit_slot = 0;
         for (int i = 0; i < OHCI_MAX_INT_EPS && !td; i++) {
-            ohci_int_ep_t *ep = &g_int_eps[i];
+            ohci_int_ep_t *ep = &hc->int_eps[i];
             if (ep->state == USB_EP_ACTIVE &&
                 (uint32_t)ep->cur->phys == head) {
                 td = (ohci_td_t *)ep->cur->virt;
@@ -384,20 +391,20 @@ static void ohci_process_done(uint32_t head) {
             }
         }
         for (int i = 0; i < 3 && !td; i++) {
-            ohci_td_t *known = g_ctl_known[i].td;
-            if (known && g_ctl_known[i].phys == head) td = known;
+            ohci_td_t *known = hc->ctl_known[i].td;
+            if (known && hc->ctl_known[i].phys == head) td = known;
         }
         if (!td) break;
         uint32_t next = td->next & ~0xFu;
-        if (hit) ohci_complete_ep(hit, hit_slot);
+        if (hit) ohci_complete_ep(hc, hit, hit_slot);
         head = next;
     }
 }
 
-static void ohci_dispatch(void) {
+static void ohci_dispatch(ohci_ctrl_t *hc) {
     for (int i = 0; i < OHCI_MAX_INT_EPS; i++) {
-        ohci_int_ep_t *ep = &g_int_eps[i];
-        if (ep->state == USB_EP_ACTIVE) ohci_complete_ep(ep, (unsigned)i);
+        ohci_int_ep_t *ep = &hc->int_eps[i];
+        if (ep->state == USB_EP_ACTIVE) ohci_complete_ep(hc, ep, (unsigned)i);
     }
 }
 
@@ -406,13 +413,13 @@ static void ohci_dispatch(void) {
  * revalidated against the endpoint generation, so a report for a stopped
  * (and possibly reused) slot is discarded.
  */
-static void ohci_drain_reports(void) {
-    if (__sync_lock_test_and_set(&g_in_drain, 1)) return;
+static void ohci_drain_reports(ohci_ctrl_t *hc) {
+    if (__sync_lock_test_and_set(&hc->in_drain, 1)) return;
     usb_rq_entry_t entry;
-    while (usb_rq_pop(&g_rq, &entry)) {
+    while (usb_rq_pop(&hc->rq, &entry)) {
         int slot = usb_handle_slot(entry.handle, OHCI_MAX_INT_EPS);
         if (slot < 0) continue;
-        ohci_int_ep_t *ep = &g_int_eps[slot];
+        ohci_int_ep_t *ep = &hc->int_eps[slot];
         if (ep->gen != usb_handle_generation(entry.handle) ||
             (ep->state != USB_EP_ACTIVE && ep->state != USB_EP_FAILED) ||
             !ep->callback) {
@@ -421,13 +428,13 @@ static void ohci_drain_reports(void) {
         ep->callback(ep->context, entry.data, (size_t)entry.length);
     }
     for (int slot = 0; slot < OHCI_MAX_INT_EPS; slot++) {
-        ohci_int_ep_t *ep = &g_int_eps[slot];
+        ohci_int_ep_t *ep = &hc->int_eps[slot];
         if (ep->state == USB_EP_FAILED && ep->fail_pending) {
             ep->fail_pending = 0;
             if (ep->callback) ep->callback(ep->context, NULL, 0);
         }
     }
-    __sync_lock_release(&g_in_drain);
+    __sync_lock_release(&hc->in_drain);
 }
 
 /*
@@ -438,9 +445,9 @@ static void ohci_drain_reports(void) {
  * unplug and replug between two looks at the port is still a different
  * device.
  */
-static void ohci_port_changed(int port) {
+static void ohci_port_changed(ohci_ctrl_t *hc, int port) {
     for (int i = 0; i < OHCI_MAX_INT_EPS; i++) {
-        ohci_int_ep_t *ep = &g_int_eps[i];
+        ohci_int_ep_t *ep = &hc->int_eps[i];
         if (ep->state != USB_EP_ACTIVE || !ep->port_bound ||
             ep->port != (uint8_t)port) {
             continue;
@@ -456,21 +463,21 @@ static void ohci_port_changed(int port) {
 
 /* Clears only the connect-change bit (write-1-to-clear), so nothing the
  * port-enable/reset code is waiting on is disturbed. */
-static void ohci_handle_port_changes(void) {
-    for (int p = 0; p < g_ports; p++) {
-        uint32_t ps = rd(HcRhPortStatus(p));
+static void ohci_handle_port_changes(ohci_ctrl_t *hc) {
+    for (int p = 0; p < hc->ports; p++) {
+        uint32_t ps = rd(hc, HcRhPortStatus(p));
         if (ps == 0xFFFFFFFFu || !(ps & PS_CSC)) continue;
-        wr(HcRhPortStatus(p), PS_CSC);
-        ohci_port_changed(p);
+        wr(hc, HcRhPortStatus(p), PS_CSC);
+        ohci_port_changed(hc, p);
     }
 }
 
-static int ohci_interrupt_in_bind_port(uint32_t handle, uint8_t port) {
+static int ohci_interrupt_in_bind_port(ohci_ctrl_t *hc, uint32_t handle, uint8_t port) {
     int slot = usb_handle_slot(handle, OHCI_MAX_INT_EPS);
     if (slot < 0) return -enotfound;
-    ohci_int_ep_t *ep = &g_int_eps[slot];
+    ohci_int_ep_t *ep = &hc->int_eps[slot];
     if (ep->gen != usb_handle_generation(handle) ||
-        ep->state != USB_EP_ACTIVE || port >= g_ports) {
+        ep->state != USB_EP_ACTIVE || port >= hc->ports) {
         return -enotfound;
     }
     ep->port = port;
@@ -478,96 +485,107 @@ static int ohci_interrupt_in_bind_port(uint32_t handle, uint8_t port) {
     ep->port_bound = 1;
     __sync_synchronize();
     /* The device may have vanished between enumeration and now. */
-    uint32_t ps = rd(HcRhPortStatus(port));
+    uint32_t ps = rd(hc, HcRhPortStatus(port));
     if (ps != 0xFFFFFFFFu && !(ps & PS_CCS)) return -edisconnect;
     return esuccess;
 }
 
-static int ohci_irq(void) {
-    if (!g_ready) return -1;
-    __sync_fetch_and_add(&g_irq_active, 1);
-    uint32_t st = rd(HcInterruptStatus);
+static int ohci_irq_one(ohci_ctrl_t *hc) {
+    if (!hc->ready) return -1;
+    __sync_fetch_and_add(&hc->irq_active, 1);
+    uint32_t st = rd(hc, HcInterruptStatus);
     if (st == 0xFFFFFFFFu) {
-        __sync_fetch_and_sub(&g_irq_active, 1);
+        __sync_fetch_and_sub(&hc->irq_active, 1);
         return -1;
     }
     st &= (INT_WDH | INT_UE | INT_RHSC);
     if (!st) {
-        __sync_fetch_and_sub(&g_irq_active, 1);
+        __sync_fetch_and_sub(&hc->irq_active, 1);
         return -1;
     }
 
     uint32_t done = 0;
     if (st & INT_WDH) {
-        ohci_hcca_t *hcca = (ohci_hcca_t *)g_hcca_buf.virt;
+        ohci_hcca_t *hcca = (ohci_hcca_t *)hc->hcca_buf.virt;
         done = hcca->done_head;
         hcca->done_head = 0;
     }
     /* The HC may not publish a new done head until WDH is cleared. */
-    wr(HcInterruptStatus, st);
+    wr(hc, HcInterruptStatus, st);
 
     if (st & INT_UE) {
-        g_unhealthy = 1;
+        hc->unhealthy = 1;
         kprint("[OHCI]:  Unrecoverable error; controller marked unhealthy.\n");
     }
     if (st & INT_WDH) {
         /* Bit 0 of the done head only reports other pending interrupts. */
-        ohci_process_done(done & ~0xFu);
-        ohci_dispatch();
+        ohci_process_done(hc, done & ~0xFu);
+        ohci_dispatch(hc);
     }
     if (st & INT_RHSC) {
-        ohci_handle_port_changes();
+        ohci_handle_port_changes(hc);
     }
     if (st & (INT_WDH | INT_RHSC)) {
-        ohci_drain_reports();
+        ohci_drain_reports(hc);
     }
-    __sync_fetch_and_sub(&g_irq_active, 1);
+    __sync_fetch_and_sub(&hc->irq_active, 1);
     return 0;
+}
+
+/* The kernel passes no context and dedups identical handlers, so one handler
+ * per driver serves every controller, on whichever lines they use. Slots that
+ * are not ready are skipped inside ohci_irq_one(). */
+static int ohci_irq(void) {
+    int result = -1;
+    for (int i = 0; i < g_hc_slots; i++) {
+        if (ohci_irq_one(&g_hcs[i]) == 0) result = 0;
+    }
+    return result;
 }
 
 /* ---- Root hub ---- */
 
-static int ohci_get_port_count(void) { return g_ports; }
+static int ohci_get_port_count(ohci_ctrl_t *hc) { return hc->ports; }
 
-static int ohci_get_port_connected(int port) {
-    if (port < 0 || port >= g_ports) return pdisconnected;
-    uint32_t ps = rd(HcRhPortStatus(port));
+static int ohci_get_port_connected(ohci_ctrl_t *hc, int port) {
+    if (port < 0 || port >= hc->ports) return pdisconnected;
+    uint32_t ps = rd(hc, HcRhPortStatus(port));
     return (ps != 0xFFFFFFFFu && (ps & PS_CCS)) ? pconnected : pdisconnected;
 }
 
-static int ohci_get_port_low_speed(int port) {
-    if (port < 0 || port >= g_ports) return 0;
-    return (rd(HcRhPortStatus(port)) & PS_LSDA) != 0;
+static int ohci_get_port_low_speed(ohci_ctrl_t *hc, int port) {
+    if (port < 0 || port >= hc->ports) return 0;
+    return (rd(hc, HcRhPortStatus(port)) & PS_LSDA) != 0;
 }
 
-static int ohci_enable_port(int port) {
-    if (port < 0 || port >= g_ports) return -enotfound;
-    uint32_t ps = rd(HcRhPortStatus(port));
+static int ohci_enable_port(ohci_ctrl_t *hc, int port) {
+    if (port < 0 || port >= hc->ports) return -enotfound;
+    uint32_t ps = rd(hc, HcRhPortStatus(port));
     if (ps == 0xFFFFFFFFu || !(ps & PS_CCS)) return -enotfound;
 
     /* Clear change bits, then reset the port (reset also enables it). */
-    wr(HcRhPortStatus(port), PS_CHANGE_MASK);
-    wr(HcRhPortStatus(port), PS_PRS);
+    wr(hc, HcRhPortStatus(port), PS_CHANGE_MASK);
+    wr(hc, HcRhPortStatus(port), PS_PRS);
 
     ohci_deadline_t dl;
     deadline_start(&dl, 100);
     for (;;) {
-        ps = rd(HcRhPortStatus(port));
+        ps = rd(hc, HcRhPortStatus(port));
         if (ps & PS_PRSC) break;
         if (deadline_check(&dl)) {
             kprint("[OHCI]: Port reset timeout.\n");
             return -etimeout;
         }
     }
-    wr(HcRhPortStatus(port), PS_PRSC);
+    wr(hc, HcRhPortStatus(port), PS_PRSC);
     if (wait_ms(10) != esuccess) return -etimeout; /* reset recovery */
 
-    ps = rd(HcRhPortStatus(port));
+    ps = rd(hc, HcRhPortStatus(port));
     if (!(ps & PS_CCS)) return -enotfound;
     if (!(ps & PS_PES)) {
-        wr(HcRhPortStatus(port), PS_PES);
+        wr(hc, HcRhPortStatus(port), PS_PES);
         if (wait_ms(2) != esuccess) return -etimeout;
-        if (!(rd(HcRhPortStatus(port)) & PS_PES)) {
+        if (!(rd(hc, HcRhPortStatus(port)) & PS_PES)) {
             kprint("[OHCI]: Port did not enable.\n");
             return -etimeout;
         }
@@ -582,27 +600,27 @@ static int ohci_enable_port(int port) {
  * once SKIP is set, the HC will not start a new transaction on the ED
  * after the next frame boundary (SOF). Only then are head/tail rewritten.
  */
-static int ohci_control_quiesce(ohci_ed_t *ed) {
+static int ohci_control_quiesce(ohci_ctrl_t *hc, ohci_ed_t *ed) {
     ed->flags |= ED_SKIP;
     __sync_synchronize();
-    wr(HcInterruptStatus, INT_SF);
-    (void)rd(HcInterruptStatus);
-    if (wait_reg(HcInterruptStatus, INT_SF, INT_SF, 5) != esuccess) {
+    wr(hc, HcInterruptStatus, INT_SF);
+    (void)rd(hc, HcInterruptStatus);
+    if (wait_reg(hc, HcInterruptStatus, INT_SF, INT_SF, 5) != esuccess) {
         return -etimeout;
     }
-    wr(HcInterruptStatus, INT_SF);
+    wr(hc, HcInterruptStatus, INT_SF);
     ed->headp = ed->tailp;
     __sync_synchronize();
     return esuccess;
 }
 
-static int ohci_control_locked(uint8_t addr, int low_speed,
+static int ohci_control_locked(ohci_ctrl_t *hc, uint8_t addr, int low_speed,
                                uint8_t max_packet, usb_setup_packet_t packet,
                                void *buffer, size_t buffer_len) {
     int result = esuccess;
     int direction_in = (packet.RequestType & USB_DIR_IN) != 0;
     dma_buffer_t buf = {0}, setup_td = {0}, data_td = {0}, status_td = {0};
-    ohci_ed_t *ed = (ohci_ed_t *)g_ctl_ed_buf.virt;
+    ohci_ed_t *ed = (ohci_ed_t *)hc->ctl_ed_buf.virt;
     int linked = 0;
     int timed_out = 0;
     int release = 1; /* free DMA on exit; cleared if the HC may still use it */
@@ -620,7 +638,7 @@ static int ohci_control_locked(uint8_t addr, int low_speed,
         memcpy((uint8_t *)buf.virt + 8, buffer, buffer_len);
     }
     uint32_t bp = (uint32_t)buf.phys;
-    uint32_t tail = (uint32_t)g_ctl_tail_buf.phys;
+    uint32_t tail = (uint32_t)hc->ctl_tail_buf.phys;
 
     ohci_td_t *s = (ohci_td_t *)setup_td.virt;
     ohci_td_t *d = (ohci_td_t *)data_td.virt;
@@ -646,12 +664,12 @@ static int ohci_control_locked(uint8_t addr, int low_speed,
                 (uint32_t)status_td.phys);
     }
 
-    g_ctl_known[0].phys = (uint32_t)setup_td.phys;
-    g_ctl_known[0].td = s;
-    g_ctl_known[1].phys = buffer_len ? (uint32_t)data_td.phys : 0;
-    g_ctl_known[1].td = buffer_len ? d : NULL;
-    g_ctl_known[2].phys = (uint32_t)status_td.phys;
-    g_ctl_known[2].td = st;
+    hc->ctl_known[0].phys = (uint32_t)setup_td.phys;
+    hc->ctl_known[0].td = s;
+    hc->ctl_known[1].phys = buffer_len ? (uint32_t)data_td.phys : 0;
+    hc->ctl_known[1].td = buffer_len ? d : NULL;
+    hc->ctl_known[2].phys = (uint32_t)status_td.phys;
+    hc->ctl_known[2].td = st;
 
     /* Program the (currently skipped) control ED */
     ed->flags = ED_FA(addr) | ED_EN(0) | (low_speed ? ED_LOW : 0) |
@@ -662,7 +680,7 @@ static int ohci_control_locked(uint8_t addr, int low_speed,
     ed->flags &= ~ED_SKIP;
     linked = 1;
     __sync_synchronize();
-    wr(HcCommandStatus, CMD_CLF);
+    wr(hc, HcCommandStatus, CMD_CLF);
 
     ohci_deadline_t dl;
     deadline_start(&dl, 500);
@@ -677,11 +695,11 @@ static int ohci_control_locked(uint8_t addr, int low_speed,
     }
 
     /* TD state is only stable once the HC has left the ED. */
-    if (ohci_control_quiesce(ed) != esuccess) {
+    if (ohci_control_quiesce(hc, ed) != esuccess) {
         kprint("[OHCI]:  Control ED did not quiesce; stopping controller.\n");
-        g_unhealthy = 1;
-        g_ready = 0;
-        if (ohci_hw_stop() != esuccess) {
+        hc->unhealthy = 1;
+        hc->ready = 0;
+        if (ohci_hw_stop(hc) != esuccess) {
             kprint("[OHCI]:  Controller did not stop; retaining DMA.\n");
             release = 0;
         }
@@ -733,7 +751,7 @@ static int ohci_control_locked(uint8_t addr, int low_speed,
 out:
     (void)linked;
     if (release) {
-        for (int i = 0; i < 3; i++) g_ctl_known[i].td = NULL;
+        for (int i = 0; i < 3; i++) hc->ctl_known[i].td = NULL;
         ohci_dma_free(&buf);
         ohci_dma_free(&setup_td);
         ohci_dma_free(&data_td);
@@ -742,7 +760,7 @@ out:
     return result;
 }
 
-static int ohci_send_control(uint8_t addr, int low_speed, uint8_t max_packet,
+static int ohci_send_control(ohci_ctrl_t *hc, uint8_t addr, int low_speed, uint8_t max_packet,
                              usb_setup_packet_t packet, void *buffer,
                              size_t buffer_len) {
     if (!max_packet || max_packet > 64 || addr > 127 ||
@@ -750,11 +768,11 @@ static int ohci_send_control(uint8_t addr, int low_speed, uint8_t max_packet,
         (buffer_len && !buffer)) {
         return -egeneral;
     }
-    if (!g_ready || g_unhealthy) return -ehalted;
-    if (__sync_lock_test_and_set(&g_ctl_busy, 1)) return -ebusy;
-    int result = ohci_control_locked(addr, low_speed, max_packet, packet,
+    if (!hc->ready || hc->unhealthy) return -ehalted;
+    if (__sync_lock_test_and_set(&hc->ctl_busy, 1)) return -ebusy;
+    int result = ohci_control_locked(hc, addr, low_speed, max_packet, packet,
                                      buffer, buffer_len);
-    __sync_lock_release(&g_ctl_busy);
+    __sync_lock_release(&hc->ctl_busy);
     return result;
 }
 
@@ -766,9 +784,9 @@ static uint16_t ohci_ep_cost(uint8_t max_packet, int low_speed) {
     return (uint16_t)cost;
 }
 
-static int ohci_ep_precedes(int a, int b) {
-    if (g_int_eps[a].period != g_int_eps[b].period) {
-        return g_int_eps[a].period > g_int_eps[b].period;
+static int ohci_ep_precedes(ohci_ctrl_t *hc, int a, int b) {
+    if (hc->int_eps[a].period != hc->int_eps[b].period) {
+        return hc->int_eps[a].period > hc->int_eps[b].period;
     }
     return a < b;
 }
@@ -779,12 +797,12 @@ static int ohci_ep_precedes(int a, int b) {
  * Each store is one aligned 32-bit write, so the HC sees an old or new
  * (equally valid) chain.
  */
-static void ohci_refresh_int_table(void) {
-    ohci_hcca_t *hcca = (ohci_hcca_t *)g_hcca_buf.virt;
+static void ohci_refresh_int_table(ohci_ctrl_t *hc) {
+    ohci_hcca_t *hcca = (ohci_hcca_t *)hc->hcca_buf.virt;
     for (int i = 0; i < 32; i++) {
         uint32_t link = 0;
-        for (int k = 0; k < g_order_n; k++) {
-            const ohci_int_ep_t *ep = &g_int_eps[g_order[k]];
+        for (int k = 0; k < hc->order_n; k++) {
+            const ohci_int_ep_t *ep = &hc->int_eps[hc->order[k]];
             if ((i % ep->period) == 0) {
                 link = (uint32_t)ep->ed.phys;
                 break;
@@ -795,92 +813,92 @@ static void ohci_refresh_int_table(void) {
     __sync_synchronize();
 }
 
-static void ohci_list_insert(int slot) {
+static void ohci_list_insert(ohci_ctrl_t *hc, int slot) {
     int pos = 0;
-    while (pos < g_order_n && ohci_ep_precedes(g_order[pos], slot)) pos++;
-    ohci_ed_t *ed = (ohci_ed_t *)g_int_eps[slot].ed.virt;
-    ed->next = pos < g_order_n ? (uint32_t)g_int_eps[g_order[pos]].ed.phys : 0;
+    while (pos < hc->order_n && ohci_ep_precedes(hc, hc->order[pos], slot)) pos++;
+    ohci_ed_t *ed = (ohci_ed_t *)hc->int_eps[slot].ed.virt;
+    ed->next = pos < hc->order_n ? (uint32_t)hc->int_eps[hc->order[pos]].ed.phys : 0;
     __sync_synchronize();
-    for (int i = g_order_n; i > pos; i--) g_order[i] = g_order[i - 1];
-    g_order[pos] = slot;
-    g_order_n++;
+    for (int i = hc->order_n; i > pos; i--) hc->order[i] = hc->order[i - 1];
+    hc->order[pos] = slot;
+    hc->order_n++;
     if (pos > 0) {
-        ((ohci_ed_t *)g_int_eps[g_order[pos - 1]].ed.virt)->next =
-            (uint32_t)g_int_eps[slot].ed.phys;
+        ((ohci_ed_t *)hc->int_eps[hc->order[pos - 1]].ed.virt)->next =
+            (uint32_t)hc->int_eps[slot].ed.phys;
     }
     __sync_synchronize();
-    ohci_refresh_int_table();
+    ohci_refresh_int_table(hc);
 }
 
 /* The removed ED keeps its own NextED so an HC already inside it can
  * finish the walk. */
-static void ohci_list_remove(int slot) {
+static void ohci_list_remove(ohci_ctrl_t *hc, int slot) {
     int pos = -1;
-    for (int i = 0; i < g_order_n; i++) {
-        if (g_order[i] == slot) { pos = i; break; }
+    for (int i = 0; i < hc->order_n; i++) {
+        if (hc->order[i] == slot) { pos = i; break; }
     }
     if (pos < 0) return;
-    ohci_ed_t *ed = (ohci_ed_t *)g_int_eps[slot].ed.virt;
+    ohci_ed_t *ed = (ohci_ed_t *)hc->int_eps[slot].ed.virt;
     if (pos > 0) {
-        ((ohci_ed_t *)g_int_eps[g_order[pos - 1]].ed.virt)->next = ed->next;
+        ((ohci_ed_t *)hc->int_eps[hc->order[pos - 1]].ed.virt)->next = ed->next;
     }
-    for (int i = pos; i < g_order_n - 1; i++) g_order[i] = g_order[i + 1];
-    g_order_n--;
+    for (int i = pos; i < hc->order_n - 1; i++) hc->order[i] = hc->order[i + 1];
+    hc->order_n--;
     __sync_synchronize();
-    ohci_refresh_int_table();
+    ohci_refresh_int_table(hc);
 }
 
 /* Observes `count` start-of-frame events. */
-static int ohci_wait_sof(unsigned count) {
+static int ohci_wait_sof(ohci_ctrl_t *hc, unsigned count) {
     for (unsigned n = 0; n < count; n++) {
-        wr(HcInterruptStatus, INT_SF);
-        (void)rd(HcInterruptStatus);
-        if (wait_reg(HcInterruptStatus, INT_SF, INT_SF, 5) != esuccess) {
+        wr(hc, HcInterruptStatus, INT_SF);
+        (void)rd(hc, HcInterruptStatus);
+        if (wait_reg(hc, HcInterruptStatus, INT_SF, INT_SF, 5) != esuccess) {
             return -etimeout;
         }
     }
-    wr(HcInterruptStatus, INT_SF);
+    wr(hc, HcInterruptStatus, INT_SF);
     return esuccess;
 }
 
-static int ohci_wait_irq_idle(void) {
+static int ohci_wait_irq_idle(ohci_ctrl_t *hc) {
     ohci_deadline_t d;
     deadline_start(&d, 10);
-    while (g_irq_active || g_in_drain) {
+    while (hc->irq_active || hc->in_drain) {
         if (deadline_check(&d)) return -etimeout;
     }
     return esuccess;
 }
 
-static int ohci_interrupt_in_start(uint8_t addr, int low_speed,
+static int ohci_interrupt_in_start(ohci_ctrl_t *hc, uint8_t addr, int low_speed,
                                    uint8_t endpoint, uint8_t max_packet,
                                    uint8_t interval,
                                    ohci_interrupt_callback_t cb, void *ctx,
                                    uint32_t *handle) {
-    if (!g_regs || !g_ready || g_unhealthy) return -ehalted;
-    if (!g_irq_ok || !cb || !handle || addr > 127 || !endpoint ||
+    if (!hc->regs || !hc->ready || hc->unhealthy) return -ehalted;
+    if (!hc->irq_ok || !cb || !handle || addr > 127 || !endpoint ||
         endpoint > 15 || !max_packet || max_packet > 64 ||
         max_packet > USB_RQ_REPORT_MAX || !interval ||
         (low_speed && max_packet > 8)) {
         return -egeneral;
     }
-    if (__sync_lock_test_and_set(&g_sched_busy, 1)) return -ebusy;
+    if (__sync_lock_test_and_set(&hc->sched_busy, 1)) return -ebusy;
 
     int rc = esuccess;
     uint8_t period = (uint8_t)usb_period_floor_pow2(interval, 32);
     uint16_t cost = ohci_ep_cost(max_packet, low_speed);
     int slot = -1;
     for (int i = 0; i < OHCI_MAX_INT_EPS; i++) {
-        if (g_int_eps[i].state == USB_EP_FREE) { slot = i; break; }
+        if (hc->int_eps[i].state == USB_EP_FREE) { slot = i; break; }
     }
     if (slot < 0) { rc = -eallocfail; goto out; }
-    if (g_bw_used + cost > OHCI_BW_LIMIT) {
+    if (hc->bw_used + cost > OHCI_BW_LIMIT) {
         kprint("[OHCI]:  Periodic bandwidth limit reached.\n");
         rc = -eallocfail;
         goto out;
     }
 
-    ohci_int_ep_t *ep = &g_int_eps[slot];
+    ohci_int_ep_t *ep = &hc->int_eps[slot];
     if (ohci_dma_alloc(&ep->ed, sizeof(ohci_ed_t), 16) ||
         ohci_dma_alloc(&ep->td_a, sizeof(ohci_td_t), 16) ||
         ohci_dma_alloc(&ep->td_b, sizeof(ohci_td_t), 16) ||
@@ -915,13 +933,13 @@ static int ohci_interrupt_in_start(uint8_t addr, int low_speed,
     ed->next = 0;
     __sync_synchronize();
 
-    g_bw_used += cost;
+    hc->bw_used += cost;
     ep->state = USB_EP_ACTIVE;
-    ohci_list_insert(slot);
+    ohci_list_insert(hc, slot);
     *handle = usb_handle_make(ep->gen, (unsigned)slot);
 
 out:
-    __sync_lock_release(&g_sched_busy);
+    __sync_lock_release(&hc->sched_busy);
     return rc;
 }
 
@@ -932,19 +950,19 @@ out:
  * is retained and the slot is never reused. Must not be called from a
  * report callback.
  */
-static int ohci_interrupt_in_stop(uint32_t handle) {
-    if (g_in_drain) return -ebusy;
+static int ohci_interrupt_in_stop(ohci_ctrl_t *hc, uint32_t handle) {
+    if (hc->in_drain) return -ebusy;
     int slot = usb_handle_slot(handle, OHCI_MAX_INT_EPS);
     if (slot < 0) return -enotfound;
-    if (__sync_lock_test_and_set(&g_sched_busy, 1)) return -ebusy;
+    if (__sync_lock_test_and_set(&hc->sched_busy, 1)) return -ebusy;
     /* The SOF status bit is also used by control-transfer quiesce. */
-    if (__sync_lock_test_and_set(&g_ctl_busy, 1)) {
-        __sync_lock_release(&g_sched_busy);
+    if (__sync_lock_test_and_set(&hc->ctl_busy, 1)) {
+        __sync_lock_release(&hc->sched_busy);
         return -ebusy;
     }
 
     int rc = esuccess;
-    ohci_int_ep_t *ep = &g_int_eps[slot];
+    ohci_int_ep_t *ep = &hc->int_eps[slot];
     if (ep->gen != usb_handle_generation(handle) ||
         (ep->state != USB_EP_ACTIVE && ep->state != USB_EP_FAILED)) {
         rc = -enotfound;
@@ -955,26 +973,26 @@ static int ohci_interrupt_in_stop(uint32_t handle) {
     __sync_synchronize();
 
     ohci_ed_t *ed = (ohci_ed_t *)ep->ed.virt;
-    if (g_ready && !g_unhealthy) {
+    if (hc->ready && !hc->unhealthy) {
         ed->flags |= ED_SKIP;
         __sync_synchronize();
-        ohci_list_remove(slot);
-        if (ohci_wait_sof(2) != esuccess) {
+        ohci_list_remove(hc, slot);
+        if (ohci_wait_sof(hc, 2) != esuccess) {
             kprint("[OHCI]:  No frame boundary while stopping endpoint.\n");
-            g_unhealthy = 1;
-            g_ready = 0;
-            if (ohci_hw_stop() != esuccess) {
+            hc->unhealthy = 1;
+            hc->ready = 0;
+            if (ohci_hw_stop(hc) != esuccess) {
                 kprint("[OHCI]:  Controller did not stop; retaining endpoint DMA.\n");
                 rc = -ehalted;
                 goto out;
             }
         }
-    } else if (ohci_hw_stop() != esuccess) {
+    } else if (ohci_hw_stop(hc) != esuccess) {
         kprint("[OHCI]:  Controller did not stop; retaining endpoint DMA.\n");
         rc = -ehalted;
         goto out;
     }
-    if (ohci_wait_irq_idle() != esuccess) {
+    if (ohci_wait_irq_idle(hc) != esuccess) {
         kprint("[OHCI]:  IRQ handler still busy; retaining endpoint DMA.\n");
         rc = -ebusy;
         goto out;
@@ -986,7 +1004,7 @@ static int ohci_interrupt_in_stop(uint32_t handle) {
     ohci_dma_free(&ep->buf);
     ep->cur = NULL;
     ep->spare = NULL;
-    if (g_bw_used >= ep->cost) g_bw_used -= ep->cost;
+    if (hc->bw_used >= ep->cost) hc->bw_used -= ep->cost;
     ep->callback = NULL;
     ep->context = NULL;
     ep->fail_pending = 0;
@@ -995,24 +1013,220 @@ static int ohci_interrupt_in_stop(uint32_t handle) {
     ep->state = USB_EP_FREE;
 
 out:
-    __sync_lock_release(&g_ctl_busy);
-    __sync_lock_release(&g_sched_busy);
+    __sync_lock_release(&hc->ctl_busy);
+    __sync_lock_release(&hc->sched_busy);
     return rc;
 }
 
 /* ---- Entry ---- */
 
-static void ohci_free_core_dma(void) {
-    ohci_dma_free(&g_hcca_buf);
-    ohci_dma_free(&g_ctl_ed_buf);
-    ohci_dma_free(&g_ctl_tail_buf);
+static void ohci_free_core_dma(ohci_ctrl_t *hc) {
+    ohci_dma_free(&hc->hcca_buf);
+    ohci_dma_free(&hc->ctl_ed_buf);
+    ohci_dma_free(&hc->ctl_tail_buf);
 }
 
 /* Reads back the PCI command register to confirm the enables took effect. */
-static int ohci_pci_verify(const sqrm_kernel_api_t *api) {
-    uint32_t cmd = api->pci_cfg_read32(g_dev->bus, g_dev->device,
-                                       g_dev->function, 0x04) & 0xFFFFu;
+static int ohci_pci_verify(ohci_ctrl_t *hc, const sqrm_kernel_api_t *api) {
+    uint32_t cmd = api->pci_cfg_read32(hc->dev->bus, hc->dev->device,
+                                       hc->dev->function, 0x04) & 0xFFFFu;
     return ((cmd & 0x6u) == 0x6u) ? esuccess : -egeneral;
+}
+
+/* ---- Service front ends (controller index -> context) ---- */
+
+static ohci_ctrl_t *ohci_get(int index) {
+    return (index >= 0 && index < g_hc_count) ? &g_hcs[index] : NULL;
+}
+
+static int api_controller_count(void) { return g_hc_count; }
+
+static int api_send_control(int index, uint8_t address, int low_speed,
+                            uint8_t max_packet, usb_setup_packet_t packet,
+                            void *buffer, size_t buffer_len) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_send_control(hc, address, low_speed, max_packet, packet,
+                       buffer, buffer_len)
+              : -enotfound;
+}
+
+static int api_get_port_count(int index) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_get_port_count(hc) : 0;
+}
+
+static int api_get_port_connected(int index, int port) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_get_port_connected(hc, port) : pdisconnected;
+}
+
+static int api_get_port_low_speed(int index, int port) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_get_port_low_speed(hc, port) : 0;
+}
+
+static int api_enable_port(int index, int port) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_enable_port(hc, port) : -enotfound;
+}
+
+static int api_interrupt_in_start(int index, uint8_t address, int low_speed,
+                                  uint8_t endpoint, uint8_t max_packet,
+                                  uint8_t interval, ohci_interrupt_callback_t callback,
+                                  void *context, uint32_t *handle) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_interrupt_in_start(hc, address, low_speed, endpoint, max_packet,
+                        interval, callback, context, handle)
+              : -enotfound;
+}
+
+static int api_interrupt_in_stop(int index, uint32_t handle) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_interrupt_in_stop(hc, handle) : -enotfound;
+}
+
+static int api_interrupt_in_bind_port(int index, uint32_t handle,
+                                      uint8_t port) {
+    ohci_ctrl_t *hc = ohci_get(index);
+    return hc ? ohci_interrupt_in_bind_port(hc, handle, port) : -enotfound;
+}
+
+/* Brings up the controller in hc->dev. */
+static int ohci_init_controller(ohci_ctrl_t *hc, const sqrm_kernel_api_t *api) {
+    if (hc->dev->bar_type[0] != 0 || !(hc->dev->bar[0] & ~0xFu)) {
+        kprint("[OHCI]:  BAR0 is not memory space?!\n");
+        return -ebarnotio;
+    }
+    api->pci_enable_memory_space(hc->dev);
+    api->pci_enable_bus_mastering(hc->dev);
+    if (ohci_pci_verify(hc, api) != esuccess) {
+        kprint("[OHCI]:  PCI memory space/bus mastering not enabled.\n");
+        return -egeneral;
+    }
+
+    hc->regs = (volatile uint32_t *)api->ioremap(
+        (uint64_t)(hc->dev->bar[0] & ~0xFu), 0x1000);
+    if (!hc->regs) {
+        kprint("[OHCI]:  ioremap failed.\n");
+        return -egeneral;
+    }
+    uint32_t revision = rd(hc, HcRevision);
+    if (revision == 0xFFFFFFFFu || (revision & 0xFFu) != 0x10u) {
+        kprint("[OHCI]:  Unexpected HcRevision; not an OHCI 1.0 controller.\n");
+        hc->regs = NULL;
+        return -egeneral;
+    }
+
+    int rc = esuccess;
+
+    if (ohci_dma_alloc(&hc->hcca_buf, sizeof(ohci_hcca_t), 256) ||
+        ohci_dma_alloc(&hc->ctl_ed_buf, sizeof(ohci_ed_t), 16) ||
+        ohci_dma_alloc(&hc->ctl_tail_buf, sizeof(ohci_td_t), 16)) {
+        kprint("[OHCI]:  DMA allocation failed.\n");
+        rc = -eallocfail;
+        goto fail_dma;
+    }
+    ohci_ed_t *ced = (ohci_ed_t *)hc->ctl_ed_buf.virt;
+    ced->flags = ED_SKIP;
+    ced->tailp = (uint32_t)hc->ctl_tail_buf.phys;
+    ced->headp = (uint32_t)hc->ctl_tail_buf.phys;
+    ced->next = 0;
+
+    /* Take ownership from SMM/BIOS if it has the controller. Continuing
+     * while firmware still owns the HC would race it for the schedules. */
+    if (rd(hc, HcControl) & CTL_IR) {
+        wr(hc, HcInterruptEnable, INT_OC);
+        wr(hc, HcCommandStatus, CMD_OCR);
+        if (wait_reg(hc, HcControl, CTL_IR, 0, 500) != esuccess) {
+            kprint("[OHCI]:  Firmware did not release the controller.\n");
+            wr(hc, HcInterruptDisable, INT_OC);
+            rc = -etimeout;
+            goto fail_dma; /* firmware still owns the HC: leave it alone */
+        }
+    }
+    wr(hc, HcInterruptDisable, 0xFFFFFFFFu);
+
+    /* Software reset, preserving FrameInterval */
+    uint32_t fminterval = rd(hc, HcFmInterval);
+    wr(hc, HcCommandStatus, CMD_HCR);
+    if (wait_reg(hc, HcCommandStatus, CMD_HCR, 0, 50) != esuccess) {
+        kprint("[OHCI]:  HCR timed out.\n");
+        rc = -etimeout;
+        goto fail_hw;
+    }
+    /* Now in USBSUSPEND; must reach USBOPERATIONAL within 2 ms, so no
+     * allocation or logging between here and the HcControl write. */
+    if ((rd(hc, HcControl) & CTL_HCFS_MASK) != CTL_HCFS_SUSPEND) {
+        rc = -egeneral;
+        goto fail_hw;
+    }
+
+    wr(hc, HcHCCA, (uint32_t)hc->hcca_buf.phys);
+    wr(hc, HcControlHeadED, (uint32_t)hc->ctl_ed_buf.phys);
+    wr(hc, HcBulkHeadED, 0);
+
+    uint32_t fi = 0x2EDF;
+    uint32_t fit = (fminterval & 0x80000000u) ^ 0x80000000u;
+    wr(hc, HcFmInterval, fi | (((fi - 210) * 6 / 7) << 16) | fit);
+    wr(hc, HcPeriodicStart, (fi * 9) / 10);
+
+    wr(hc, HcInterruptStatus, 0xFFFFFFFFu);
+
+    ohci_hcca_t *hcca = (ohci_hcca_t *)hc->hcca_buf.virt;
+    for (int i = 0; i < 32; i++) hcca->int_table[i] = 0;
+
+    wr(hc, HcControl, CTL_HCFS_OPER | CTL_PLE | CTL_CLE | 3u /* CBSR 4:1 */);
+    (void)rd(hc, HcControl);
+    if ((rd(hc, HcControl) & CTL_HCFS_MASK) != CTL_HCFS_OPER) {
+        kprint("[OHCI]:  Controller did not enter USBOPERATIONAL.\n");
+        rc = -egeneral;
+        goto fail_hw;
+    }
+
+    /* Handler must be installed before the controller may interrupt. */
+    int irq_ok = 0;
+    if (hc->dev->interrupt_line < 16 &&
+        api->register_shared_irq(hc->dev->interrupt_line, ohci_irq, 0x3u) == 0) {
+        irq_ok = 1;
+    } else {
+        kprint("[OHCI]:  IRQ registration failed; interrupt endpoints disabled.\n");
+    }
+    hc->irq_ok = irq_ok;
+    hc->ready = 1;
+    if (irq_ok) {
+        wr(hc, HcInterruptStatus, 0xFFFFFFFFu);
+        (void)rd(hc, HcInterruptStatus);
+        wr(hc, HcInterruptEnable, INT_WDH | INT_UE | INT_RHSC | INT_MIE);
+        (void)rd(hc, HcInterruptEnable);
+    }
+
+    /* Root hub: power all ports */
+    uint32_t rha = rd(hc, HcRhDescriptorA);
+    hc->ports = (int)(rha & 0xFFu);
+    if (hc->ports > 15) hc->ports = 15;
+    wr(hc, HcRhStatus, 1u << 16); /* LPSC: set global power */
+    for (int p = 0; p < hc->ports; p++) wr(hc, HcRhPortStatus(p), PS_PPS);
+    uint32_t potpgt = (rha >> 24) & 0xFFu;
+    if (wait_ms(potpgt * 2 + 20) != esuccess) {
+        kprint("[OHCI]:  Timer stalled during port power-up.\n");
+        rc = -etimeout;
+        goto fail_hw;
+    }
+
+    return esuccess;
+
+fail_hw:
+    /* The shared IRQ line cannot be unregistered; hc->ready gates the
+     * handler so it stays inert once the HC and DMA are torn down. */
+    hc->ready = 0;
+    if (ohci_hw_stop(hc) != esuccess) {
+        kprint("[OHCI]:  Controller did not stop; retaining DMA.\n");
+        return rc;
+    }
+fail_dma:
+    ohci_free_core_dma(hc);
+    hc->regs = NULL;
+        return rc;
 }
 
 int sqrm_module_init(const sqrm_kernel_api_t *api) {
@@ -1021,190 +1235,92 @@ int sqrm_module_init(const sqrm_kernel_api_t *api) {
         !api->pci_cfg_read32 ||
         !api->ioremap || !api->dma_alloc || !api->dma_free ||
         !api->sqrm_service_register || !api->sqrm_service_get ||
-        !api->get_system_ticks || !api->ticks_to_ms ||
+        !api->get_system_ticks || !api->ticks_to_ms || !api->kmalloc ||
         !api->register_shared_irq) {
         return -egeneral;
     }
+
     g_api = api;
     kprint("[OHCI]:  Start.\n");
 
+    /* Every matching PCI function gets a slot. */
     int max = api->pci_get_device_count();
+    int found = 0;
     for (int i = 0; i < max; i++) {
         pci_device_t *d = api->pci_get_device(i);
-        if (!d) break;
-        if (d->class_code == 0x0C && d->subclass == 0x03 &&
+        if (d && d->class_code == 0x0C && d->subclass == 0x03 &&
             d->prog_if == 0x10) {
-            g_dev = d;
-            break;
+            found++;
         }
     }
-    if (!g_dev) {
+    if (!found) {
         kprint("[OHCI]:  No OHCI controller found.\n");
         return -enotfound;
     }
-    kprint("[OHCI]:  Found OHCI controller.\n");
-
-    if (g_dev->bar_type[0] != 0 || !(g_dev->bar[0] & ~0xFu)) {
-        kprint("[OHCI]:  BAR0 is not memory space?!\n");
-        g_dev = NULL;
-        return -ebarnotio;
+    g_hcs = (ohci_ctrl_t *)api->kmalloc((size_t)found * sizeof(*g_hcs));
+    if (!g_hcs) {
+        kprint("[OHCI]:  Out of memory.\n");
+        return -eallocfail;
     }
-    api->pci_enable_memory_space(g_dev);
-    api->pci_enable_bus_mastering(g_dev);
-    if (ohci_pci_verify(api) != esuccess) {
-        kprint("[OHCI]:  PCI memory space/bus mastering not enabled.\n");
-        g_dev = NULL;
-        return -egeneral;
+    {
+        volatile uint8_t *bytes = (volatile uint8_t *)g_hcs;
+        for (size_t i = 0; i < (size_t)found * sizeof(*g_hcs); i++) bytes[i] = 0;
     }
+    g_hc_slots = found;
+    __sync_synchronize();
 
-    g_regs = (volatile uint32_t *)api->ioremap(
-        (uint64_t)(g_dev->bar[0] & ~0xFu), 0x1000);
-    if (!g_regs) {
-        kprint("[OHCI]:  ioremap failed.\n");
-        g_dev = NULL;
-        return -egeneral;
-    }
-    uint32_t revision = rd(HcRevision);
-    if (revision == 0xFFFFFFFFu || (revision & 0xFFu) != 0x10u) {
-        kprint("[OHCI]:  Unexpected HcRevision; not an OHCI 1.0 controller.\n");
-        g_regs = NULL;
-        g_dev = NULL;
-        return -egeneral;
-    }
-
-    int rc = esuccess;
-
-    if (ohci_dma_alloc(&g_hcca_buf, sizeof(ohci_hcca_t), 256) ||
-        ohci_dma_alloc(&g_ctl_ed_buf, sizeof(ohci_ed_t), 16) ||
-        ohci_dma_alloc(&g_ctl_tail_buf, sizeof(ohci_td_t), 16)) {
-        kprint("[OHCI]:  DMA allocation failed.\n");
-        rc = -eallocfail;
-        goto fail_dma;
-    }
-    ohci_ed_t *ced = (ohci_ed_t *)g_ctl_ed_buf.virt;
-    ced->flags = ED_SKIP;
-    ced->tailp = (uint32_t)g_ctl_tail_buf.phys;
-    ced->headp = (uint32_t)g_ctl_tail_buf.phys;
-    ced->next = 0;
-
-    /* Take ownership from SMM/BIOS if it has the controller. Continuing
-     * while firmware still owns the HC would race it for the schedules. */
-    if (rd(HcControl) & CTL_IR) {
-        wr(HcInterruptEnable, INT_OC);
-        wr(HcCommandStatus, CMD_OCR);
-        if (wait_reg(HcControl, CTL_IR, 0, 500) != esuccess) {
-            kprint("[OHCI]:  Firmware did not release the controller.\n");
-            wr(HcInterruptDisable, INT_OC);
-            rc = -etimeout;
-            goto fail_dma; /* firmware still owns the HC: leave it alone */
+    /* A controller that fails is skipped; its slot goes to the next one. */
+    int last_error = -enotfound;
+    for (int i = 0; i < max && g_hc_count < g_hc_slots; i++) {
+        pci_device_t *d = api->pci_get_device(i);
+        if (!d || d->class_code != 0x0C || d->subclass != 0x03 ||
+            d->prog_if != 0x10) {
+            continue;
+        }
+        ohci_ctrl_t *hc = &g_hcs[g_hc_count];
+        {
+            volatile uint8_t *bytes = (volatile uint8_t *)hc;
+            for (size_t b = 0; b < sizeof(*hc); b++) bytes[b] = 0;
+        }
+        hc->dev = d;
+        kprint("[OHCI]:  Found OHCI controller.\n");
+        int rc = ohci_init_controller(hc, api);
+        if (rc == esuccess) {
+            g_hc_count++;
+        } else {
+            last_error = rc;
+            kprint("[OHCI]:  Controller failed to initialize; skipped.\n");
         }
     }
-    wr(HcInterruptDisable, 0xFFFFFFFFu);
+    if (!g_hc_count) return last_error;
 
-    /* Software reset, preserving FrameInterval */
-    uint32_t fminterval = rd(HcFmInterval);
-    wr(HcCommandStatus, CMD_HCR);
-    if (wait_reg(HcCommandStatus, CMD_HCR, 0, 50) != esuccess) {
-        kprint("[OHCI]:  HCR timed out.\n");
-        rc = -etimeout;
-        goto fail_hw;
-    }
-    /* Now in USBSUSPEND; must reach USBOPERATIONAL within 2 ms, so no
-     * allocation or logging between here and the HcControl write. */
-    if ((rd(HcControl) & CTL_HCFS_MASK) != CTL_HCFS_SUSPEND) {
-        rc = -egeneral;
-        goto fail_hw;
-    }
+    static ohci_hc_api_t service_api;
+    service_api.controller_count = api_controller_count;
+    service_api.send_control = api_send_control;
+    service_api.get_port_count = api_get_port_count;
+    service_api.get_port_connected = api_get_port_connected;
+    service_api.get_port_low_speed = api_get_port_low_speed;
+    service_api.enable_port = api_enable_port;
+    service_api.interrupt_in_start = api_interrupt_in_start;
 
-    wr(HcHCCA, (uint32_t)g_hcca_buf.phys);
-    wr(HcControlHeadED, (uint32_t)g_ctl_ed_buf.phys);
-    wr(HcBulkHeadED, 0);
-
-    uint32_t fi = 0x2EDF;
-    uint32_t fit = (fminterval & 0x80000000u) ^ 0x80000000u;
-    wr(HcFmInterval, fi | (((fi - 210) * 6 / 7) << 16) | fit);
-    wr(HcPeriodicStart, (fi * 9) / 10);
-
-    wr(HcInterruptStatus, 0xFFFFFFFFu);
-
-    ohci_hcca_t *hcca = (ohci_hcca_t *)g_hcca_buf.virt;
-    for (int i = 0; i < 32; i++) hcca->int_table[i] = 0;
-
-    wr(HcControl, CTL_HCFS_OPER | CTL_PLE | CTL_CLE | 3u /* CBSR 4:1 */);
-    (void)rd(HcControl);
-    if ((rd(HcControl) & CTL_HCFS_MASK) != CTL_HCFS_OPER) {
-        kprint("[OHCI]:  Controller did not enter USBOPERATIONAL.\n");
-        rc = -egeneral;
-        goto fail_hw;
-    }
-
-    /* Handler must be installed before the controller may interrupt. */
-    int irq_ok = 0;
-    if (g_dev->interrupt_line < 16 &&
-        api->register_shared_irq(g_dev->interrupt_line, ohci_irq, 0x3u) == 0) {
-        irq_ok = 1;
-    } else {
-        kprint("[OHCI]:  IRQ registration failed; interrupt endpoints disabled.\n");
-    }
-    g_irq_ok = irq_ok;
-    g_ready = 1;
-    if (irq_ok) {
-        wr(HcInterruptStatus, 0xFFFFFFFFu);
-        (void)rd(HcInterruptStatus);
-        wr(HcInterruptEnable, INT_WDH | INT_UE | INT_RHSC | INT_MIE);
-        (void)rd(HcInterruptEnable);
-    }
-
-    /* Root hub: power all ports */
-    uint32_t rha = rd(HcRhDescriptorA);
-    g_ports = (int)(rha & 0xFFu);
-    if (g_ports > 15) g_ports = 15;
-    wr(HcRhStatus, 1u << 16); /* LPSC: set global power */
-    for (int p = 0; p < g_ports; p++) wr(HcRhPortStatus(p), PS_PPS);
-    uint32_t potpgt = (rha >> 24) & 0xFFu;
-    if (wait_ms(potpgt * 2 + 20) != esuccess) {
-        kprint("[OHCI]:  Timer stalled during port power-up.\n");
-        rc = -etimeout;
-        goto fail_hw;
-    }
-
-    static ohci_hc_api_t ohci_api;
-    ohci_api.enable_port = ohci_enable_port;
-    ohci_api.send_control = ohci_send_control;
-    ohci_api.get_port_count = ohci_get_port_count;
-    ohci_api.get_port_connected = ohci_get_port_connected;
-    ohci_api.get_port_low_speed = ohci_get_port_low_speed;
-    ohci_api.interrupt_in_start = ohci_interrupt_in_start;
-
-    if (api->sqrm_service_register("ohci_hc", &ohci_api,
-                                   sizeof(ohci_api)) != 0) {
+    if (api->sqrm_service_register("ohci_hc", &service_api,
+                                   sizeof(service_api)) != 0) {
         kprint("[OHCI]:  Could not publish host controller service.\n");
-        rc = -egeneral;
-        goto fail_hw;
+        for (int i = 0; i < g_hc_count; i++) {
+            g_hcs[i].ready = 0;
+            (void)ohci_hw_stop(&g_hcs[i]);
+        }
+        return -egeneral;
     }
 
     /* Optional endpoint-lifecycle service; USBMaster works without it. */
-    static usb_hc_endpoint_api_t ohci_ep_api;
-    ohci_ep_api.interrupt_in_stop = ohci_interrupt_in_stop;
-    ohci_ep_api.interrupt_in_bind_port = ohci_interrupt_in_bind_port;
-    if (api->sqrm_service_register("ohci_hc_ep", &ohci_ep_api,
-                                   sizeof(ohci_ep_api)) != 0) {
+    static usb_hc_endpoint_api_t ep_api;
+    ep_api.interrupt_in_stop = api_interrupt_in_stop;
+    ep_api.interrupt_in_bind_port = api_interrupt_in_bind_port;
+    if (api->sqrm_service_register("ohci_hc_ep", &ep_api,
+                                   sizeof(ep_api)) != 0) {
         kprint("[OHCI]:  Endpoint lifecycle service not published.\n");
     }
     kprint("[OHCI]:  Ready.\n");
     return esuccess;
-
-fail_hw:
-    /* The shared IRQ line cannot be unregistered; g_ready gates the
-     * handler so it stays inert once the HC and DMA are torn down. */
-    g_ready = 0;
-    if (ohci_hw_stop() != esuccess) {
-        kprint("[OHCI]:  Controller did not stop; retaining DMA.\n");
-        return rc;
-    }
-fail_dma:
-    ohci_free_core_dma();
-    g_regs = NULL;
-    g_dev = NULL;
-    return rc;
 }

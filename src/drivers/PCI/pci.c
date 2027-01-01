@@ -1,6 +1,9 @@
 #include "moduos/drivers/PCI/pci.h"
+#include "moduos/drivers/PCI/pcie.h"
 #include "moduos/kernel/memory/phys.h"
 #include "moduos/kernel/memory/memory.h"
+#include "moduos/kernel/memory/paging.h"
+#include "moduos/kernel/memory/string.h"
 #include "moduos/kernel/io/io.h"
 #include "moduos/kernel/interrupts/irq.h"
 #include "moduos/kernel/interrupts/idt.h"
@@ -17,57 +20,66 @@ static pci_driver_t* pci_drivers[MAX_PCI_DRIVERS];
 static int pci_driver_count = 0;
 
 // ============================================================================
-// PCI Configuration Space Access
+// Legacy-signature wrappers (segment 0, offsets < 256). Kept for ABI
+// compatibility: SQRM modules reach pci_config_read_dword/write_dword via the
+// kernel API table. Sub-dword accesses are now real narrow accesses instead of
+// read-modify-write of the whole dword, so writing the COMMAND word no longer
+// rewrites (and thereby clears) the write-1-to-clear bits in STATUS.
 // ============================================================================
 
 uint32_t pci_config_read_dword(uint8_t bus, uint8_t device, uint8_t func, uint8_t offset) {
-    uint32_t address = (uint32_t)(
-        (1 << 31) |
-        ((uint32_t)bus << 16) |
-        ((uint32_t)(device & 0x1F) << 11) |
-        ((uint32_t)(func & 0x07) << 8) |
-        (offset & 0xFC)
-    );
-    
-    outl(PCI_CONFIG_ADDRESS, address);
-    return inl(PCI_CONFIG_DATA);
+    return pcie_cfg_read32(0, bus, device, func, offset);
 }
 
 uint16_t pci_config_read_word(uint8_t bus, uint8_t device, uint8_t func, uint8_t offset) {
-    uint32_t dword = pci_config_read_dword(bus, device, func, offset);
-    return (uint16_t)((dword >> ((offset & 2) * 8)) & 0xFFFF);
+    return pcie_cfg_read16(0, bus, device, func, offset);
 }
 
 uint8_t pci_config_read_byte(uint8_t bus, uint8_t device, uint8_t func, uint8_t offset) {
-    uint32_t dword = pci_config_read_dword(bus, device, func, offset);
-    return (uint8_t)((dword >> ((offset & 3) * 8)) & 0xFF);
+    return pcie_cfg_read8(0, bus, device, func, offset);
 }
 
 void pci_config_write_dword(uint8_t bus, uint8_t device, uint8_t func, uint8_t offset, uint32_t value) {
-    uint32_t address = (uint32_t)(
-        (1 << 31) |
-        ((uint32_t)bus << 16) |
-        ((uint32_t)(device & 0x1F) << 11) |
-        ((uint32_t)(func & 0x07) << 8) |
-        (offset & 0xFC)
-    );
-    
-    outl(PCI_CONFIG_ADDRESS, address);
-    outl(PCI_CONFIG_DATA, value);
+    pcie_cfg_write32(0, bus, device, func, offset, value);
 }
 
 void pci_config_write_word(uint8_t bus, uint8_t device, uint8_t func, uint8_t offset, uint16_t value) {
-    uint32_t dword = pci_config_read_dword(bus, device, func, offset);
-    uint8_t shift = (offset & 2) * 8;
-    dword = (dword & ~(0xFFFF << shift)) | ((uint32_t)value << shift);
-    pci_config_write_dword(bus, device, func, offset, dword);
+    pcie_cfg_write16(0, bus, device, func, offset, value);
 }
 
 void pci_config_write_byte(uint8_t bus, uint8_t device, uint8_t func, uint8_t offset, uint8_t value) {
-    uint32_t dword = pci_config_read_dword(bus, device, func, offset);
-    uint8_t shift = (offset & 3) * 8;
-    dword = (dword & ~(0xFF << shift)) | ((uint32_t)value << shift);
-    pci_config_write_dword(bus, device, func, offset, dword);
+    pcie_cfg_write8(0, bus, device, func, offset, value);
+}
+
+// ============================================================================
+// Capability lists
+// ============================================================================
+
+uint8_t pci_find_capability_bdf(uint8_t bus, uint8_t dev, uint8_t func, uint8_t cap_id) {
+    if (!(pcie_cfg_read16(0, bus, dev, func, PCI_STATUS) & PCI_STATUS_CAP_LIST)) return 0;
+
+    uint8_t htype = pcie_cfg_read8(0, bus, dev, func, PCI_HEADER_TYPE) & 0x7F;
+    uint8_t ptr_reg = (htype == PCI_HEADER_TYPE_CARDBUS) ? PCI_CARDBUS_CIS : PCI_CAPABILITY_LIST;
+    uint8_t ptr = pcie_cfg_read8(0, bus, dev, func, ptr_reg) & 0xFC;
+
+    // At most (256-0x40)/4 = 48 entries; the bound also stops a looping list.
+    for (int ttl = 48; ptr >= 0x40 && ttl > 0; ttl--) {
+        uint8_t id = pcie_cfg_read8(0, bus, dev, func, ptr);
+        if (id == 0xFF) return 0;              // device went away / floating bus
+        if (id == cap_id) return ptr;
+        ptr = pcie_cfg_read8(0, bus, dev, func, (uint16_t)(ptr + 1)) & 0xFC;
+    }
+    return 0;
+}
+
+uint8_t pci_find_capability(pci_device_t *dev, uint8_t cap_id) {
+    if (!dev) return 0;
+    return pci_find_capability_bdf(dev->bus, dev->device, dev->function, cap_id);
+}
+
+uint16_t pci_find_ext_capability(pci_device_t *dev, uint16_t cap_id) {
+    if (!dev || !dev->ext_cfg) return 0;
+    return pcie_find_ext_capability_bdf(dev->bus, dev->device, dev->function, cap_id);
 }
 
 // ============================================================================
@@ -75,119 +87,190 @@ void pci_config_write_byte(uint8_t bus, uint8_t device, uint8_t func, uint8_t of
 // ============================================================================
 
 static void pci_probe_bars(pci_device_t *dev) {
-    for (int i = 0; i < 6; i++) {
-        uint8_t bar_offset = PCI_BAR0 + (i * 4);
-        uint32_t bar = pci_config_read_dword(dev->bus, dev->device, dev->function, bar_offset);
-        
-        if (bar == 0) {
-            dev->bar[i] = 0;
-            dev->bar_size[i] = 0;
-            dev->bar_type[i] = 0;
+    uint8_t b = dev->bus, d = dev->device, f = dev->function;
+
+    // Type 0 has six BARs, a PCI-to-PCI bridge two; 0x18+ in a bridge header
+    // is bus numbers and window registers, which must never be sized as BARs.
+    int nbars = 0;
+    if (dev->header_type == PCI_HEADER_TYPE_NORMAL)      nbars = 6;
+    else if (dev->header_type == PCI_HEADER_TYPE_BRIDGE) nbars = 2;
+
+    // Sizing writes all-ones into the BAR; with decoding enabled the device
+    // would briefly claim a bogus window, so switch I/O and memory decode off
+    // for the duration and put the command register back afterwards.
+    uint16_t cmd = pcie_cfg_read16(0, b, d, f, PCI_COMMAND);
+    if (nbars && (cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY))) {
+        pcie_cfg_write16(0, b, d, f, PCI_COMMAND, (uint16_t)(cmd & ~(PCI_COMMAND_IO | PCI_COMMAND_MEMORY)));
+    }
+
+    for (int i = 0; i < nbars; i++) {
+        uint16_t off = (uint16_t)(PCI_BAR0 + i * 4);
+        uint32_t orig = pcie_cfg_read32(0, b, d, f, off);
+        int is_io = (orig & PCI_BAR_IO) != 0;
+        int is64  = !is_io && ((orig & 0x06) == PCI_BAR_MEMORY_64);
+
+        // Low dword readback.
+        pcie_cfg_write32(0, b, d, f, off, 0xFFFFFFFFu);
+        uint32_t lo = pcie_cfg_read32(0, b, d, f, off);
+        pcie_cfg_write32(0, b, d, f, off, orig);
+
+        uint64_t mask, base;
+        if (is_io) {
+            lo &= 0xFFFFFFFCu;
+            // Many devices implement only 16 address bits; treat the rest as set.
+            if ((lo & 0xFFFF0000u) == 0) lo |= 0xFFFF0000u;
+            mask = lo;
+            base = orig & 0xFFFFFFFCu;
+        } else if (is64 && i + 1 < nbars) {
+            uint16_t hoff = (uint16_t)(off + 4);
+            uint32_t orig_hi = pcie_cfg_read32(0, b, d, f, hoff);
+            pcie_cfg_write32(0, b, d, f, hoff, 0xFFFFFFFFu);
+            uint32_t hi = pcie_cfg_read32(0, b, d, f, hoff);
+            pcie_cfg_write32(0, b, d, f, hoff, orig_hi);
+            mask = ((uint64_t)hi << 32) | (lo & 0xFFFFFFF0u);
+            base = ((uint64_t)orig_hi << 32) | (orig & 0xFFFFFFF0u);
+        } else {
+            mask = lo & 0xFFFFFFF0u;
+            base = orig & 0xFFFFFFF0u;
+            is64 = 0;
+        }
+
+        // Decode size = lowest settable address bit (handles devices that
+        // implement fewer than 64 address bits in a 64-bit BAR).
+        uint64_t size = mask & (~mask + 1);
+
+        // Legacy 32-bit view, byte-for-byte what existing modules expect:
+        // masked base, type, size. Unassigned (all-zero) BARs stay zero here.
+        // Filled before the size check so a hardwired BAR (non-zero base,
+        // nothing settable) still shows its base, as it always did.
+        if (orig != 0) {
+            dev->bar[i]      = is_io ? (orig & 0xFFFFFFFCu) : (orig & 0xFFFFFFF0u);
+            dev->bar_type[i] = is_io ? 1 : 0;
+            dev->bar_size[i] = (size > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)size;
+        }
+
+        if (size == 0) {
+            // Nothing settable: not implemented (or hardwired). A 64-bit BAR
+            // pair still consumes its upper slot.
+            if (is64) i++;
             continue;
         }
-        
-        dev->bar[i] = bar;
-        
-        // Determine BAR type
-        if (bar & PCI_BAR_IO) {
-            dev->bar_type[i] = 1; // I/O space
-            dev->bar[i] &= 0xFFFFFFFC;
-        } else {
-            dev->bar_type[i] = 0; // Memory space
-            dev->bar[i] &= 0xFFFFFFF0;
-        }
-        
-        // Get BAR size
-        pci_config_write_dword(dev->bus, dev->device, dev->function, bar_offset, 0xFFFFFFFF);
-        uint32_t size = pci_config_read_dword(dev->bus, dev->device, dev->function, bar_offset);
-        pci_config_write_dword(dev->bus, dev->device, dev->function, bar_offset, bar);
-        
-        if (dev->bar_type[i] == 1) {
-            size &= 0xFFFFFFFC;
-        } else {
-            size &= 0xFFFFFFF0;
-        }
-        
-        dev->bar_size[i] = ~size + 1;
-        
-        // Handle 64-bit BARs
-        if ((bar & 0x06) == 0x04) {
-            i++; // Skip next BAR as it's part of 64-bit address
-        }
+
+        uint8_t flags = 0;
+        if (is64) flags |= PCI_BARF_IS64;
+        if (!is_io && (orig & PCI_BAR_PREFETCHABLE)) flags |= PCI_BARF_PREFETCH;
+        if (base == 0) flags |= PCI_BARF_UNASSIGNED;
+
+        dev->bar64[i]      = base;
+        dev->bar_size64[i] = size;
+        dev->bar_flags[i]  = flags;
+
+        if (is64) i++;   // upper half belongs to this BAR
+    }
+
+    if (nbars && (cmd & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY))) {
+        pcie_cfg_write16(0, b, d, f, PCI_COMMAND, cmd);
     }
 }
 
-static void pci_check_device(uint8_t bus, uint8_t device) {
-    uint8_t function = 0;
-    uint16_t vendor_id = pci_config_read_word(bus, device, function, PCI_VENDOR_ID);
-    
-    if (vendor_id == 0xFFFF) {
-        return; // No device
+static void pci_probe_caps(pci_device_t *dev) {
+    uint8_t b = dev->bus, d = dev->device, f = dev->function;
+
+    if (dev->status & PCI_STATUS_CAP_LIST) {
+        uint8_t ptr_reg = (dev->header_type == PCI_HEADER_TYPE_CARDBUS) ? PCI_CARDBUS_CIS : PCI_CAPABILITY_LIST;
+        dev->cap_ptr  = pcie_cfg_read8(0, b, d, f, ptr_reg) & 0xFC;
+        dev->pcie_cap = pci_find_capability(dev, PCI_CAP_ID_EXP);
     }
-    
-    // Check function 0
-    uint8_t header_type = pci_config_read_byte(bus, device, function, PCI_HEADER_TYPE);
-    
+
+    if (dev->header_type == PCI_HEADER_TYPE_BRIDGE) {
+        dev->secondary_bus   = pcie_cfg_read8(0, b, d, f, PCI_SECONDARY_BUS);
+        dev->subordinate_bus = pcie_cfg_read8(0, b, d, f, PCI_SUBORDINATE_BUS);
+    }
+
+    if (!dev->pcie_cap) return;
+
+    // 4 KiB config space: needs an ECAM window over this bus, a PCIe device
+    // (conventional PCI devices only decode 256 bytes), and a sane readback.
+    if (pcie_ext_cfg_reachable(b, d, f)) {
+        dev->ext_cfg = 1;
+    }
+
+    uint16_t flags = pcie_cfg_read16(0, b, d, f, (uint16_t)(dev->pcie_cap + PCIE_CAP_FLAGS));
+    dev->pcie_cap_ver = (uint8_t)(flags & 0xF);
+    dev->pcie_type    = (uint8_t)((flags >> 4) & 0xF);
+
+    // Root-complex integrated endpoints and event collectors have no link.
+    if (dev->pcie_type != PCIE_TYPE_RC_ENDPOINT && dev->pcie_type != PCIE_TYPE_RC_EVENT_COLL) {
+        uint32_t lcap = pcie_cfg_read32(0, b, d, f, (uint16_t)(dev->pcie_cap + PCIE_CAP_LNKCAP));
+        uint16_t lsta = pcie_cfg_read16(0, b, d, f, (uint16_t)(dev->pcie_cap + PCIE_CAP_LNKSTA));
+        dev->max_link_speed = (uint8_t)(lcap & 0xF);
+        dev->max_link_width = (uint8_t)((lcap >> 4) & 0x3F);
+        dev->link_speed     = (uint8_t)(lsta & 0xF);
+        dev->link_width     = (uint8_t)((lsta >> 4) & 0x3F);
+    }
+}
+
+// Reads identity registers of an existing function and appends it to the table.
+static pci_device_t *pci_add_function(uint8_t bus, uint8_t device, uint8_t function, uint16_t vendor_id) {
     if (pci_device_count >= MAX_PCI_DEVICES) {
         COM_LOG_WARN(COM1_PORT, "PCI: Too many devices, skipping some");
-        return;
+        return NULL;
     }
-    
+
     pci_device_t *dev = &pci_devices[pci_device_count++];
+    memset(dev, 0, sizeof(*dev));   // the table is reused across rescans
+
     dev->bus = bus;
     dev->device = device;
     dev->function = function;
+    dev->segment = 0;
     dev->vendor_id = vendor_id;
-    dev->device_id = pci_config_read_word(bus, device, function, PCI_DEVICE_ID);
-    dev->class_code = pci_config_read_byte(bus, device, function, PCI_CLASS);
-    dev->subclass = pci_config_read_byte(bus, device, function, PCI_SUBCLASS);
-    dev->prog_if = pci_config_read_byte(bus, device, function, PCI_PROG_IF);
-    dev->revision_id = pci_config_read_byte(bus, device, function, PCI_REVISION_ID);
-    dev->header_type = header_type & 0x7F;
-    dev->interrupt_line = pci_config_read_byte(bus, device, function, PCI_INTERRUPT_LINE);
-    dev->interrupt_pin = pci_config_read_byte(bus, device, function, PCI_INTERRUPT_PIN);
-    dev->command = pci_config_read_word(bus, device, function, PCI_COMMAND);
-    dev->status = pci_config_read_word(bus, device, function, PCI_STATUS);
-    
+    dev->device_id = pcie_cfg_read16(0, bus, device, function, PCI_DEVICE_ID);
+    dev->class_code = pcie_cfg_read8(0, bus, device, function, PCI_CLASS);
+    dev->subclass = pcie_cfg_read8(0, bus, device, function, PCI_SUBCLASS);
+    dev->prog_if = pcie_cfg_read8(0, bus, device, function, PCI_PROG_IF);
+    dev->revision_id = pcie_cfg_read8(0, bus, device, function, PCI_REVISION_ID);
+    dev->header_type = pcie_cfg_read8(0, bus, device, function, PCI_HEADER_TYPE) & 0x7F;
+    dev->interrupt_line = pcie_cfg_read8(0, bus, device, function, PCI_INTERRUPT_LINE);
+    dev->interrupt_pin = pcie_cfg_read8(0, bus, device, function, PCI_INTERRUPT_PIN);
+    dev->command = pcie_cfg_read16(0, bus, device, function, PCI_COMMAND);
+    dev->status = pcie_cfg_read16(0, bus, device, function, PCI_STATUS);
+
+    pci_probe_caps(dev);
     pci_probe_bars(dev);
-    
-    // Check for multifunction device
+
+    // BAR probing restores the command register; keep the cached copy current.
+    dev->command = pcie_cfg_read16(0, bus, device, function, PCI_COMMAND);
+    return dev;
+}
+
+static void pci_check_device(uint8_t bus, uint8_t device) {
+    uint16_t vendor_id = pcie_cfg_read16(0, bus, device, 0, PCI_VENDOR_ID);
+    if (vendor_id == 0xFFFF) {
+        return; // No device
+    }
+
+    uint8_t header_type = pcie_cfg_read8(0, bus, device, 0, PCI_HEADER_TYPE);
+
+    if (!pci_add_function(bus, device, 0, vendor_id)) return;
+
+    // Multifunction device
     if (header_type & 0x80) {
-        for (function = 1; function < 8; function++) {
-            vendor_id = pci_config_read_word(bus, device, function, PCI_VENDOR_ID);
+        for (uint8_t function = 1; function < 8; function++) {
+            vendor_id = pcie_cfg_read16(0, bus, device, function, PCI_VENDOR_ID);
             if (vendor_id == 0xFFFF) {
                 continue;
             }
-            
-            if (pci_device_count >= MAX_PCI_DEVICES) {
-                COM_LOG_WARN(COM1_PORT, "PCI: Too many devices, skipping some");
-                return;
-            }
-            
-            dev = &pci_devices[pci_device_count++];
-            dev->bus = bus;
-            dev->device = device;
-            dev->function = function;
-            dev->vendor_id = vendor_id;
-            dev->device_id = pci_config_read_word(bus, device, function, PCI_DEVICE_ID);
-            dev->class_code = pci_config_read_byte(bus, device, function, PCI_CLASS);
-            dev->subclass = pci_config_read_byte(bus, device, function, PCI_SUBCLASS);
-            dev->prog_if = pci_config_read_byte(bus, device, function, PCI_PROG_IF);
-            dev->revision_id = pci_config_read_byte(bus, device, function, PCI_REVISION_ID);
-            dev->header_type = pci_config_read_byte(bus, device, function, PCI_HEADER_TYPE) & 0x7F;
-            dev->interrupt_line = pci_config_read_byte(bus, device, function, PCI_INTERRUPT_LINE);
-            dev->interrupt_pin = pci_config_read_byte(bus, device, function, PCI_INTERRUPT_PIN);
-            dev->command = pci_config_read_word(bus, device, function, PCI_COMMAND);
-            dev->status = pci_config_read_word(bus, device, function, PCI_STATUS);
-            
-            pci_probe_bars(dev);
+            if (!pci_add_function(bus, device, function, vendor_id)) return;
         }
     }
 }
 
 int pci_scan_bus(void) {
     pci_device_count = 0;
-    
+
+    pcie_ecam_init();   // idempotent; maps MCFG windows if ACPI has them
+
     COM_LOG_INFO(COM1_PORT, "Scanning PCI bus...");
     
     for (uint16_t bus = 0; bus < 256; bus++) {
@@ -291,6 +374,25 @@ void* pci_map_bar(pci_device_t *dev, int bar_num) {
     // Memory BAR - would need virtual memory mapping
     // For now, return physical address (identity mapped in your kernel)
     return (void*)(uintptr_t)dev->bar[bar_num];
+}
+
+uint64_t pci_get_bar_phys(pci_device_t *dev, int bar_num) {
+    if (!dev || bar_num < 0 || bar_num >= 6) return 0;
+    if (dev->bar_type[bar_num] == 1) return 0;          // I/O BAR
+    return dev->bar64[bar_num];                         // 0 if unimplemented/unassigned
+}
+
+uint64_t pci_get_bar_size64(pci_device_t *dev, int bar_num) {
+    if (!dev || bar_num < 0 || bar_num >= 6) return 0;
+    return dev->bar_size64[bar_num];
+}
+
+void* pci_map_bar64(pci_device_t *dev, int bar_num, uint64_t max_size) {
+    uint64_t phys = pci_get_bar_phys(dev, bar_num);
+    uint64_t size = pci_get_bar_size64(dev, bar_num);
+    if (!phys || !size) return NULL;
+    if (max_size && max_size < size) size = max_size;
+    return ioremap(phys, size);
 }
 
 // ============================================================================
@@ -499,6 +601,32 @@ void pci_dump_device(pci_device_t *dev) {
     com_print_hex16(dev->prog_if);
     com_write_string(COM1_PORT, "\n");
 
+    // PCI Express: port type, link and extended config availability
+    if (dev->pcie_cap) {
+        com_write_string(COM1_PORT, "[PCI]   PCIe ");
+        com_write_string(COM1_PORT, pcie_type_name(dev->pcie_type));
+        com_printf(COM1_PORT, " cap@0x%x v%d", (uint32_t)dev->pcie_cap, (int)dev->pcie_cap_ver);
+        if (dev->max_link_width) {
+            com_printf(COM1_PORT, " link x%d ", (int)dev->link_width);
+            com_write_string(COM1_PORT, pcie_speed_name(dev->link_speed));
+            com_printf(COM1_PORT, " (max x%d ", (int)dev->max_link_width);
+            com_write_string(COM1_PORT, pcie_speed_name(dev->max_link_speed));
+            com_write_string(COM1_PORT, ")");
+        }
+        com_write_string(COM1_PORT, dev->ext_cfg ? " ext-cfg" : " no-ext-cfg");
+        com_write_string(COM1_PORT, "\n");
+    }
+    uint8_t msi = pci_find_capability(dev, PCI_CAP_ID_MSI);
+    uint8_t msix = pci_find_capability(dev, PCI_CAP_ID_MSIX);
+    if (msi)
+        com_printf(COM1_PORT, "[PCI]   MSI cap@0x%x\n", (uint32_t)msi);
+    if (msix)
+        com_printf(COM1_PORT, "[PCI]   MSI-X cap@0x%x\n", (uint32_t)msix);
+    if (dev->header_type == PCI_HEADER_TYPE_BRIDGE) {
+        com_printf(COM1_PORT, "[PCI]   Bridge secondary bus=%d subordinate=%d\n",
+                   (int)dev->secondary_bus, (int)dev->subordinate_bus);
+    }
+
     // For display devices, dump BARs (raw)
     if (dev->class_code == PCI_CLASS_DISPLAY) {
         for (int i = 0; i < 6; i++) {
@@ -526,7 +654,13 @@ void pci_init(void) {
     pci_driver_count = 0;
     
     int count = pci_scan_bus();
-    
+
+    if (pcie_ecam_available()) {
+        COM_LOG_OK(COM1_PORT, "PCI config access: PCIe ECAM (4 KiB per function)");
+    } else {
+        COM_LOG_INFO(COM1_PORT, "PCI config access: legacy 0xCF8/0xCFC (256 bytes per function)");
+    }
+
     if (count == 0) {
         COM_LOG_WARN(COM1_PORT, "No PCI devices found (this is impossible on modern hardware.)");
         return;

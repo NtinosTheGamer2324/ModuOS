@@ -1,9 +1,4 @@
 #include "moduos/drivers/Drive/vDrive.h"
-#include "moduos/drivers/Drive/ATA/ata.h"
-#include "moduos/drivers/Drive/ATA/atapi.h"
-#include "moduos/drivers/Drive/SATA/SATA.h"
-#include "moduos/drivers/Drive/SATA/satapi.h"
-#include "moduos/drivers/Drive/SATA/AHCI.h"
 #include "moduos/kernel/COM/com.h"
 #include "moduos/kernel/macros.h"
 #include "moduos/fs/devfs.h"
@@ -269,54 +264,6 @@ static const char* get_partition_type_string(uint8_t type) {
 // Drive Registration
 // ===========================================================================
 
-static int vdrive_register_ata_drive(int ata_index, const ata_drive_t *ata_drive) {
-    if (vdrive_system.drive_count >= VDRIVE_MAX_DRIVES) {
-        COM_LOG_WARN(COM1_PORT, "vDrive: Maximum drives reached, skipping ATA drive");
-        return -1;
-    }
-    
-    int vdrive_id = vdrive_system.drive_count;
-    vdrive_t *vdrive = &vdrive_system.drives[vdrive_id];
-    
-    vdrive->present = 1;
-    vdrive->vdrive_id = vdrive_id;
-    vdrive->backend = VDRIVE_BACKEND_ATA;
-    vdrive->backend_id = ata_index;
-    
-    if (ata_drive->is_atapi) {
-        vdrive->type = VDRIVE_TYPE_ATA_ATAPI;
-        vdrive->read_only = 1;
-        vdrive->status = VDRIVE_STATUS_READY;
-        vdrive->sector_size = 2048;  // ATAPI uses 2048-byte sectors
-        
-        com_write_string(COM1_PORT, "[vDrive] ATAPI drive marked as READY (will spin up on first read)\n");
-    } else {
-        vdrive->type = VDRIVE_TYPE_ATA_HDD;
-        vdrive->read_only = 0;
-        vdrive->status = VDRIVE_STATUS_READY;
-        vdrive->sector_size = 512;
-    }
-    
-    vdrive_copy_string(vdrive->model, ata_drive->model, 40);
-    vdrive_trim_string(vdrive->model, 40);
-    
-    vdrive->serial[0] = '\0';
-    vdrive->total_sectors = 0;
-    vdrive->capacity_mb = 0;
-    vdrive->capacity_gb = 0;
-    vdrive->supports_lba48 = 0;
-    vdrive->supports_dma = 0;
-    
-    vdrive->reads = 0;
-    vdrive->writes = 0;
-    vdrive->errors = 0;
-    
-    vdrive_system.drive_count++;
-    vdrive_system.ata_count++;
-    
-    return vdrive_id;
-}
-
 void vdrive_debug_registration(void) {
     com_write_string(COM1_PORT, "\n=== vDrive Registration Debug ===\n");
     
@@ -339,79 +286,18 @@ void vdrive_debug_registration(void) {
     com_write_string(COM1_PORT, "=================================\n\n");
 }
 
-static int vdrive_register_sata_drive(int sata_port, const sata_device_t *sata_drive) {
-    if (vdrive_system.drive_count >= VDRIVE_MAX_DRIVES) {
-        COM_LOG_WARN(COM1_PORT, "vDrive: Maximum drives reached, skipping SATA drive");
-        return -1;
-    }
-    
-    int vdrive_id = vdrive_system.drive_count;
-    vdrive_t *vdrive = &vdrive_system.drives[vdrive_id];
-    
-    vdrive->present = 1;
-    vdrive->vdrive_id = vdrive_id;
-    vdrive->backend = VDRIVE_BACKEND_SATA;
-    vdrive->backend_id = sata_port;
-    vdrive->status = (sata_drive->status == SATA_STATUS_READY) ? 
-                     VDRIVE_STATUS_READY : VDRIVE_STATUS_NOT_PRESENT;
-    
-    switch (sata_drive->type) {
-        case SATA_TYPE_HDD:
-            vdrive->type = VDRIVE_TYPE_SATA_HDD;
-            vdrive->read_only = 0;
-            vdrive->sector_size = 512;
-            break;
-        case SATA_TYPE_SSD:
-            vdrive->type = VDRIVE_TYPE_SATA_SSD;
-            vdrive->read_only = 0;
-            vdrive->sector_size = 512;
-            break;
-        case SATA_TYPE_OPTICAL:
-            vdrive->type = VDRIVE_TYPE_SATA_OPTICAL;
-            vdrive->read_only = 1;
-            vdrive->sector_size = 2048;  // SATAPI uses 2048-byte sectors
-            // Get capacity from SATAPI if available
-            satapi_device_t *satapi_dev = satapi_get_device(sata_port);
-            if (satapi_dev && satapi_dev->present) {
-                vdrive->total_sectors = satapi_dev->total_blocks;
-                vdrive->capacity_mb = satapi_dev->capacity_mb;
-                vdrive->capacity_gb = satapi_dev->capacity_mb / 1024;
-            }
-            break;
-        default:
-            vdrive->type = VDRIVE_TYPE_UNKNOWN;
-            vdrive->read_only = 0;
-            vdrive->sector_size = 512;
-    }
-    
-    vdrive_copy_string(vdrive->model, sata_drive->model, 40);
-    vdrive_copy_string(vdrive->serial, sata_drive->serial, 20);
-    
-    // For non-optical drives, use SATA info
-    if (sata_drive->type != SATA_TYPE_OPTICAL) {
-        vdrive->total_sectors = sata_drive->total_sectors;
-        vdrive->capacity_mb = sata_drive->capacity_mb;
-        vdrive->capacity_gb = sata_drive->capacity_gb;
-    }
-    
-    vdrive->supports_lba48 = sata_drive->supports_48bit_lba;
-    vdrive->supports_dma = sata_drive->supports_dma;
-    
-    vdrive->reads = 0;
-    vdrive->writes = 0;
-    vdrive->errors = 0;
-    
-    vdrive_system.drive_count++;
-    vdrive_system.sata_count++;
-    
-    return vdrive_id;
+static char g_driver_names[VDRIVE_MAX_DRIVES][16];
+
+void vdrive_set_driver_name(int vdrive_id, const char *name) {
+    if (vdrive_id < 0 || vdrive_id >= VDRIVE_MAX_DRIVES) return;
+    strncpy(g_driver_names[vdrive_id], name ? name : "", sizeof(g_driver_names[0]) - 1);
+    g_driver_names[vdrive_id][sizeof(g_driver_names[0]) - 1] = '\0';
 }
 
-// Attach point for third-party SQRM DRIVE-type modules. Called by the SQRM
+// Attach point for SQRM DRIVE-type modules. Called by the SQRM
 // loader immediately after a module's block_register() succeeds, so the
-// blockdev is visible to vDrive/devfs/FS the same way native ATA/SATA
-// drives are. Unlike the native paths, capacity/model/flags come entirely
-// from the module's own get_info() rather than a probed identify structure.
+// blockdev is visible to vDrive/devfs/FS. Capacity, model, and flags come
+// from the module's get_info().
 int vdrive_register_sqrm_drive(blockdev_handle_t handle, const blockdev_info_t *info) {
     if (!vdrive_system.initialized) {
         return VDRIVE_ERR_NOT_INIT;
@@ -419,12 +305,17 @@ int vdrive_register_sqrm_drive(blockdev_handle_t handle, const blockdev_info_t *
     if (!info) {
         return VDRIVE_ERR_NULL_BUFFER;
     }
-    if (vdrive_system.drive_count >= VDRIVE_MAX_DRIVES) {
+    /* Reuse a slot left by an unplugged drive; drive_count is a high-water
+     * mark and slots below it may be empty. */
+    int vdrive_id = 0;
+    while (vdrive_id < vdrive_system.drive_count &&
+           vdrive_system.drives[vdrive_id].present) {
+        vdrive_id++;
+    }
+    if (vdrive_id >= VDRIVE_MAX_DRIVES) {
         COM_LOG_WARN(COM1_PORT, "vDrive: Maximum drives reached, skipping SQRM drive");
         return VDRIVE_ERR_NO_DRIVES;
     }
-
-    int vdrive_id = vdrive_system.drive_count;
     vdrive_t *vdrive = &vdrive_system.drives[vdrive_id];
     memset(vdrive, 0, sizeof(*vdrive));
 
@@ -440,15 +331,17 @@ int vdrive_register_sqrm_drive(blockdev_handle_t handle, const blockdev_info_t *
     vdrive->capacity_gb = vdrive->capacity_mb / 1024;
 
     vdrive->read_only = (info->flags & BLOCKDEV_F_READONLY) ? 1 : 0;
-    vdrive->type = (info->flags & BLOCKDEV_F_REMOVABLE) ? VDRIVE_TYPE_SATA_OPTICAL
-                                                          : VDRIVE_TYPE_UNKNOWN;
+    vdrive->removable = (info->flags & BLOCKDEV_F_REMOVABLE) ? 1 : 0;
+    vdrive->type = (vdrive->read_only && vdrive->removable &&
+                    vdrive->sector_size == 2048)
+                 ? VDRIVE_TYPE_SATA_OPTICAL : VDRIVE_TYPE_UNKNOWN;
 
     vdrive_copy_string(vdrive->model, info->model, 40);
 
     vdrive->supports_lba48 = 1;
     vdrive->supports_dma = 0;
 
-    vdrive_system.drive_count++;
+    if (vdrive_id == vdrive_system.drive_count) vdrive_system.drive_count++;
 
     // Expose $/dev/vDrive<id>-<model> now, with the fields above already
     // populated -- vdrive_info_read() reads live from vdrive_system.drives[],
@@ -457,6 +350,51 @@ int vdrive_register_sqrm_drive(blockdev_handle_t handle, const blockdev_info_t *
     vdrive_register_devfs_nodes();
 
     return vdrive_id;
+}
+
+// "vDrive<id>-<model>": spaces become dashes, trailing dashes are trimmed.
+static void vdrive_node_name(const vdrive_t *d, int id, char *out, size_t size) {
+    char model_safe[41];
+    strncpy(model_safe, d->model[0] ? d->model : "Unknown", 40);
+    model_safe[40] = '\0';
+    for (int j = 0; model_safe[j]; j++)
+        if (model_safe[j] == ' ') model_safe[j] = '-';
+    int len = strlen(model_safe);
+    while (len > 0 && model_safe[len-1] == '-') model_safe[--len] = '\0';
+    snprintf(out, size, "vDrive%d-%s", id, model_safe);
+}
+
+int vdrive_find_sqrm(blockdev_handle_t handle) {
+    for (int i = 0; i < vdrive_system.drive_count; i++) {
+        vdrive_t *d = &vdrive_system.drives[i];
+        if (d->present && d->backend == VDRIVE_BACKEND_SQRM &&
+            d->backend_id == (uint32_t)handle) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void vdrive_unregister_sqrm(int vdrive_id) {
+    if (vdrive_id < 0 || vdrive_id >= VDRIVE_MAX_DRIVES) return;
+    vdrive_t *d = &vdrive_system.drives[vdrive_id];
+    if (!d->present) return;
+
+    char node[64];
+    vdrive_node_name(d, vdrive_id, node, sizeof(node));
+    (void)devfs_unregister_path(node);
+
+    d->present = 0;
+    d->status = VDRIVE_STATUS_NOT_PRESENT;
+
+    /* The next drive in this slot must not see these sectors. */
+    vdrive_cache_t *c = &g_vdrive_cache[vdrive_id];
+    if (c->inited) {
+        kfree(c->data);
+        kfree(c->tags);
+        kfree(c->valid);
+        memset(c, 0, sizeof(*c));
+    }
 }
 
 // Drive Info.
@@ -507,7 +445,8 @@ static ssize_t vdrive_info_read(void *ctx, void *buf, size_t count) {
         d->model[0]  ? d->model  : "(unknown)",
         d->serial[0] ? d->serial : "(none)",
         vdrive_get_type_string(d->type),
-        vdrive_get_backend_string(d->backend),
+        g_driver_names[h->vdrive_id][0] ? g_driver_names[h->vdrive_id]
+                                        : vdrive_get_backend_string(d->backend),
         (unsigned)d->backend_id,
         vdrive_get_status_string(d->status),
         (unsigned)d->sector_size,
@@ -576,6 +515,12 @@ static ssize_t vdrive_info_read(void *ctx, void *buf, size_t count) {
             char label[64] = "(none)";
             fs_get_mount_label(slot, label, sizeof(label));
 
+            // External drivers all share one type; report the driver's own name
+            const char *fs_name = fs_type_name(slot_fs);
+            fs_mount_t *mnt = fs_get_mount(slot);
+            if (slot_fs == FS_TYPE_EXTERNAL && mnt && mnt->ext_name[0])
+                fs_name = mnt->ext_name;
+
             n += snprintf(info + n, sizeof(info) - n,
                 "part%d_mounted:  1\n"
                 "part%d_slot:     %d\n"
@@ -583,7 +528,7 @@ static ssize_t vdrive_info_read(void *ctx, void *buf, size_t count) {
                 "part%d_label:    %s\n",
                 p,
                 p, slot,
-                p, fs_type_name(slot_fs),
+                p, fs_name,
                 p, label
             );
             break;
@@ -612,18 +557,8 @@ void vdrive_register_devfs_nodes(void) {
         vdrive_t *d = &vdrive_system.drives[i];
         if (!d->present) continue;
 
-        // Sanitize model: spaces -> dashes, trim trailing dashes
-        char model_safe[41];
-        strncpy(model_safe, d->model[0] ? d->model : "Unknown", 40);
-        model_safe[40] = '\0';
-        for (int j = 0; model_safe[j]; j++)
-            if (model_safe[j] == ' ') model_safe[j] = '-';
-        int len = strlen(model_safe);
-        while (len > 0 && model_safe[len-1] == '-') model_safe[--len] = '\0';
-
-        // Build node path
         char node_path[64];
-        snprintf(node_path, sizeof(node_path), "vDrive%d-%s", i, model_safe);
+        vdrive_node_name(d, i, node_path, sizeof(node_path));
 
         // id_ctx first — needed for cleanup in all error paths below
         uint8_t *id_ctx = kmalloc(sizeof(uint8_t));
@@ -675,50 +610,13 @@ int vdrive_init(void) {
     }
     
     vdrive_system.drive_count = 0;
-    vdrive_system.ata_count = 0;
     vdrive_system.sata_count = 0;
     
-    sata_info_t *sata_info = sata_get_info();
-    if (sata_info && sata_info->initialized) {
-        com_write_string(COM1_PORT, "[vDrive] Scanning SATA drives...\n");
-        
-        for (int i = 0; i < AHCI_MAX_DEVICES; i++) {
-            sata_device_t *sata_dev = sata_get_device(i);
-            if (sata_dev && sata_dev->present) {
-                int vdrive_id = vdrive_register_sata_drive(i, sata_dev);
-                if (vdrive_id >= 0) {
-                    com_printf(COM1_PORT,
-                               "[vDrive] Registered SATA drive as vDrive%d\n",
-                               vdrive_id);
-                }
-            }
-        }
-    }
-    
-    com_write_string(COM1_PORT, "[vDrive] Scanning ATA drives...\n");
-
-    for (int i = 0; i < 4; i++) {
-        const ata_drive_t *ata_drive = ata_get_drive(i);
-        if (ata_drive && ata_drive->exists) {
-            if (ata_drive->is_atapi && !atapi_has_media(i)) {
-                com_printf(COM1_PORT, "[vDrive] ATA drive %d: ATAPI no media, skipping\n", i);
-                continue;
-            }
-            int vdrive_id = vdrive_register_ata_drive(i, ata_drive);
-            if (vdrive_id >= 0) {
-                com_printf(COM1_PORT,
-                           "[vDrive] Registered ATA drive as vDrive%d\n",
-                           vdrive_id);
-            }
-        }
-    }
-    
-    com_printf(COM1_PORT, "[vDrive] Total drives: %u (%u SATA, %u ATA)\n",
-               vdrive_system.drive_count, vdrive_system.sata_count,
-               vdrive_system.ata_count);
+    com_printf(COM1_PORT, "[vDrive] Total drives: %u (SQRM-backed)\n",
+               vdrive_system.drive_count);
     
     if (vdrive_system.drive_count == 0) {
-        COM_LOG_WARN(COM1_PORT, "No drives detected!");
+        COM_LOG_INFO(COM1_PORT, "No drives registered yet; waiting for SQRM modules");
         vdrive_system.initialized = 1;
         return VDRIVE_ERR_NO_DRIVES;
     }
@@ -746,9 +644,12 @@ void vdrive_shutdown(void) {
 }
 
 int vdrive_rescan(void) {
-    COM_LOG_INFO(COM1_PORT, "Rescanning drives");
-    sata_rescan();
-    return vdrive_init();
+    if (!vdrive_system.initialized) {
+        return VDRIVE_ERR_NOT_INIT;
+    }
+
+    COM_LOG_WARN(COM1_PORT, "Drive discovery is managed by SQRM modules");
+    return VDRIVE_ERR_UNSUPPORTED;
 }
 
 vdrive_system_t* vdrive_get_system_info(void) {
@@ -799,8 +700,7 @@ int vdrive_is_ready(uint8_t vdrive_id) {
         return 0;
     }
     
-    if (drive->type == VDRIVE_TYPE_ATA_ATAPI || 
-        drive->type == VDRIVE_TYPE_SATA_OPTICAL) {
+    if (drive->type == VDRIVE_TYPE_SATA_OPTICAL) {
         return drive->present;
     }
     
@@ -838,11 +738,10 @@ int vdrive_read(uint8_t vdrive_id, uint64_t lba, uint32_t count, void *buffer) {
     }
 
     /*
-     * Optical drives (ATAPI/SATAPI) often report non-READY status until the first
+     * SATA optical drives often report non-READY status until the first
      * media access triggers spin-up. Treat "present" as readable for them.
      */
-    int is_optical = (drive->type == VDRIVE_TYPE_ATA_ATAPI ||
-                      drive->type == VDRIVE_TYPE_SATA_OPTICAL);
+    int is_optical = (drive->type == VDRIVE_TYPE_SATA_OPTICAL);
 
     if (!is_optical) {
         if (drive->status != VDRIVE_STATUS_READY) {
@@ -891,12 +790,12 @@ int vdrive_read(uint8_t vdrive_id, uint64_t lba, uint32_t count, void *buffer) {
     fs_yield_point();
 
     /* Read-ahead: filesystems typically read sector-by-sector (FAT chains,
-     * directory walks, ELF loads). Each miss would be a full AHCI command
+     * directory walks, ELF loads). Each miss would be a full device request
      * round trip, which is cheap on VirtualBox/VMware but very slow on QEMU
      * and real hardware. On a single-sector miss for a plain disk, fetch an
      * aligned 64 KiB window in ONE command and fill the cache with it. */
     if (count == 1 && !is_optical && drive->sector_size == 512 &&
-        (drive->backend == VDRIVE_BACKEND_SATA || drive->backend == VDRIVE_BACKEND_ATA)) {
+        drive->backend == VDRIVE_BACKEND_SQRM) {
         const uint32_t RA = 128;
         uint64_t base = lba & ~(uint64_t)(RA - 1);
         uint32_t n = RA;
@@ -904,9 +803,8 @@ int vdrive_read(uint8_t vdrive_id, uint64_t lba, uint32_t count, void *buffer) {
             n = (base < drive->total_sectors) ? (uint32_t)(drive->total_sectors - base) : 0;
         uint8_t *tmp = (n > 1) ? (uint8_t*)kmalloc((size_t)n * 512u) : NULL;
         if (tmp) {
-            int r = (drive->backend == VDRIVE_BACKEND_SATA)
-                  ? ((sata_read(drive->backend_id, base, n, tmp) == SATA_SUCCESS) ? 0 : -1)
-                  : ata_read_sectors(drive->backend_id, (uint32_t)base, tmp, n);
+            int r = blockdev_read((blockdev_handle_t)drive->backend_id, base,
+                                  n, tmp, (size_t)n * 512u);
             if (r == 0) {
                 for (uint32_t i = 0; i < n; i++)
                     vdrive_cache_put(vdrive_id, base + i, tmp + (size_t)i * 512u);
@@ -928,44 +826,7 @@ int vdrive_read(uint8_t vdrive_id, uint64_t lba, uint32_t count, void *buffer) {
     // CRITICAL: Route based on SPECIFIC drive type first, then backend
     // ========================================================================
     
-    if (drive->type == VDRIVE_TYPE_SATA_OPTICAL) {
-        // SATAPI - SATA optical drive with 2048-byte sectors
-        
-        if (drive->backend != VDRIVE_BACKEND_SATA) {
-            com_write_string(COM1_PORT, "[vDrive] ERROR: SATAPI drive has wrong backend!\n");
-            drive->status = VDRIVE_STATUS_ERROR;
-            drive_last_error[vdrive_id] = VDRIVE_ERR_BACKEND;
-            return VDRIVE_ERR_BACKEND;
-        }
-        
-        // IMPORTANT: SATAPI uses 2048-byte sectors, but the LBA and count 
-        // need to be converted if the caller is using 512-byte addressing
-        // For simplicity, assume caller is using 2048-byte addressing
-        result = satapi_read_blocks(drive->backend_id, (uint32_t)lba, count, buffer);
-        result = (result == SATAPI_SUCCESS) ? 0 : -1;
-    }
-    else if (drive->type == VDRIVE_TYPE_ATA_ATAPI) {
-        // ATAPI - ATA optical drive with 2048-byte sectors
-        
-        if (drive->backend != VDRIVE_BACKEND_ATA) {
-            com_write_string(COM1_PORT, "[vDrive] ERROR: ATAPI drive has wrong backend!\n");
-            drive->status = VDRIVE_STATUS_ERROR;
-            drive_last_error[vdrive_id] = VDRIVE_ERR_BACKEND;
-            return VDRIVE_ERR_BACKEND;
-        }
-        
-        result = atapi_read_blocks_pio(drive->backend_id, (uint32_t)lba, count, buffer);
-    }
-    else if (drive->backend == VDRIVE_BACKEND_SATA) {
-        // SATA hard drive or SSD with 512-byte sectors
-        result = sata_read(drive->backend_id, lba, count, buffer);
-        result = (result == SATA_SUCCESS) ? 0 : -1;
-    }
-    else if (drive->backend == VDRIVE_BACKEND_ATA) {
-        // ATA hard drive with 512-byte sectors
-        result = ata_read_sectors(drive->backend_id, (uint32_t)lba, buffer, count);
-    }
-    else if (drive->backend == VDRIVE_BACKEND_SQRM) {
+    if (drive->backend == VDRIVE_BACKEND_SQRM) {
         // Third-party SQRM DRIVE module, dispatched via its registered blockdev handle
         size_t need = (size_t)count * (size_t)drive->sector_size;
         result = blockdev_read((blockdev_handle_t)drive->backend_id, lba, count, buffer, need);
@@ -1038,18 +899,7 @@ int vdrive_write(uint8_t vdrive_id, uint64_t lba, uint32_t count, const void *bu
     int result = -1;
     drive->status = VDRIVE_STATUS_BUSY;
     
-    if (drive->backend == VDRIVE_BACKEND_SATA) {
-        result = sata_write(drive->backend_id, lba, count, buffer);
-        result = (result == SATA_SUCCESS) ? 0 : -1;
-    } else if (drive->backend == VDRIVE_BACKEND_ATA) {
-        const uint8_t *buf = (const uint8_t*)buffer;
-        for (uint32_t i = 0; i < count; i++) {
-            result = ata_write_sector_lba28(drive->backend_id, (uint32_t)(lba + i), buf + (i * 512));
-            if (result != 0) {
-                break;
-            }
-        }
-    } else if (drive->backend == VDRIVE_BACKEND_SQRM) {
+    if (drive->backend == VDRIVE_BACKEND_SQRM) {
         size_t need = (size_t)count * (size_t)drive->sector_size;
         result = blockdev_write((blockdev_handle_t)drive->backend_id, lba, count, buffer, need);
         result = (result == 0) ? 0 : -1;
@@ -1086,8 +936,6 @@ int vdrive_write_sector(uint8_t vdrive_id, uint64_t lba, const void *buffer) {
 
 const char* vdrive_get_type_string(vdrive_type_t type) {
     switch (type) {
-        case VDRIVE_TYPE_ATA_HDD: return "ATA HDD";
-        case VDRIVE_TYPE_ATA_ATAPI: return "ATA CD/DVD";
         case VDRIVE_TYPE_SATA_HDD: return "SATA HDD";
         case VDRIVE_TYPE_SATA_SSD: return "SATA SSD";
         case VDRIVE_TYPE_SATA_OPTICAL: return "SATA CD/DVD";
@@ -1098,7 +946,6 @@ const char* vdrive_get_type_string(vdrive_type_t type) {
 
 const char* vdrive_get_backend_string(vdrive_backend_t backend) {
     switch (backend) {
-        case VDRIVE_BACKEND_ATA: return "ATA";
         case VDRIVE_BACKEND_SATA: return "SATA";
         case VDRIVE_BACKEND_SQRM: return "SQRM";
         default: return "None";
@@ -1115,7 +962,16 @@ const char* vdrive_get_status_string(vdrive_status_t status) {
 }
 
 void vdrive_format_capacity(uint64_t capacity_mb, char *buffer, int size) {
-    sata_format_capacity(capacity_mb, buffer, size);
+    if (!buffer || size <= 0) return;
+
+    if (capacity_mb < 1024) {
+        snprintf(buffer, (size_t)size, "%llu MB",
+                 (unsigned long long)capacity_mb);
+    } else {
+        snprintf(buffer, (size_t)size, "%llu.%llu GB",
+                 (unsigned long long)(capacity_mb / 1024),
+                 (unsigned long long)(((capacity_mb % 1024) * 10) / 1024));
+    }
 }
 
 void vdrive_dump_info(uint8_t vdrive_id) {
@@ -1217,8 +1073,7 @@ void vdrive_print_table(void) {
             VGA_Write(")\n");
             
             //Check for ALL optical drive types
-            if (d->type == VDRIVE_TYPE_ATA_ATAPI || 
-                d->type == VDRIVE_TYPE_SATA_OPTICAL ||
+            if (d->type == VDRIVE_TYPE_SATA_OPTICAL ||
                 d->read_only) {
                 VGA_Write("  [Optical Drive - No Partitions]\n\n");
                 continue;
@@ -1351,17 +1206,6 @@ int vdrive_flush(uint8_t vdrive_id) {
     com_printf(COM1_PORT, "[vDrive] flush: vdrive %u backend=%u id=%u\n",
                vdrive_id, drive->backend, drive->backend_id);
 
-    if (drive->backend == VDRIVE_BACKEND_SATA) {
-        return sata_flush(drive->backend_id);
-    } else if (drive->backend == VDRIVE_BACKEND_ATA) {
-        int rc = ata_flush_cache(drive->backend_id);
-        if (rc != 0) {
-            com_printf(COM1_PORT, "[vDrive] ATA flush failed: rc=%d\n", rc);
-            return VDRIVE_ERR_WRITE_FAILED;
-        }
-        return VDRIVE_SUCCESS;
-    }
-    
     return VDRIVE_SUCCESS;
 }
 

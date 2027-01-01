@@ -7,21 +7,22 @@
  * Boot-protocol HID driver.
  *
  * Handled: boot keyboards and boot mice, keypad keys with Num Lock,
- * stuck-input release when an endpoint is terminated, and reaping of
- * dead interfaces through the optional "usbmaster_ep" stop service.
+ * the wheel byte of mice that append one, stuck-input release when an endpoint is terminated, and reaping of dead interfaces
+ * through the optional "usbmaster_ep" stop service.
  *
  * Not handled (needs HID report-descriptor parsing and Event fields this
- * driver does not have): arbitrary report formats and report IDs, mouse
- * wheel and extra buttons beyond the 5 boot bits, alternative keyboard
- * layouts (US only), AltGr, LED output reports, and devices that start
- * after this module loads (USBMaster has no hotplug notification yet).
+ * driver does not have): arbitrary report formats and report IDs, horizontal
+ * scroll and extra buttons beyond the 5 boot bits, alternative keyboard
+ * layouts (US only), AltGr and LED output reports.
+ *
+ * Key repeat is not done here; the kernel input core repeats injected keys.
  */
 
 static const char *hid_deps[] = { "usbmaster" };
 
 SQRM_DEFINE_MODULE_V2(SQRM_TYPE_HID, "hid", 0, 0, 1, hid_deps);
 
-#define HID_MAX_INTERFACES 16
+#define HID_MAX_INTERFACES INPUT_SOURCE_HID_COUNT
 #define USB_HID_SET_IDLE 0x0A
 #define USB_HID_SET_PROTOCOL 0x0B
 
@@ -36,8 +37,7 @@ typedef struct {
     uint8_t previous_modifiers;
     uint8_t previous_keys[6];
     uint8_t previous_buttons;
-    uint8_t caps_lock;
-    uint8_t num_lock;
+    uint8_t source_id;
     uint8_t in_use;   /* slot is claimed */
     uint8_t started;  /* interrupt endpoint is running */
     volatile uint8_t dead; /* endpoint terminated; input already released */
@@ -52,6 +52,10 @@ static int g_keyboard_key_report_logged;
 static int g_keyboard_event_logged;
 static int g_mouse_report_logged;
 static int g_mouse_motion_logged;
+
+static void hid_push_event(hid_interface_t *interface, const Event *event) {
+    g_api->input_push_event(event, interface->source_id);
+}
 
 static void hid_log(const char *message) {
     if (g_api->com_write_string) {
@@ -123,13 +127,13 @@ static int hid_claim_endpoint(const usbmaster_endpoint_info_t *endpoint) {
     }
 
     *interface = (hid_interface_t){0};
+    interface->source_id = (uint8_t)(interface - g_interfaces + 1);
     interface->address = endpoint->device_address;
     interface->interface_number = endpoint->interface_number;
     interface->protocol = endpoint->interface_protocol;
     interface->endpoint = endpoint->endpoint_address & 0x0F;
     interface->max_packet = (uint8_t)endpoint->max_packet;
     interface->interval = endpoint->interval;
-    interface->num_lock = 1; /* no LED sync: assume the keypad is numeric */
 
     if (hid_set_interface_protocol(
             interface->address, interface->interface_number,
@@ -158,6 +162,8 @@ static KeyCode hid_usage_keycode(uint8_t usage) {
         case 0x2B: return KEY_TAB;
         case 0x2C: return KEY_SPACE;
         case 0x39: return KEY_CAPS_LOCK;
+        case 0x47: return KEY_SCROLL_LOCK;
+        case 0x53: return KEY_NUM_LOCK;
         case 0x49: return KEY_INSERT;
         case 0x4A: return KEY_HOME;
         case 0x4B: return KEY_PAGE_UP;
@@ -226,50 +232,17 @@ static char hid_usage_ascii(uint8_t usage, uint8_t modifiers) {
     }
 }
 
-static uint8_t hid_event_modifiers(uint8_t modifiers, uint8_t caps_lock) {
-    uint8_t result = 0;
-    if (modifiers & 0x11) result |= MOD_CTRL;
-    if (modifiers & 0x22) result |= MOD_SHIFT;
-    if (modifiers & 0x44) result |= MOD_ALT;
-    if (modifiers & 0x88) result |= MOD_SUPER;
-    if (caps_lock) result |= MOD_CAPS;
-    return result;
-}
-
-/* Navigation usage a keypad key produces while Num Lock is off (0 = none). */
-static uint8_t hid_keypad_nav(uint8_t usage) {
-    switch (usage) {
-        case 0x59: return 0x4D; /* End */
-        case 0x5A: return 0x51; /* Down */
-        case 0x5B: return 0x4E; /* Page Down */
-        case 0x5C: return 0x50; /* Left */
-        case 0x5E: return 0x4F; /* Right */
-        case 0x5F: return 0x4A; /* Home */
-        case 0x60: return 0x52; /* Up */
-        case 0x61: return 0x4B; /* Page Up */
-        case 0x62: return 0x49; /* Insert */
-        case 0x63: return 0x4C; /* Delete */
-        default: return 0;
-    }
-}
-
 static void hid_emit_key(hid_interface_t *interface, uint8_t usage,
                          uint8_t modifiers, int pressed) {
-    if (usage == 0x39 && pressed) {
-        interface->caps_lock ^= 1u;
-    }
-    if (usage == 0x53 && pressed) {
-        interface->num_lock ^= 1u;
-    }
-    if (usage >= 0x59 && usage <= 0x63 && !interface->num_lock) {
-        usage = hid_keypad_nav(usage);
-        if (!usage) {
-            return;
-        }
-    }
+    (void)modifiers;
     KeyCode keycode = hid_usage_keycode(usage);
-    char ascii = pressed ? hid_usage_ascii(usage, modifiers) : 0;
-    if ((keycode == KEY_UNKNOWN && !ascii) || !g_api->input_push_event) {
+    /* Decide whether the usage is a key we know from its ASCII, which exists
+     * for presses AND releases. The event's own ascii stays 0 on a release.
+     * (Testing the event's ascii here used to drop every release of a
+     * character key, as letters have no KeyCode: clients saw WASD go down
+     * and never come up.) */
+    char known_ascii = hid_usage_ascii(usage, modifiers);
+    if ((keycode == KEY_UNKNOWN && !known_ascii) || !g_api->input_push_event) {
         return;
     }
 
@@ -278,15 +251,14 @@ static void hid_emit_key(hid_interface_t *interface, uint8_t usage,
     event.timestamp = g_api->get_system_ticks ? g_api->get_system_ticks() : 0;
     event.data.keyboard.keycode = keycode;
     event.data.keyboard.scancode = usage;
-    event.data.keyboard.ascii = ascii;
-    event.data.keyboard.modifiers =
-        hid_event_modifiers(modifiers, interface->caps_lock);
+    event.data.keyboard.ascii = 0;
+    event.data.keyboard.modifiers = MOD_NONE;
     event.data.keyboard.is_extended = usage >= 0x4F;
     if (pressed && !g_keyboard_event_logged) {
         g_keyboard_event_logged = 1;
-        hid_log("[HID] Injecting keyboard key event.\n");
+        // hid_log("[HID] Injecting keyboard key event.\n");
     }
-    g_api->input_push_event(&event);
+    hid_push_event(interface, &event);
 }
 
 static int hid_report_contains(const uint8_t *report, uint8_t usage) {
@@ -370,7 +342,7 @@ static void hid_mouse_report(hid_interface_t *interface,
     }
     if (!g_mouse_report_logged) {
         g_mouse_report_logged = 1;
-        hid_log("[HID] Mouse report received.\n");
+        // hid_log("[HID] Mouse report received.\n");
     }
 
     uint8_t buttons = report[0] & 0x1F;
@@ -387,9 +359,9 @@ static void hid_mouse_report(hid_interface_t *interface,
         event.data.mouse.buttons = buttons;
         if (!g_mouse_motion_logged) {
             g_mouse_motion_logged = 1;
-            hid_log("[HID] Injecting mouse movement event.\n");
+            // hid_log("[HID] Injecting mouse movement event.\n");
         }
-        g_api->input_push_event(&event);
+        hid_push_event(interface, &event);
     }
     if (buttons != interface->previous_buttons) {
         Event event = {0};
@@ -397,8 +369,18 @@ static void hid_mouse_report(hid_interface_t *interface,
         event.timestamp = g_api->get_system_ticks ?
                           g_api->get_system_ticks() : 0;
         event.data.mouse.buttons = buttons;
-        g_api->input_push_event(&event);
+        hid_push_event(interface, &event);
         interface->previous_buttons = buttons;
+    }
+    /* Byte 3 is outside the 3-byte boot format; wheel mice commonly send it. */
+    if (length >= 4 && report[3]) {
+        Event event = {0};
+        event.type = EVENT_MOUSE_WHEEL;
+        event.timestamp = g_api->get_system_ticks ?
+                          g_api->get_system_ticks() : 0;
+        event.data.mouse.buttons = buttons;
+        event.data.mouse.wheel = (int8_t)report[3];
+        hid_push_event(interface, &event);
     }
 }
 
@@ -429,7 +411,7 @@ static void hid_release_input(hid_interface_t *interface) {
         event.timestamp = g_api->get_system_ticks ?
                           g_api->get_system_ticks() : 0;
         event.data.mouse.buttons = 0;
-        g_api->input_push_event(&event);
+        hid_push_event(interface, &event);
         interface->previous_buttons = 0;
     }
 }
@@ -527,8 +509,31 @@ static void hid_scan_endpoints(void) {
     }
 }
 
+static void hid_attached(uint8_t address) {
+    (void)address;
+    hid_scan_endpoints();
+}
+
+static void hid_detached(uint8_t address) {
+    for (size_t i = 0; i < (size_t)HID_MAX_INTERFACES; i++) {
+        hid_interface_t *interface = &g_interfaces[i];
+        if (interface->in_use && !interface->dead &&
+            interface->address == address) {
+            interface->dead = 1;
+            hid_release_input(interface); /* no stuck keys */
+        }
+    }
+    hid_reap_dead();
+}
+
+static const usbmaster_listener_t g_hid_listener = {
+    .attached = hid_attached,
+    .detached = hid_detached
+};
+
 int sqrm_module_init(const sqrm_kernel_api_t *api) {
-    if (!api || !api->sqrm_service_get || !api->input_push_event) {
+    if (!api || api->sdk_version < SQRM_SDK_VERSION_MAKE(2, 0) ||
+        !api->sqrm_service_get || !api->input_push_event) {
         return -1;
     }
     g_api = api;
@@ -556,5 +561,13 @@ int sqrm_module_init(const sqrm_kernel_api_t *api) {
     }
 
     hid_scan_endpoints();
+
+    size_t hotplug_size = 0;
+    const usbmaster_hotplug_api_t *hotplug =
+        (const usbmaster_hotplug_api_t *)api->sqrm_service_get(
+            "usbmaster_hotplug", &hotplug_size);
+    if (hotplug && hotplug_size == sizeof(*hotplug)) {
+        (void)hotplug->add_listener(&g_hid_listener);
+    }
     return esuccess;
 }

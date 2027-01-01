@@ -5,17 +5,15 @@
 #include "moduos/kernel/blockdev.h"
 
 // vDrive: Virtual Drive abstraction layer
-// Provides a unified interface for both ATA (legacy IDE) and SATA drives
+// Provides a unified interface for module-provided drives
 // Automatically detects and manages all available storage devices
 
-// Maximum number of virtual drives (ATA + SATA combined)
+// Maximum number of virtual drives
 #define VDRIVE_MAX_DRIVES 160
 
 // Drive types
 typedef enum {
     VDRIVE_TYPE_NONE = 0,
-    VDRIVE_TYPE_ATA_HDD = 1,      // ATA Hard Drive
-    VDRIVE_TYPE_ATA_ATAPI = 2,    // ATA CD/DVD Drive
     VDRIVE_TYPE_SATA_HDD = 3,     // SATA Hard Drive
     VDRIVE_TYPE_SATA_SSD = 4,     // SATA Solid State Drive
     VDRIVE_TYPE_SATA_OPTICAL = 5, // SATA Optical Drive
@@ -25,7 +23,6 @@ typedef enum {
 // Drive backend (which subsystem handles this drive)
 typedef enum {
     VDRIVE_BACKEND_NONE = 0,
-    VDRIVE_BACKEND_ATA = 1,
     VDRIVE_BACKEND_SATA = 2,
     VDRIVE_BACKEND_SQRM = 3    // Third-party SQRM DRIVE-type module (block_register)
 } vdrive_backend_t;
@@ -48,8 +45,7 @@ typedef struct {
     vdrive_status_t status;       // Current status
     
     // Backend-specific identifiers
-    uint32_t backend_id;          // ATA drive index, SATA port number, or
-                                   // blockdev_handle_t for VDRIVE_BACKEND_SQRM
+    uint32_t backend_id;          // Legacy SATA port or SQRM blockdev handle
     
     // Drive information
     char model[41];               // Model string
@@ -65,6 +61,7 @@ typedef struct {
     uint8_t supports_lba48;       // Supports 48-bit LBA
     uint8_t supports_dma;         // Supports DMA
     uint8_t read_only;            // Read-only drive (optical)
+    uint8_t removable;            // Removable media, including USB storage
     
     // Statistics
     uint64_t reads;               // Total read operations
@@ -76,8 +73,7 @@ typedef struct {
 typedef struct {
     uint8_t initialized;
     uint8_t drive_count;
-    uint8_t ata_count;
-    uint8_t sata_count;
+    uint8_t sata_count;           // Deprecated; retained for compatibility
     vdrive_t drives[VDRIVE_MAX_DRIVES];
 } vdrive_system_t;
 
@@ -85,13 +81,13 @@ typedef struct {
 // Initialization
 // ===========================================================================
 
-// Initialize vDrive subsystem (auto-detects ATA and SATA drives)
+// Initialize vDrive; SQRM DRIVE modules attach drives as they load.
 int vdrive_init(void);
 
 // Shutdown vDrive subsystem
 void vdrive_shutdown(void);
 
-// Rescan for drives
+// Rescanning is unsupported; drive discovery is managed by SQRM modules.
 int vdrive_rescan(void);
 
 // Get system information
@@ -101,6 +97,13 @@ vdrive_system_t* vdrive_get_system_info(void);
 // block_register) as a new vdrive slot. Returns the new vdrive_id (>=0) or a
 // VDRIVE_ERR_* code on failure.
 int vdrive_register_sqrm_drive(blockdev_handle_t handle, const blockdev_info_t *info);
+
+// Record which driver module owns a drive (shown as "backend:" in $/dev).
+void vdrive_set_driver_name(int vdrive_id, const char *name);
+/* vDrive id backing a module blockdev handle, or -1. */
+int vdrive_find_sqrm(blockdev_handle_t handle);
+/* Removes a module drive. Unmount its filesystems separately. */
+void vdrive_unregister_sqrm(int vdrive_id);
 
 // ===========================================================================
 // Drive Access
@@ -125,10 +128,10 @@ vdrive_t* vdrive_find_by_model(const char *model_substring);
 // Read/Write Operations
 // ===========================================================================
 
-// Read sectors (unified interface for both ATA and SATA)
+// Read sectors through a registered SQRM block device.
 int vdrive_read(uint8_t vdrive_id, uint64_t lba, uint32_t count, void *buffer);
 
-// Write sectors (unified interface for both ATA and SATA)
+// Write sectors through a registered SQRM block device.
 int vdrive_write(uint8_t vdrive_id, uint64_t lba, uint32_t count, const void *buffer);
 
 // Read single sector
@@ -211,5 +214,6 @@ void vdrive_debug_registration(void);
 #define VDRIVE_ERR_READ_ONLY     -10
 #define VDRIVE_ERR_BACKEND       -11
 #define VDRIVE_ERR_NO_DRIVES     -12
+#define VDRIVE_ERR_UNSUPPORTED   -13
 
 #endif // VDRIVE_H

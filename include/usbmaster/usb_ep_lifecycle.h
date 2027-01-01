@@ -11,7 +11,9 @@
  * usbmaster_api_t layout. The stop operation is published as separate,
  * optional services so older consumers keep working:
  *
- *   "uuhci_hc_ep" / "ohci_hc_ep" / "ehci_hc_ep"  -> usb_hc_endpoint_api_t
+ *   "uuhci_hc_ep" / "ohci_hc_ep" / "ehci_hc_ep"
+ *       -> usb_hc_endpoint_api_t
+ *   "xhci_hc_ep"                                 -> xhci_endpoint_api_t
  *   "usbmaster_ep"                               -> usbmaster_endpoint_api_t
  *
  * Handles
@@ -45,7 +47,7 @@
  */
 
 typedef struct {
-    int (*interrupt_in_stop)(uint32_t handle);
+    int (*interrupt_in_stop)(int hc, uint32_t handle);
     /*
      * Tells the controller which root-hub port the endpoint's device sits
      * behind, so a port connect-change interrupt can terminate the
@@ -56,12 +58,22 @@ typedef struct {
      * the endpoint) and -eunsupported if the controller cannot watch
      * ports (UHCI has no port-change interrupt).
      */
-    int (*interrupt_in_bind_port)(uint32_t handle, uint8_t port);
+    int (*interrupt_in_bind_port)(int hc, uint32_t handle, uint8_t port);
 } usb_hc_endpoint_api_t;
 
 typedef struct {
     int (*interrupt_in_stop)(uint32_t handle);
 } usbmaster_endpoint_api_t;
+
+/* Optional per-controller hotplug support, published as "<hc>_dev<n>". */
+typedef struct {
+    /* The device at `address` is gone: drop every resource held for it,
+     * including its interrupt endpoints. */
+    void (*device_release)(uint8_t address);
+    /* Returns 1 once if the root port's connect state changed since the last
+     * call (catches an unplug and replug between two polls). */
+    int (*port_changed)(int port);
+} usb_hc_hotplug_api_t;
 
 /* ---- handles ---- */
 

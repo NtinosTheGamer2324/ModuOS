@@ -11,6 +11,7 @@
 #define USBMASTER_SPEED_FULL 0
 #define USBMASTER_SPEED_LOW  1
 #define USBMASTER_SPEED_HIGH 2
+#define USBMASTER_SPEED_SUPER 3
 #endif
 
 typedef struct __attribute__((packed)) {
@@ -30,16 +31,21 @@ typedef void (*uuhci_interrupt_callback_t)(void *context,
  * stage is not an error: only the bytes actually received are copied and the
  * rest of the caller's buffer is zero-filled.
  */
+/*
+ * One set of services covers every controller of a type. Controllers are
+ * selected by index (`hc`, 0 .. controller_count() - 1).
+ */
 typedef struct {
-    int (*send_control)(uint8_t device_address, int low_speed,
+    int (*controller_count)(void);
+    int (*send_control)(int hc, uint8_t device_address, int low_speed,
                         uint8_t endpoint_max_packet,
                         usb_setup_packet_t packet, void *buffer,
                         size_t buffer_len);
-    int (*get_port_count)(void);
-    int (*get_port_connected)(int port);
-    int (*get_port_low_speed)(int port);
-    int (*enable_port)(int port);
-    int (*interrupt_in_start)(uint8_t device_address, int low_speed,
+    int (*get_port_count)(int hc);
+    int (*get_port_connected)(int hc, int port);
+    int (*get_port_low_speed)(int hc, int port);
+    int (*enable_port)(int hc, int port);
+    int (*interrupt_in_start)(int hc, uint8_t device_address, int low_speed,
                               uint8_t endpoint, uint8_t max_packet,
                               uint8_t interval,
                               uuhci_interrupt_callback_t callback,

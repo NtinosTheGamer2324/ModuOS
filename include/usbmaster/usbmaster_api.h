@@ -63,6 +63,24 @@ typedef struct {
      * could not be stopped; the controller then keeps its resources.
      */
     int (*device_remove)(uint8_t address);
+    int (*bulk_transfer)(uint8_t address, uint8_t endpoint_address,
+                         uint16_t max_packet, void *buffer,
+                         size_t buffer_length, size_t *transferred);
+    /* Clears a halted bulk endpoint on the device and resets the host
+     * controller's data toggle for it to match. */
+    int (*clear_halt)(uint8_t address, uint8_t endpoint_address);
 } usbmaster_api_t;
+
+/* Service "usbmaster_hotplug". Callbacks run in thread context. */
+typedef struct {
+    /* A device was configured after boot; its endpoints are published. */
+    void (*attached)(uint8_t address);
+    /* The device is gone; transfers to it now fail with -enotfound. */
+    void (*detached)(uint8_t address);
+} usbmaster_listener_t;
+
+typedef struct {
+    int (*add_listener)(const usbmaster_listener_t *listener);
+} usbmaster_hotplug_api_t;
 
 #endif
