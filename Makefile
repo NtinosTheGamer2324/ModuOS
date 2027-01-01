@@ -45,8 +45,13 @@ arch_object_files := $(arch_c_object_files) $(arch_asm_object_files)
 # Common kernel CFLAGS
 # ========================
 
+# -mgeneral-regs-only: kernel C code must never touch XMM/x87 state. FPU
+# switching is lazy (fpu_lazy.c) and only tracks user processes and threads
+# that opt in via process_t.fpu_user; any SSE the compiler emitted in a plain
+# kernel thread, the idle task or an IRQ handler would silently overwrite the
+# registers of whichever user process owns the FPU on that CPU.
 KERNEL_CFLAGS := -I include -ffreestanding -mno-red-zone -mcmodel=kernel -fno-pic -fno-pie \
-                 -fno-stack-protector -DFBCON_DEBUG=1
+                 -fno-stack-protector -mgeneral-regs-only -DFBCON_DEBUG=1
 
 # ========================
 # Compilation rules
@@ -116,11 +121,19 @@ $(sqrm_modules_out_generic): dist/$(ARCH)/md/%.sqrm : modules/%_sqrm.c
 
 sqrm_modules_out := $(sqrm_modules_out_generic) $(sqrm_modules_out_special)
 
+# Rebuild the bootstrap archive from the module names in modules/initmod.txt.
+# This runs after those modules are built and before the ISO recipe executes.
+INITMOD_ARCHIVE := targets/$(ARCH)/iso/ModuOS/System64/initmod.tpk
+.PHONY: initmod-tpk
+initmod-tpk: $(sqrm_modules_out) modules/initmod.txt modules/tpkcli.sh
+	@echo Repacking bootstrap modules into $(INITMOD_ARCHIVE)
+	bash modules/tpkcli.sh pack-list modules/initmod.txt dist/$(ARCH)/md $(INITMOD_ARCHIVE)
+
 # ========================
 # Build target
 # ========================
 .PHONY: build-$(ARCH)
-build-$(ARCH): $(kernel_object_files) $(drivers_object_files) $(fs_object_files) $(arch_object_files) $(SQRM_LIBC) $(sqrm_modules_out)
+build-$(ARCH): $(kernel_object_files) $(drivers_object_files) $(fs_object_files) $(arch_object_files) $(SQRM_LIBC) $(sqrm_modules_out) initmod-tpk
 	@echo Building kernel
 	mkdir -p dist/$(ARCH)
 	x86_64-elf-ld -n -o dist/$(ARCH)/mdsys.sqr -T targets/$(ARCH)/linker.ld -Map dist/$(ARCH)/mdsys.map \

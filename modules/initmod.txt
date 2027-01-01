@@ -1,0 +1,15 @@
+basikgpu
+ata
+sata
+nvme
+md64api
+USB/uuhci
+USB/ohci
+USB/ehci
+USB/xhci
+USB/usbmaster
+USB/hid
+USB/USBMassStorage
+iso9660
+fatt32
+mdfs
