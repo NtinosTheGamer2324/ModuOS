@@ -1,8 +1,8 @@
 
 # OS stuff
 [General]
-OSVersion="0.6.9"
-KernelVersion="0.6.9"
+OSVersion="0.7.0"
+KernelVersion="0.7.0"
 
 # System stuff
 [System]

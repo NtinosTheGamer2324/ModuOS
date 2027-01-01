@@ -1,22 +1,23 @@
 # ModuOS
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-0.6.9-blue" alt="Latest Release">
-  <img src="https://img.shields.io/badge/Build-164-green" alt="Build">
+  <img src="https://img.shields.io/badge/Release-0.7.0-blue" alt="Latest Release">
+  <img src="https://img.shields.io/badge/Build-342-green" alt="Build">
   <img src="https://img.shields.io/badge/OS-Hobby%20Project-blue" alt="OS Type">
   <img src="https://img.shields.io/badge/Arch-AMD64-green" alt="Architecture">
   <img src="https://img.shields.io/badge/License-GPLv2-orange" alt="License">
   <img src="https://img.shields.io/badge/Language-C%20%2B%20Assembly-yellow" alt="Language">
-  <img src="https://img.shields.io/badge/Updated-2026-lightgrey" alt="Last Updated">
+  <img src="https://img.shields.io/badge/Updated-2027-lightgrey" alt="Last Updated">
 </p>
 
 **ModuOS** is a hobby 64-bit operating system written in C and x86-64 assembly. It runs on real
 hardware and under QEMU, uses the Multiboot2 protocol, and combines a monolithic kernel with
 **SQRM** loadable modules for drivers, filesystems, graphics, networking, and audio.
 
-The current release is **ModuOS 0.6.9** (*bruh2.0*, build 164). It expands SMP and threaded
-process support, moves core filesystems into SQRM modules, adds USB and RTL8168 driver support, and
-refreshes the desktop applications and system image.
+The current release is **ModuOS 0.7.0** (*Is this even considered a HobbyOS anymore? (yes)*, build
+342). It introduces a hardware-neutral GPU3D pipeline and scheduler, expands GPU and storage driver
+support, moves ATA/SATA into SQRM with NVMe and USB mass storage, adds xHCI and PCIe MSI/MSI-X, and
+delivers capabilities, ProcFS, the registry service, FNT v2, and a reworked Setup installer.
 
 ## ✨ Features
 
@@ -30,16 +31,16 @@ refreshes the desktop applications and system image.
   process groups and sessions, threads with futexes, per-process file descriptors
 - **Terminals**: In-kernel TTY line discipline, PTYs, four virtual consoles, `getty`/`login`/`chvt`
 - **Drivers**:
-  - Storage: ATA/ATAPI, AHCI/SATA, virtual drive (`vDrive`)
-  - Graphics: VGA text, framebuffer console, MVC3 graphics, QXL/VMSVGA/MD-VGA SQRM GPUs
-  - Input: PS/2 keyboard and mouse, USB HID via `usbmaster` SQRM
+  - Storage: ATA, AHCI/SATA, and NVMe SQRM block drivers, USB mass storage, virtual drive (`vDrive`)
+  - Graphics: VGA text, framebuffer console, MVC3/GPU3D, QXL/VMSVGA/VirtIOGPU/AMD RX6600/MB2GPU SQRM GPUs
+  - Input: PS/2 keyboard and mouse, USB HID via the xHCI/UHCI/OHCI/EHCI `usbmaster` stack
   - Networking: e1000 and RTL8168 SQRM NIC drivers
   - Audio: AC'97 and Intel HDA SQRM drivers
-  - System: PCI enumeration, ACPI, APIC, RTC, SMBIOS
-- **File Systems & Formats**: Native **MDFS**, FAT16/FAT32, ISO9660, ext2, DevFS, UserFS, HVFS,
+  - System: PCI/PCIe enumeration with MSI/MSI-X, ACPI, APIC, RTC, SMBIOS
+- **File Systems & Formats**: Native **MDFS**, FAT16/FAT32, ISO9660, ext2, DevFS, ProcFS, UserFS, HVFS,
   and `.tpk`/`.pak` archives
-- **Graphics Subsystem**: MDW window manager and shell, NodGL API, MVC3, UMCS shader tooling,
-  MD64API device interface
+- **Graphics Subsystem**: MDW window manager and shell, NodGL API, MVC3/GPU3D, UMCS/MDSL shader tooling,
+  MDEngine, MD64API device interface
 - **Networking**: `netd` with DHCP, ARP, ICMP, UDP, and TCP; DNS, TLS, and crypto libraries;
   `mcurl`, `sshc`, `sshd`, and the loopback URS development shell
 - **Userland**: Zenith 5.1 shell, coreutils, account management, package manager, disk tools,

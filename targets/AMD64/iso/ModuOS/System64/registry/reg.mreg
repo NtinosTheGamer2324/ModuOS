@@ -1,0 +1,38 @@
+# ModuOS registry. Written by regsvc.
+
+[System/Version]
+OSVersion="0.7.0"
+KernelVersion="0.7.0"
+
+[System/Environment]
+shell="/Apps/zenith5.1.sqr"
+path="/Apps/;/ModuOS/System64/;"
+
+[System/Regional]
+Timezone="Europe/Athens"
+
+[System/Network]
+hostname="DevPC"
+DNSserver="8.8.8.8"
+
+[System/Appearance]
+theme="dark"
+
+[Session/Autostart/App1]
+path="/Apps/mdbindkeys.sqr"
+args=""
+
+[Session/Autostart/App2]
+path="/Apps/mddesktop.sqr"
+args=""
+
+[Session/Autostart/App3]
+path="/Apps/mdtaskbar.sqr"
+args=""
+
+[Session/Hotkeys]
+SUPER + R="/Apps/mdrun.sqr"
+
+[Software/FileTypes]
+SQR="EXEC"
+TXT="/Apps/mdedit.sqr %filepath%"

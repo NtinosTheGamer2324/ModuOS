@@ -1,0 +1,22 @@
+// ModuOS System Services
+// This file is read by automan (PID 1) on boot
+
+// Core system services
+critical /Apps/userctl.sqr // The User Daemon
+service /Apps/regsvc.sqr   // The Registry Service (all registry writes go through it)
+service /Apps/netd.sqr    // The Networking Daemon
+service /Apps/audiod.sqr  // the Audio Daemon
+
+sleep 1s
+// User Services
+//service /Apps/ursd.sqr // The URS (UNSECURE Remote Shell) Daemon 
+//service /Apps/sshd.sqr // the SSH (Secure Shell) Daemon.
+
+cls
+
+// virtual consoles (SHIFT+SUPER+ALT+F1..F4), each runs getty -> login -> zenith (with the [--gui] ecxeption of running mdwlogon -> shellmgr)
+bg /Apps/mdw.sqr // To use MDWindows uncomment that and add [--gui] to getty.sqr 1 (or any TTY you want) (eg: getty.sqr 1 --gui)
+service /Apps/getty.sqr 1 --gui
+service /Apps/getty.sqr 2
+service /Apps/getty.sqr 3
+service /Apps/getty.sqr 4

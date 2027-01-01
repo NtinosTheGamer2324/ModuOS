@@ -1,0 +1,137 @@
+AutoLang
+========================
+
+AutoLang defines boot-time autostart entries in:
+  /ModuOS/System64/auto/autostart
+
+Each non-empty line is processed in order. Earlier commands run first.
+
+Basic syntax
+------------
+  <command> <path> [arguments] [redirections]
+
+- Run a program and wait:
+  run /Apps/setup.sqr
+
+- Foreground execution (also waits):
+  fg /Apps/login.sqr
+
+- Background execution (no respawn):
+  bg /Apps/hello.sqr
+
+- Managed service (automatic respawn):
+  service /Apps/userctl.sqr
+
+- Critical service (automatic respawn + critical protection):
+  critical /Apps/userctl.sqr
+
+A service is respawned 2 seconds after it exits. After 5 respawns within
+30 seconds it is given up on. If it is critical, automan then halts.
+
+Redirection
+-----------
+Works with run, fg, bg, service and critical.
+
+- Write output to a file (replaces its contents):
+  fg /Apps/cat.sqr $/dev/gpu/sensors > $/mnt/vDrive2-P1/sensors.log
+
+- Append output to a file:
+  fg /Apps/cat.sqr $/dev/gpu/sensors >> $/mnt/vDrive2-P1/sensors.log
+
+- Read input from a file:
+  run /Apps/setup.sqr < /path/to/answers.txt
+
+Put a space before <, > or >>. The space after is optional.
+Only standard input and standard output can be redirected. Errors (stderr)
+stay on the console.
+A respawned service opens its files again, so use >> to keep earlier output.
+
+Use "double quotes" around an argument that contains spaces.
+
+Not supported: pipes (|), 2>, && and ;
+
+Input and conditions
+--------------------
+- Ask a question and store the answer:
+  input answer "Run the GPU debug? (Y/n): "
+
+- Run lines depending on the answer:
+  if $answer == "y" | "yes" | "" {
+      echo Running...
+  } else {
+      echo Skipped.
+  }
+
+== and != compare text, ignoring case. | means "or". "" matches just Enter.
+Blocks can be nested (8 deep). "{" goes on the if line, "}" on its own line.
+Variables work only in if conditions; they are not expanded in commands.
+input waits until Enter is pressed; there is no timeout.
+A malformed if, else or } stops the rest of the file from running.
+
+Delays
+------
+- Sleep in milliseconds by default:
+  sleep 2000
+
+- Use time suffixes:
+  sleep 2s
+  sleep 1m
+  sleep 1h
+
+Sleep is rounded up to whole seconds.
+
+Output
+------
+- Print a message:
+  echo Starting ModuOS...
+
+- Clear the screen:
+  cls
+  clear
+
+echo is built in and cannot be redirected.
+
+Environment
+-----------
+- Set an environment variable:
+  setenv DEBUG=1
+
+Note: this sets it in automan only. Programs started by autostart currently
+receive an empty environment.
+
+Shutdown and reboot
+-------------------
+- Request shutdown:
+  shutdown
+
+- Request reboot:
+  reboot
+
+Lines after either command are not processed.
+
+Comments
+--------
+- Line comment:
+  // This is ignored
+
+- Comment after a command (needs a space before //):
+  bg /Apps/hello.sqr // This is ignored too
+
+Limits
+------
+- Path, arguments and redirections: 255 characters and 32 words per line.
+- Only the first 16383 bytes of the autostart file are read.
+- Up to 8 variables, 127 characters each.
+
+Example autostart file
+----------------------
+echo Starting ModuOS...
+critical /Apps/userctl.sqr
+service /Apps/netd.sqr
+sleep 2s
+fg /Apps/cat.sqr $/dev/gpu/sensors > $/mnt/vDrive2-P1/sensors.log
+service /Apps/getty.sqr 1
+service /Apps/getty.sqr 2
+service /Apps/getty.sqr 3
+service /Apps/getty.sqr 4
+echo Initialization complete.

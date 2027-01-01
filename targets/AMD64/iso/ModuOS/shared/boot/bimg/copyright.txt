@@ -1,5 +1,5 @@
 MODUOS BOOT IMAGE RESOURCE IDENTIFICATION
-Copyright (c) 2026 NTSoftware (New Technologies Software)
+Copyright (c) 2027 NTSoftware (New Technologies Software)
 
 LEGAL DISCLAIMER:
 The bitmap images contained in this directory (.bmp) are intended for 
