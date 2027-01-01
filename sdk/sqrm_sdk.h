@@ -29,6 +29,10 @@
  *   virt_to_phys              -    -     Y     Y     Y    Y    Y     -
  *   pci_*                     -    -     Y     Y     Y    Y    Y     -
  *   pci_cfg_read32/write32    -    -     Y     Y     Y    Y    Y     -
+ *   pcie_cfg_*, pci_find_*    -    Y     Y     Y     Y    Y    Y     -     (SDK 1.1)
+ *   pci_get_bar_phys/size64   -    Y     Y     Y     Y    Y    Y     -     (SDK 1.1)
+ *   pci_msi_*, pci_msix_*     -    Y     Y     Y     Y    Y    Y     -     (SDK 1.2)
+ *   pci_msi*_set_cpu          -    Y     Y     Y     Y    Y    Y     -     (SDK 1.3)
  *   gfx_register_framebuffer  -    -     -     -     Y    -    -     -
  *   audio_register_pcm        -    -     -     Y     -    -    -     -
  *   fs_register_driver        Y    -     -     -     -    -    -     -
@@ -48,6 +52,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "sqrm_gpu3d.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,8 +60,42 @@ extern "C" {
 
 /* ---- SQRM core ---- */
 
+#define SQRM_MODULE_DIR "/ModuOS/System64/md"
+#define SQRM_FIRMWARE_DIR "/ModuOS/System64/md/fw"
+
 #define SQRM_ABI_V1 1u
 #define SQRM_ABI_V2 2u
+
+/*
+ * SDK revision. Separate from the descriptor ABI above (which stays v1/v2 so
+ * every existing module keeps loading): this numbers the contents of
+ * sqrm_kernel_api_t, which is append-only. A module built against SDK N runs
+ * on any kernel >= N. The kernel reports its own revision in
+ * sqrm_kernel_api_t.sdk_version.
+ *
+ *   1.0  base API (through tty_graphics_release)
+ *   1.1  PCIe: ECAM config access (4 KiB), capability lookup, 64-bit BARs
+ *   1.2  MSI and MSI-X
+ *   1.3  MSI/MSI-X CPU targeting
+ *   2.0  source-aware input callback signature
+ *   2.1  kernel-thread and hotplug helpers
+ *   2.2  write-combining framebuffer mapping
+ *   2.3  IRQ-safe completion notifications for modules
+ *   2.4  shutdown hooks
+ *
+ * Packed as (major << 16) | minor.
+ *
+ * IMPORTANT: sdk_version sits at the END of the table. A module built against
+ * 1.1 that is loaded by a pre-1.1 kernel would read past the end of that
+ * kernel's (smaller) table, so do not use it to detect an old kernel from
+ * inside a 1.1 module — ship such a module alongside a kernel that is >= 1.1.
+ * What it is good for: a 1.1+ module can compare it against the revision it
+ * needs before touching newer members, such as the SDK 1.2 MSI/MSI-X ones.
+ */
+#define SQRM_SDK_VERSION_MAJOR 2u
+#define SQRM_SDK_VERSION_MINOR 4u
+#define SQRM_SDK_VERSION ((SQRM_SDK_VERSION_MAJOR << 16) | SQRM_SDK_VERSION_MINOR)
+#define SQRM_SDK_VERSION_MAKE(maj, min) ((((uint32_t)(maj)) << 16) | ((uint32_t)(min)))
 
 #ifndef SQRM_ABI_VERSION
 // Default to v1 for maximum compatibility; modules can opt into v2.
@@ -214,6 +253,14 @@ typedef struct fs_ext_driver_ops {
     fs_dir_t* (*opendir)(fs_mount_t *mount, const char *path);
     int (*readdir)(fs_dir_t *dir, fs_dirent_t *entry);
     void (*closedir)(fs_dir_t *dir);
+
+    // Permissions (optional; currently only used for mdfs). 0 ok, -2 not found.
+    int (*get_perm)(fs_mount_t *mount, const char *path, uint32_t *mode, uint32_t *uid, uint32_t *gid);
+    int (*set_perm)(fs_mount_t *mount, const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
+
+    // Offset-aware write (optional; appended for ABI compatibility).
+    int (*write_file_at)(fs_mount_t *mount, const char *path, const void *buffer,
+                         size_t size, size_t offset);
 } fs_ext_driver_ops_t;
 
 /* ---- Graphics structures (GPU modules) ---- */
@@ -252,12 +299,27 @@ typedef struct {
     uint8_t blue_pos, blue_mask_size;
 } framebuffer_t;
 
-/* Source scatter-gather descriptor for blit_from_sg32 */
+/* Source scatter-gather descriptor for blit_from_sg32. Must stay
+ * layout-identical to gfx_src_sg_t in include/moduos/kernel/gfx.h: the
+ * kernel fills it, modules read it. */
+typedef enum {
+    GFX_SRC_FMT_INVALID  = 0,
+    GFX_SRC_FMT_XRGB8888 = 1,
+    GFX_SRC_FMT_RGB565   = 2,
+} gfx_src_fmt_t;
+
 typedef struct {
-    const void *addr;
+    gfx_src_fmt_t fmt;
+    uint32_t pitch_bytes;
     uint32_t width;
     uint32_t height;
-    uint32_t pitch;
+
+    /* 4 KiB physical page bases of the backing store. */
+    const uint64_t *phys_pages;
+    uint32_t page_count;
+
+    /* Byte offset from the start of the image to its (0,0) pixel. */
+    uint64_t base_offset;
 } gfx_src_sg_t;
 
 /* GPU capability flags — reported in sqrm_gpu_device_t.caps.
@@ -270,6 +332,7 @@ typedef struct {
 #define SQRM_GPU_CAP_VSYNC         (1u << 4)  /* Supports vsync                   */
 #define SQRM_GPU_CAP_BLIT_BUF      (1u << 5)  /* Has blit_buffer (MANDATORY)      */
 #define SQRM_GPU_CAP_PROGRAMMABLE  (1u << 6)  /* Has shader_run (UMCS)            */
+#define SQRM_GPU_CAP_3D_PIPELINE   (1u << 7)  /* gpu3d ops table is valid         */
 
 /* Programmable shader stage — UMCS (ModuOS's shader ISA). */
 typedef enum {
@@ -359,7 +422,22 @@ typedef struct sqrm_gpu_device {
 
     /* Optional: called on shutdown/unload. */
     void (*shutdown)(void);
+
+    /* ---- Appended members. Everything above is the frozen legacy
+     * layout; the kernel copies only that much unless
+     * caps & SQRM_GPU_CAP_3D_PIPELINE is set. ---- */
+
+    /* 3D pipeline backend ops (see sqrm_gpu3d.h). Valid iff
+     * caps & SQRM_GPU_CAP_3D_PIPELINE. Set ops.abi_version and ops.size. */
+    sqrm_gpu3d_ops_t gpu3d;
 } sqrm_gpu_device_t;
+
+/* Kernel-owned completion object for one-to-many IRQ notifications. */
+typedef struct sqrm_irq_completion {
+    volatile uint32_t sequence;
+    volatile uint32_t queued;
+    struct sqrm_irq_completion *pending_next;
+} sqrm_irq_completion_t;
 
 /* ---- Optional shared service ABIs (exported via sqrm_service_register/get) ---- */
 
@@ -471,6 +549,105 @@ typedef struct {
     int (*get_info)(void *ctx, audio_device_info_t *out);
 } audio_pcm_ops_t;
 
+/* ---- PCI / PCIe ---------------------------------------------------------
+ * The PCI entry points of sqrm_kernel_api_t hand out `void *`; this is the
+ * layout behind it (identical to the kernel's pci_device_t). Prefixed so it
+ * cannot clash with a module's own pci_device_t. Fields from `segment` onward
+ * were added in SDK 1.1 and are zero/unset on a pre-1.1 kernel.
+ */
+typedef struct {
+    uint8_t bus;
+    uint8_t device;
+    uint8_t function;
+
+    uint16_t vendor_id;
+    uint16_t device_id;
+
+    uint8_t class_code;
+    uint8_t subclass;
+    uint8_t prog_if;
+    uint8_t revision_id;
+
+    uint8_t header_type;
+    uint8_t interrupt_line;
+    uint8_t interrupt_pin;
+
+    uint32_t bar[6];       /* masked base; 32-bit view (upper half of a 64-bit BAR is NOT merged in) */
+    uint32_t bar_size[6];  /* saturates at 0xFFFFFFFF */
+    uint8_t  bar_type[6];  /* 0 = memory, 1 = I/O */
+
+    uint16_t command;
+    uint16_t status;
+
+    /* ---- SDK 1.1 ---- */
+    uint16_t segment;
+    uint8_t  cap_ptr;          /* first legacy capability, 0 = none */
+    uint8_t  pcie_cap;         /* offset of the PCI Express capability, 0 = not PCIe */
+    uint8_t  pcie_type;        /* SQRM_PCIE_TYPE_* (valid iff pcie_cap) */
+    uint8_t  pcie_cap_ver;
+    uint8_t  link_speed;       /* SQRM_PCIE_LINK_SPEED_*, 0 = n/a */
+    uint8_t  link_width;       /* x1, x2, ... 0 = n/a */
+    uint8_t  max_link_speed;
+    uint8_t  max_link_width;
+    uint8_t  secondary_bus;    /* bridges only */
+    uint8_t  subordinate_bus;  /* bridges only */
+    uint8_t  ext_cfg;          /* 1 = 4 KiB extended config space reachable */
+    uint8_t  reserved0;
+    uint8_t  bar_flags[6];     /* SQRM_PCI_BARF_* */
+    uint64_t bar64[6];         /* full 64-bit base (bar64[i+1] == 0 for a 64-bit BAR at i) */
+    uint64_t bar_size64[6];    /* full size; also set for BARs the firmware left unassigned */
+} sqrm_pci_device_t;
+
+#define SQRM_PCI_BARF_IS64        0x01u
+#define SQRM_PCI_BARF_PREFETCH    0x02u
+#define SQRM_PCI_BARF_UNASSIGNED  0x04u
+
+#define SQRM_PCI_STATUS_CAP_LIST  0x0010u
+
+/* Legacy capability IDs (pci_find_capability) */
+#define SQRM_PCI_CAP_ID_PM        0x01u
+#define SQRM_PCI_CAP_ID_MSI       0x05u
+#define SQRM_PCI_CAP_ID_VNDR      0x09u   /* vendor specific (virtio) */
+#define SQRM_PCI_CAP_ID_EXP       0x10u   /* PCI Express */
+#define SQRM_PCI_CAP_ID_MSIX      0x11u
+
+/* PCIe extended capability IDs (pci_find_ext_capability) */
+#define SQRM_PCIE_EXT_CAP_ID_AER    0x0001u
+#define SQRM_PCIE_EXT_CAP_ID_DSN    0x0003u
+#define SQRM_PCIE_EXT_CAP_ID_ARI    0x000Eu
+#define SQRM_PCIE_EXT_CAP_ID_SRIOV  0x0010u
+#define SQRM_PCIE_EXT_CAP_ID_REBAR  0x0015u
+#define SQRM_PCIE_EXT_CAP_ID_LTR    0x0018u
+#define SQRM_PCIE_EXT_CAP_ID_L1SS   0x001Eu
+
+/* PCI Express capability: register offsets (relative to sqrm_pci_device_t.pcie_cap) */
+#define SQRM_PCIE_CAP_FLAGS   0x02u
+#define SQRM_PCIE_CAP_DEVCAP  0x04u
+#define SQRM_PCIE_CAP_DEVCTL  0x08u
+#define SQRM_PCIE_CAP_DEVSTA  0x0Au
+#define SQRM_PCIE_CAP_LNKCAP  0x0Cu
+#define SQRM_PCIE_CAP_LNKCTL  0x10u
+#define SQRM_PCIE_CAP_LNKSTA  0x12u
+
+/* PCIe device/port types (sqrm_pci_device_t.pcie_type) */
+#define SQRM_PCIE_TYPE_ENDPOINT         0x0u
+#define SQRM_PCIE_TYPE_LEGACY_ENDPOINT  0x1u
+#define SQRM_PCIE_TYPE_ROOT_PORT        0x4u
+#define SQRM_PCIE_TYPE_UPSTREAM         0x5u
+#define SQRM_PCIE_TYPE_DOWNSTREAM       0x6u
+#define SQRM_PCIE_TYPE_PCI_BRIDGE       0x7u
+#define SQRM_PCIE_TYPE_PCIE_BRIDGE      0x8u
+#define SQRM_PCIE_TYPE_RC_ENDPOINT      0x9u
+#define SQRM_PCIE_TYPE_RC_EVENT_COLL    0xAu
+
+/* Link speed codes */
+#define SQRM_PCIE_LINK_SPEED_2_5GT  1u
+#define SQRM_PCIE_LINK_SPEED_5GT    2u
+#define SQRM_PCIE_LINK_SPEED_8GT    3u
+#define SQRM_PCIE_LINK_SPEED_16GT   4u
+#define SQRM_PCIE_LINK_SPEED_32GT   5u
+#define SQRM_PCIE_LINK_SPEED_64GT   6u
+
 typedef struct sqrm_kernel_api {
     uint32_t abi_version;
     sqrm_module_type_t module_type;
@@ -520,7 +697,8 @@ typedef struct sqrm_kernel_api {
     const void *multiboot2_header;
 
     /* Input injection — HID modules only */
-    void (*input_push_event)(const void *event);
+    /* HID source IDs are 1..16 and remain stable through release events. */
+    void (*input_push_event)(const void *event, uint32_t source_id);
 
     /* Graphics registration — GPU modules only.
      * Takes a fully populated sqrm_gpu_device_t; rejects devices with
@@ -611,9 +789,147 @@ typedef struct sqrm_kernel_api {
     int (*fs_read_module_file)(const char *filename, void *buffer,
                                size_t capacity, size_t *bytes_read);
 
+    int (*fs_read_firmware_file)(const char *filename, void *buffer,
+                       size_t capacity, size_t *bytes_read);  
+
     // Shared IRQ handlers return 0 when they handled the interrupt or -1
     // when dispatch should try the next shared handler.
     int (*register_shared_irq)(int irq, int (*handler)(void), uint32_t flags);
+
+    /* Runs the gpu3d queue/worker self-test against the active backend.
+     * Thread context only: it blocks on fences. Returns 0 when the test ran
+     * (inspect out->fail_mask), negative GPU3D_ERR_* when it could not. */
+    int (*gpu3d_selftest)(gpu3d_selftest_result_t *out);
+    int (*gpu3d_shader_validate)(uint32_t stage, const uint8_t *umcs,
+                                 size_t size);
+    int (*gpu3d_render_demo)(uint32_t *pixels, uint32_t width,
+                             uint32_t height, uint32_t pitch_bytes,
+                             uint32_t angle_bits);
+    /* Generic GPU3D access for MVC3 (no knowledge of what the caller draws).
+     * gpu3d_get_ops: active backend ops, or NULL when there is no 3D backend.
+     * gpu3d_submit:  queues one validated job on the in-order worker; retire
+     *                (may be NULL) runs on the worker before the fence
+     *                signals. Returns 0 or a negative GPU3D_ERR_*.
+     * gpu3d_fence_wait: timeout_ms == 0 waits forever; 0, -110 on timeout,
+     *                GPU3D_ERR_INVAL for a never-issued fence.
+     * gpu3d_fence_signaled: 1 signalled, 0 pending. */
+    const sqrm_gpu3d_ops_t *(*gpu3d_get_ops)(void);
+    int (*gpu3d_submit)(const gpu3d_job_t *job,
+                        void (*retire)(void *cookie, uint64_t fence, int status),
+                        void *cookie, uint64_t *out_fence);
+    int (*gpu3d_fence_wait)(uint64_t fence, uint64_t timeout_ms);
+    int (*gpu3d_fence_signaled)(uint64_t fence);
+
+    /* Upload a cursor image to the active GPU; GENERIC only. */
+    int (*gfx_cursor_set)(uint32_t w, uint32_t h, int32_t hot_x, int32_t hot_y,
+                          const uint32_t *pixels_argb);
+
+    /* Enumerate supported display modes; returns count or negative error. */
+    int (*gfx_enumerate_modes)(gfx_mode_t *out_modes, uint32_t max_modes);
+
+    /* TTY/VT graphics ownership — GENERIC modules only.
+     * tty_vt_active: returns currently active VT number (1..TTY_NUM_VT), 0 if none.
+     * tty_graphics_acquire: acquire exclusive graphics on VT `vt` (1..TTY_NUM_VT).
+     * tty_graphics_release: release one graphics reference on VT `vt`. */
+    int (*tty_vt_active)(void);
+    void (*tty_graphics_acquire)(int vt);
+    void (*tty_graphics_release)(int vt);
+
+    /* ================================================================
+     * SDK 1.1 — appended; modules built against an older SDK never see it.
+     * A module that may run on an older kernel must NULL-check each pointer
+     * it uses (they are NULL for module types without PCI access).
+     * ================================================================ */
+
+    /* SQRM_SDK_VERSION of the kernel that built this table. Always set. */
+    uint32_t sdk_version;
+
+    /* PCI Express config access — same module types that get pci_cfg_read32.
+     * ECAM-backed (offsets 0..4095) when ACPI MCFG describes the bus, else the
+     * legacy 0xCF8/0xCFC path (offsets 0..255; anything above reads as
+     * all-ones and writes are dropped). `segment` must be 0 today.
+     * The 8/16-bit variants are real narrow accesses: writing COMMAND via
+     * pcie_cfg_write16 does not touch STATUS, unlike a dword read-modify-write
+     * through pci_cfg_write32, which clears any write-1-to-clear status bits. */
+    uint32_t (*pcie_cfg_read32)(uint16_t segment, uint8_t bus, uint8_t device, uint8_t function, uint16_t offset);
+    uint16_t (*pcie_cfg_read16)(uint16_t segment, uint8_t bus, uint8_t device, uint8_t function, uint16_t offset);
+    uint8_t  (*pcie_cfg_read8) (uint16_t segment, uint8_t bus, uint8_t device, uint8_t function, uint16_t offset);
+    void (*pcie_cfg_write32)(uint16_t segment, uint8_t bus, uint8_t device, uint8_t function, uint16_t offset, uint32_t value);
+    void (*pcie_cfg_write16)(uint16_t segment, uint8_t bus, uint8_t device, uint8_t function, uint16_t offset, uint16_t value);
+    void (*pcie_cfg_write8) (uint16_t segment, uint8_t bus, uint8_t device, uint8_t function, uint16_t offset, uint8_t value);
+
+    /* Non-zero when 4 KiB extended config space is reachable (ECAM mapped). */
+    int (*pcie_ecam_available)(void);
+
+    /* Capability lookup: config offset of the capability, or 0 if absent.
+     * `dev` is the pointer returned by pci_get_device()/pci_find_device().
+     * pci_find_ext_capability only succeeds when sqrm_pci_device_t.ext_cfg. */
+    uint8_t  (*pci_find_capability)(void *dev, uint8_t cap_id);
+    uint16_t (*pci_find_ext_capability)(void *dev, uint16_t cap_id);
+
+    /* 64-bit aware BAR access (bar[]/bar_size[] stay 32-bit).
+     * pci_get_bar_phys returns 0 for I/O, unimplemented or unassigned BARs;
+     * map the result with ioremap(). */
+    uint64_t (*pci_get_bar_phys)(void *dev, int bar_num);
+    uint64_t (*pci_get_bar_size64)(void *dev, int bar_num);
+
+    /* ---- SDK 1.2: MSI / MSI-X ----
+     * Require sdk_version >= SQRM_SDK_VERSION_MAKE(1, 2). Handlers run in IRQ
+     * context, receive `ctx`, and must not send an EOI. The enable functions
+     * return -1 if the device or platform cannot do it; use INTx then.
+     *
+     * pci_msi_enable: one vector, live on return; INTx is disabled.
+     * pci_msix_enable: nvec vectors (all or nothing), every entry masked until
+     * pci_msix_set_handler() installs its handler and unmasks it. */
+    int  (*pci_msi_enable)(void *dev, void (*handler)(void *ctx), void *ctx);
+    void (*pci_msi_disable)(void *dev);
+    int  (*pci_msix_table_size)(void *dev);   /* 0 = no MSI-X */
+    int  (*pci_msix_enable)(void *dev, int nvec);
+    int  (*pci_msix_set_handler)(void *dev, int entry,
+                                 void (*handler)(void *ctx), void *ctx);
+    int  (*pci_msix_set_masked)(void *dev, int entry, int masked);
+    void (*pci_msix_disable)(void *dev);
+
+    /* SDK 1.3: retarget to logical CPU `cpu` (0 = BSP). -1 if it is not
+     * running; APs come up after boot-time module loading. */
+    int  (*pci_msi_set_cpu)(void *dev, uint32_t cpu);
+    int  (*pci_msix_set_cpu)(void *dev, int entry, uint32_t cpu);
+
+    /* SDK 2.1: hotplug. */
+    /* DRIVE modules: unmounts and removes a drive added by block_register(). */
+    int  (*block_unregister)(uint32_t handle);
+    /* Kernel threads. One created during module init starts once boot is
+     * over; it ends when `fn` returns. Returns 0 on success. */
+    int  (*kthread_create)(const char *name, void (*fn)(void *arg), void *arg);
+    /* Sleeps without monopolising the CPU on such a thread. */
+    void (*kthread_sleep_ms)(uint64_t ms);
+    /* The filesystem lock (recursive). Hold it to keep a thread's device
+     * work from interleaving with filesystem I/O. Pass fs_lock()'s result
+     * to fs_unlock(). */
+    int  (*fs_lock)(void);
+    void (*fs_unlock)(int token);
+
+    /* SDK 2.2: GPU modules only. Like ioremap(), but write-combining, for
+     * framebuffers. NULL if the CPU has no PAT. */
+    void *(*ioremap_wc)(uint64_t phys_addr, uint64_t size);
+
+    /* SDK 2.3: one-to-many completion notifications. init and wait are for
+     * process context; signal is IRQ-safe and defers wakeups to a scheduler
+     * tick. Keep the object alive while a signal may be pending. A waiter
+     * snapshots sequence before starting work, then waits for it to change.
+     * A zero timeout waits indefinitely; wait returns 0 when signaled, 1 on
+     * timeout, and -1 when sleeping is unavailable. */
+    void (*irq_completion_init)(sqrm_irq_completion_t *completion);
+    uint32_t (*irq_completion_snapshot)(
+        const sqrm_irq_completion_t *completion);
+    void (*irq_completion_signal)(sqrm_irq_completion_t *completion);
+    int (*irq_completion_wait)(sqrm_irq_completion_t *completion,
+                               uint32_t sequence, uint64_t timeout_ms);
+
+    /* SDK 2.4: run `fn` before the machine powers off or reboots.
+     * Returns 0 on success. The module must stay loaded. */
+    int (*register_shutdown_hook)(void (*fn)(void));
+
 } sqrm_kernel_api_t;
 
 typedef int (*sqrm_module_init_fn)(const sqrm_kernel_api_t *api);

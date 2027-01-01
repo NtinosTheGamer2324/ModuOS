@@ -280,7 +280,7 @@ static int rtl_fw_run(void) {
     uint8_t *fw = (uint8_t *)g_rtl.api->kmalloc(RTL_FW_MAX_SIZE);
     if (!fw) return -1;
     size_t fw_size = 0;
-    int rc = g_rtl.api->fs_read_module_file("rtl8168h-2.fw", fw,
+    int rc = g_rtl.api->fs_read_firmware_file("rtl8168h-2.fw", fw,
                                             RTL_FW_MAX_SIZE, &fw_size);
     if (rc != 0 || fw_size < RTL_FW_HEADER_SIZE || rtl_le32(fw) != 0) {
         g_rtl.api->kfree(fw);
